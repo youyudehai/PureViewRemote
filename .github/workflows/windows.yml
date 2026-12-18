@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '留空仅测试打包，填写未发布的版本号（如 v1.6 或 v1.5.2）从 main 发布正式版'
+        description: '留空仅测试打包，填写未发布的版本号（如 v1.6 或 v1.5.3）从 main 发布正式版'
         type: string
         required: false
   push:
@@ -69,12 +69,12 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
       - name: Check bundled EasyTier direct and relayed UDP paths on loopback
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: python -m tests.mesh_loopback
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -218,6 +218,18 @@ jobs:
           - 优先读取当前会话和本机服务的统计。尚未连接的入口只在手动测速时建立临时连接，无需保存、重启或中断远控。没有有效样本时显示「—」。
           - 远程窗口标题栏随实际出站路由显示「中继（上海电信 225284.xyz:11010）」「中继（默认 183.230.36.171:11010）」或自定义地址。直连时清除旧中继名，无法核实节点时不猜测。
           - 使用 v1.5 的两端可只更新控制端。要让上海节点参与选路，请在两端勾选并保存后重新连接。单端测速不代表完整远控 RTT，公共节点未承诺带宽。
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.5.2" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本版更新
+
+          - 两端从托盘退出旧版并升级。要试用上海电信公共中继，请先在被控端的「节点设置」中启用并保存。公共节点不保证带宽。
+          - 使用设备码跨网连接后，按 **F8 → 连接线路 → 上海电信 → 切换线路**。默认自动选择，优先 P2P 直连。手动指定中继仅对本次会话生效，可随时切回自动。
+          - 先验证新路径，再迁移当前已授权会话，无需关闭窗口或重新登录。切换可能短暂停帧。新节点验证失败时保留原线路，手动线路失效时尝试恢复自动模式。
+          - 修复迟到的丢包通知导致后续画面停发。优化大关键帧发送、乱序恢复和丢包补传，频繁补传时推迟自动升码率，减少画质波动。
+          - 标题栏与 F8 分开显示网络 RTT 和画面停顿时长。心跳中断时停止显示过期的低 RTT。
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

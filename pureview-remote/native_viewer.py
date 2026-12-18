@@ -21,6 +21,8 @@ from statistics import median, quantiles
 from tkinter import messagebox
 
 import access_keys
+import session_path
+from viewer_path import ViewerPath
 from paths import DATA_DIR, RESOURCE_DIR
 
 _sdl2_bundled = RESOURCE_DIR / "bin" / "sdl2"
@@ -43,7 +45,6 @@ from udp_proto import (
     C_MOUSE_BTN,
     C_MOUSE_REL,
     C_MOUSE_WHEEL,
-    C_NACK,
     C_PING,
     CODEC_AV1,
     CODEC_H264,
@@ -218,7 +219,7 @@ def _auth_packet(fields: dict) -> bytes:
     return MAGIC + bytes([C_AUTH]) + json.dumps(fields, ensure_ascii=False).encode("utf-8")
 
 
-class NativeRemoteViewer:
+class NativeRemoteViewer(ViewerPath):
     """Zero-browser Direct3D11 YUV hardware renderer + PyAV zero-buffer decoder + Native UDP client."""
 
     def __init__(
@@ -247,6 +248,7 @@ class NativeRemoteViewer:
         self.is_relay = bool(is_relay)
         self._read_route: Callable[[], str] | None = None
         self._session_pipe = None
+        self._init_path()
         self._auth_sent = False
         self._route = "relay" if self.is_relay else ("direct" if link_label.endswith("·P2P直连") else "")
 
@@ -294,8 +296,6 @@ class NativeRemoteViewer:
         self._vdec_gen: int = -1
         self._waiting_key = True
         self._reassembler.waiting_keyframe = True
-        self._last_nack_ts = 0.0
-        self._last_chunk_nack_ts = 0.0
         self._authed_ts = 0.0
         self._startup_downshift_stage = 0
         self._ever_decoded = False
@@ -331,6 +331,7 @@ class NativeRemoteViewer:
         self.server_fps = 0.0
         self.cur_mbps = 0.0
         self.render_fps = 0
+        self._last_video_present = 0.0
         self._frames_decoded_win = 0
         self._bytes_recv_win = 0
         self._last_stat_ts = time.perf_counter()
@@ -349,7 +350,13 @@ class NativeRemoteViewer:
         if self._session_pipe is None:
             return False
         try:
-            return self._session_pipe.poll() and self._session_pipe.recv_bytes(1) == b"X"
+            while self._session_pipe.poll():
+                data = self._session_pipe.recv_bytes(8)
+                if data == b"X":
+                    return True
+                if data[:1] in (b"M", b"E"):
+                    self._path_queue.put(data)
+            return False
         except (EOFError, OSError):
             return True  # The launcher exited.
 
@@ -582,12 +589,26 @@ class NativeRemoteViewer:
         self._relay_ceiling = 120
         self._relay_trial_rate = 0
         self._relay_trial_until = 0.0
+        self._repair_burst = deque(maxlen=3)
+
+    def _record_repair(self, fid: int, now: float) -> None:
+        """Avoid another encoder restart while repeated repairs mask packet loss."""
+        if not self.is_relay or self._user_manual_config:
+            return
+        history = self._repair_burst
+        if history and history[-1][0] == fid:
+            return  # Retries of the same missing frame are one incident.
+        history.append((fid, now))
+        if len(history) == 3 and now - history[0][1] <= 2.0:
+            self._relay_clean_since = 0.0
+            self._relay_next_raise = max(self._relay_next_raise, now + 12.0)
 
     def _recover_relay_quality(self, now: float) -> None:
         """Try one small step after 12 seconds of sustained, healthy traffic."""
         if not self._relay_overrides:
             return
-        if (self._waiting_key or self._reassembler.waiting_keyframe
+        if (self._waiting_key or (self._reassembler.waiting_keyframe
+                                   and self._reassembler.get_keyframe_progress() is None)
                 or now - self._last_decoded_ts > 0.35 or self._high_rtt_streak):
             self._relay_clean_since = 0.0
             return
@@ -731,6 +752,8 @@ class NativeRemoteViewer:
         approval_pending = False
         last_ping_send = 0.0
         auth = {"client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True}
+        if self._relay_options and self._session_pipe is not None and self.host == "127.0.0.1":
+            auth["path_v"] = 1
         if self._password_mode:
             auth["proof_mode"] = "password"
         else:
@@ -759,19 +782,19 @@ class NativeRemoteViewer:
             # and splash updates independently of the packet rate, without sleeping.
             if self.authenticated and now >= next_video_check:
                 next_video_check = now + 0.010
+                self._path_tick(now)
                 if (now - last_ping_send) >= 0.35:
                     ts_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                     self._send(MAGIC + bytes([C_PING]) + struct.pack(">Q", ts_us))
                     last_ping_send = now
 
-                if self._reassembler.waiting_keyframe and (now - self._last_chunk_nack_ts) >= 0.075:
-                    miss = self._reassembler.get_missing_keyframe_chunks(min_idle_s=0.045, max_count=48)
-                    if miss is not None:
-                        fid, indices = miss
-                        self._send(pack_chunk_nack(fid, indices))
-                        self._last_chunk_nack_ts = now
+                miss = self._reassembler.get_missing_chunks()
+                if miss is not None:
+                    self._record_repair(miss[0], now)
+                    self._send(pack_chunk_nack(*miss))
+                if not self._ever_decoded:
                     prog = self._reassembler.get_keyframe_progress()
-                    if not self._ever_decoded and prog is not None:
+                    if prog is not None:
                         _fid, got_c, tot_c = prog
                         prefix = "已自动热切低带宽原画 · " if self._startup_downshift_stage > 0 else ""
                         self.auth_status = f"{prefix}正在接收首帧关键帧 ({got_c}/{tot_c} 分片)..."
@@ -798,7 +821,12 @@ class NativeRemoteViewer:
             except OSError:
                 break
 
-            if (_addr != self.target and _addr != original_target) or len(data) < 3 or data[:2] != MAGIC:
+            if len(data) < 3 or data[:2] != MAGIC:
+                continue
+            if data[2] in (session_path.CHALLENGE, session_path.ACK):
+                self._path_reply(data, _addr, now)
+                continue
+            if _addr != self.target and (_addr != original_target or self.target[1] != self.udp_port):
                 continue
 
             self._bytes_recv_win += len(data)
@@ -808,20 +836,16 @@ class NativeRemoteViewer:
                     and ptype not in (S_AUTH_PENDING, S_AUTH_OK, S_AUTH_FAIL)):
                 continue
             if ptype in (S_VIDEO_CHUNK, S_VIDEO_FEC):
-                prev_drops = self._reassembler.incomplete_drops
+                self._path_last_live = now
                 frame = self._reassembler.feed(data)
-                if self._reassembler.incomplete_drops > prev_drops:
-                    self._waiting_key = True
-                    self._reassembler.waiting_keyframe = True
-                    if (now - self._last_nack_ts) > 0.6:
-                        self._send(MAGIC + bytes([C_NACK]) + struct.pack(">I", self._reassembler.highest_completed_id))
-                        self._last_nack_ts = now
-                if frame is not None:
+                while frame is not None:
                     try:
                         self._decode_assembled_frame(frame)
                     except (ValueError, RuntimeError, av.FFmpegError) as exc:
                         log.warning("Could not initialize or convert video frame: %s", exc)
                         self._waiting_key = self._reassembler.waiting_keyframe = True
+                        break
+                    frame = self._reassembler.pop_ready()
                 continue
 
             # The reassembler consumes whole datagrams. Slice only non-video payloads.
@@ -833,6 +857,7 @@ class NativeRemoteViewer:
                     self._pending_cursor_body = body
                 self._push_wake_event()
             elif ptype == S_PONG and len(body) >= 12:
+                self._path_last_live = now
                 sent_us, fps_x10, _mbps = struct.unpack_from(">QHH", body, 0)
                 received_at = time.perf_counter()
                 cur_us = int(received_at * 1_000_000) & 0xFFFFFFFFFFFFFFFF
@@ -887,6 +912,8 @@ class NativeRemoteViewer:
                 if not self.authenticated:
                     self._authed_ts = now
                     self.authenticated = True
+                    if signed_challenge and auth.get("path_v"):
+                        self._enable_path(st.get("path_key"))
                     if self._session_pipe is not None:
                         try:
                             # Only the first accepted AUTH_OK can authorize saving a login.
@@ -1029,6 +1056,19 @@ class NativeRemoteViewer:
             self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
+    def _frame_gap_text(self, now: float) -> str:
+        """Report local presentation gaps separately from network and input latency."""
+        if not self.authenticated:
+            return ""
+        presented = self._last_video_present
+        waiting = self._waiting_key or self._reassembler.waiting_keyframe
+        if not presented:
+            return "等待首个关键帧" if waiting else "等待首帧"
+        if now <= presented + 0.4:
+            return ""
+        gap = f"画面已 {now - presented:.1f} 秒未更新"
+        return gap + " · 等待关键帧" if waiting else gap
+
     def _latency_text(self, now: float) -> str:
         """Compute diagnostics on the settings thread, never on the receive path."""
         with self._frame_lock:
@@ -1051,6 +1091,11 @@ class NativeRemoteViewer:
             if (self.is_relay and fresh and len(recent) >= 12 and recent[-1][0] - recent[0][0] >= 4
                     and low >= 60 and jitter <= 15):
                 tip = "中继延迟稳定偏高。建议检查 P2P 直连或试用附近的可信中继节点。"
+        gap = self._frame_gap_text(now)
+        if gap:
+            if self._last_video_present:
+                gap += "（本机显示间隔）"
+            tip = f"{gap}\n{tip}"
         return f"{summary}\n波动 P90−P10 {spread} · 本机解码中位 {decode}\n{tip}"
 
     def _update_hdr_runtime(self, runtime: dict) -> None:
@@ -1154,6 +1199,80 @@ class NativeRemoteViewer:
                                padx=8, pady=6)
             latency.pack(fill="x", pady=(0, 8))
 
+            # This selector commits independently of the video/audio form.
+            relay_box = tk.Frame(pad, name="relay_settings", bg=CARD, padx=8, pady=7)
+            relay_box.columnconfigure(1, weight=1)
+            tk.Label(relay_box, text="连接线路", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 9)).grid(
+                row=0, column=0, padx=(0, 8))
+            relay_menu = tk.Menubutton(relay_box, name="relay_menu", indicatoron=True, width=18,
+                                       anchor="w", bg=INPUT_BG, fg=TEXT, disabledforeground=MUTED,
+                                       font=("Microsoft YaHei UI", 9), relief="flat", padx=6, pady=5)
+            relay_menu.grid(row=0, column=1, sticky="ew")
+            relay_popup = tk.Menu(relay_menu, tearoff=False)
+            relay_menu.configure(menu=relay_popup)
+            relay_choice = tk.IntVar(master=win, value=0)
+            relay_items = ()
+            last_selection = None
+            was_pending = False
+
+            def _switch_relay():
+                index = relay_choice.get()
+                if (self._relay_available and not self._relay_pending and self._relay_options == relay_items
+                        and relay_items and 0 <= index <= len(relay_items) and index != self._relay_selected):
+                    self._choose_relay(index)
+                _sync_relay(submitted=True)
+
+            relay_switch = tk.Button(relay_box, name="relay_switch", text="切换线路", command=_switch_relay,
+                                     bg=PRIMARY, fg="white", activebackground=PRIMARY, activeforeground="white",
+                                     disabledforeground="#dbe3ff", relief="flat", cursor="hand2",
+                                     font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=5)
+            relay_switch.grid(row=0, column=2, sticky="ew", padx=(8, 0))
+            relay_wrap = min(360, max(230, win.winfo_screenwidth() - 108))
+            relay_status = tk.Label(relay_box, name="relay_status", bg=CARD, fg=ACCENT, justify="left",
+                                    anchor="w", wraplength=relay_wrap, font=("Microsoft YaHei UI", 8))
+            relay_status.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(5, 2))
+            relay_hint = tk.Label(relay_box, name="relay_hint", bg=CARD, fg=MUTED, justify="left",
+                                  anchor="w", wraplength=relay_wrap, font=("Microsoft YaHei UI", 8),
+                                  text="两端需 v1.5.2 或更高版本。手动选择中继会停用 P2P 直连。\n"
+                                       "上海电信需在被控端启用。切换后，仅本次连接访问该公共节点。")
+            relay_hint.grid(row=2, column=0, columnspan=3, sticky="ew")
+
+            def _sync_relay(*, submitted=False):
+                nonlocal relay_items, last_selection, was_pending
+                options = self._relay_options
+                changed = relay_items != options
+                if changed:
+                    relay_items = options
+                    relay_popup.unpost()
+                    relay_popup.delete(0, "end")
+                    if not options:
+                        relay_box.pack_forget()
+                        return
+                    relay_box.pack(fill="x", pady=(0, 8), before=hdr_row)
+                    for i, label in enumerate(("自动（P2P 直连优先）", *options)):
+                        relay_popup.add_radiobutton(label=label, variable=relay_choice, value=i, command=_sync_relay)
+                if not options:
+                    return
+                pending = self._relay_pending
+                selected = self._relay_selected
+                if not 0 <= selected <= len(options):
+                    selected = 0
+                # Keep an unapplied choice across timer ticks. On completion or
+                # immediate rejection, display only the confirmed selection.
+                if changed or (not pending and (submitted or was_pending or selected != last_selection)):
+                    relay_choice.set(selected)
+                was_pending, last_selection = pending, selected
+                choice = relay_choice.get()
+                enabled = self._relay_available and not pending
+                relay_menu.configure(text=relay_popup.entrycget(choice, "label"),
+                                     state="normal" if enabled else "disabled")
+                relay_switch.configure(text="切换中…" if pending else "切换线路",
+                                       state="normal" if enabled and choice != selected else "disabled")
+                hint = "正在切换线路…" if pending else "当前连接暂不支持切换线路。"
+                if enabled:
+                    hint = "当前设置 · " + relay_popup.entrycget(selected, "label")
+                relay_status.configure(text=self._relay_status or hint)
+
             hdr_row = tk.Frame(pad, bg=BG)
             hdr_row.pack(fill="x")
             hdr_row.columnconfigure((0, 1), weight=1, uniform="hdr")
@@ -1188,6 +1307,7 @@ class NativeRemoteViewer:
 
             def _sync_status():
                 # Reflect remote confirmations and capture fallback without rebuilding the form.
+                _sync_relay()
                 _sync_hdr()
                 latency.configure(text=self._latency_text(time.perf_counter()))
 
@@ -1452,7 +1572,7 @@ class NativeRemoteViewer:
             local_keys: set[int] = set()
             dst_rect = sdl2.SDL_Rect(0, 0, 1440, 860)
             last_title_ts = 0.0
-            last_title_label = None
+            last_title_state = None
             next_launcher_check = 0.0
             last_present_ts = 0.0
             has_video = False
@@ -1662,7 +1782,9 @@ class NativeRemoteViewer:
 
                 # Upload latest decoded frame directly to GPU Direct3D11 texture (ZERO CPU plane copy!)
                 slot = None
+                uploaded = False
                 with self._frame_lock:
+                    last_pong = self._rtt_samples[-1] if self._rtt_samples else None
                     if self._frame_dirty and self._latest_frame is not None:
                         slot = self._latest_frame
                         self._frame_dirty = False
@@ -1690,23 +1812,23 @@ class NativeRemoteViewer:
                     if texture is not None:
                         vf = slot.frame
                         if slot.pix_kind == "nv12":
-                            sdl2.SDL_UpdateNVTexture(
+                            uploaded = sdl2.SDL_UpdateNVTexture(
                                 texture, None,
                                 ctypes.cast(vf.planes[0].buffer_ptr, ctypes.POINTER(ctypes.c_ubyte)), vf.planes[0].line_size,
                                 ctypes.cast(vf.planes[1].buffer_ptr, ctypes.POINTER(ctypes.c_ubyte)), vf.planes[1].line_size,
-                            )
+                            ) == 0
                         elif slot.pix_kind == "iyuv":
-                            sdl2.SDL_UpdateYUVTexture(
+                            uploaded = sdl2.SDL_UpdateYUVTexture(
                                 texture, None,
                                 ctypes.cast(vf.planes[0].buffer_ptr, ctypes.POINTER(ctypes.c_ubyte)), vf.planes[0].line_size,
                                 ctypes.cast(vf.planes[1].buffer_ptr, ctypes.POINTER(ctypes.c_ubyte)), vf.planes[1].line_size,
                                 ctypes.cast(vf.planes[2].buffer_ptr, ctypes.POINTER(ctypes.c_ubyte)), vf.planes[2].line_size,
-                            )
+                            ) == 0
                         else:
-                            sdl2.SDL_UpdateTexture(
+                            uploaded = sdl2.SDL_UpdateTexture(
                                 texture, None,
                                 ctypes.c_void_p(vf.planes[0].buffer_ptr), vf.planes[0].line_size,
-                            )
+                            ) == 0
                     needs_redraw = True
                 elif not has_video and (self.auth_status, self.link_label) != last_splash_status:
                     # Render clean waiting/authorizing status splash before first video frame arrives
@@ -1727,8 +1849,8 @@ class NativeRemoteViewer:
                 if needs_redraw or (now_p - last_present_ts) >= 0.05:
                     sdl2.SDL_SetRenderDrawColor(renderer, 9, 13, 24, 255)
                     sdl2.SDL_RenderClear(renderer)
-                    if texture is not None:
-                        sdl2.SDL_RenderCopy(renderer, texture, None, ctypes.byref(dst_rect))
+                    copied = (texture is not None
+                              and sdl2.SDL_RenderCopy(renderer, texture, None, ctypes.byref(dst_rect)) == 0)
                     # The small prompt is local to this viewer. It never takes
                     # keyboard focus or unlocks a game mouse to ask for consent.
                     hdr_shown = self._hdr_prompt
@@ -1748,6 +1870,10 @@ class NativeRemoteViewer:
                     if hdr_rect is None:
                         over_hdr = False
                     sdl2.SDL_RenderPresent(renderer)
+                    # The splash and periodic redraws of the same texture do not
+                    # indicate progress, even when the decoder keeps receiving data.
+                    if uploaded and copied:
+                        self._last_video_present = time.perf_counter()
                     needs_redraw = False
                     last_present_ts = now_p
 
@@ -1767,15 +1893,21 @@ class NativeRemoteViewer:
                         self._bytes_recv_win = 0
                         self._last_stat_ts = now_t
                     last_title_ts = now_t
-                if refresh_stats or self.link_label != last_title_label:
-                    last_title_label = self.link_label
-                    mode_tag = f" · {last_title_label}" if last_title_label else ""
+                # Show the onset and end of a stall without waiting for the next FPS sample.
+                gap = self._frame_gap_text(now_t)
+                stale = last_pong is None or now_t - last_pong[0] > 2
+                title_state = (self.link_label, self.authenticated, stale, bool(gap))
+                if refresh_stats or title_state != last_title_state:
+                    last_title_state = title_state
+                    mode_tag = f" · {self.link_label}" if self.link_label else ""
                     if self.authenticated:
                         lock_tag = " [🎮鼠标已锁定]" if self.pointer_locked else ""
                         mute_tag = "" if self.audio_enabled else " [🔇静音]"
+                        live = "等待回复" if stale else f"{int(last_pong[1])}ms"
+                        gap_tag = f" · {gap}" if gap else ""
                         title = (
                             f"PureView 原画{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
-                            f"网络 RTT {self.rtt_ms}ms · {self.cur_mbps} Mbps · {self.codec_label}"
+                            f"网络 RTT {live}{gap_tag} · {self.cur_mbps} Mbps · {self.codec_label}"
                             f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
@@ -1863,6 +1995,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
+    parser.add_argument("--relay-option", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
     parser.add_argument("--session-pipe", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -1888,6 +2021,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.route_channel:
         from route_channel import open_reader
         viewer._read_route = open_reader(args.route_channel)
+        if args.host == "127.0.0.1" and args.session_pipe is not None:
+            viewer._relay_options = tuple(args.relay_option[:32])
     if args.session_pipe is not None:
         with _open_session_pipe(args.session_pipe) as pipe:
             viewer._session_pipe = pipe

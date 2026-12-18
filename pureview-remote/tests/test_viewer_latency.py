@@ -58,6 +58,76 @@ class ViewerLatencyTests(unittest.TestCase):
         v._rtt_samples.extend((100 + i / 2, 75) for i in range(21))
         self.assertNotIn("可信中继", v._latency_text(110))
 
+    def test_live_rtt_and_presented_frame_gap_expire_independently(self):
+        v = self.v
+        v._last_video_present = 100.0
+        v._waiting_key = v._reassembler.waiting_keyframe = False
+        v._rtt_samples.append((100.0, 70))
+        self.assertNotIn("未更新", v._latency_text(100.4))
+        text = v._latency_text(102)
+        self.assertIn("当前 RTT 70.0 ms", text)
+        self.assertIn("画面已 2.0 秒未更新", text)
+        self.assertNotIn("等待关键帧", text)
+        v._waiting_key = True
+        self.assertIn("等待关键帧", v._latency_text(102))
+        v._waiting_key = False
+        v._reassembler.waiting_keyframe = True
+        self.assertIn("等待关键帧", v._latency_text(102))
+        v._last_video_present = 102.1
+        text = v._latency_text(102.1)
+        self.assertIn("当前 RTT 等待回复", text)
+        self.assertNotIn("未更新", text)
+
+    def test_sdl_title_detects_stall_despite_redraws_and_failed_upload(self):
+        v = self.v
+        v._init_audio = v._rx_loop = lambda: None
+        ticks = iter([
+            (10, "splash"), (10.1, "frame"), (10.5, "redraw"),
+            (10.6, "upload_failed"), (11.5, "redraw"), (12.11, "redraw"),
+            (12.12, "recovery"), (12.13, "pong"),
+        ])
+        presented = []
+        upload = sdl2.SDL_UpdateTexture
+
+        def tick(ptr, _timeout):
+            presented.append(v._last_video_present)
+            item = next(ticks, None)
+            if item is None:
+                ctypes.cast(ptr, ctypes.POINTER(sdl2.SDL_Event)).contents.type = sdl2.SDL_QUIT
+                return 1
+            stamp, action = item
+            clock.perf_counter.return_value = stamp
+            update.side_effect = (lambda *args: -1) if action == "upload_failed" else upload
+            if action in ("frame", "upload_failed", "recovery"):
+                v._waiting_key = v._reassembler.waiting_keyframe = False
+                v._latest_frame = viewer.DecodedFrameSlot(64, 48, "bgra", viewer.av.VideoFrame(64, 48, "bgra"))
+                v._frame_dirty = True
+            if action == "upload_failed":
+                v._reassembler.waiting_keyframe = True
+            if action in ("frame", "pong"):
+                v.rtt_ms = 75 if action == "frame" else 83
+                v._rtt_samples.append((stamp, v.rtt_ms))
+            return 0
+
+        with (
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+            patch.object(viewer, "enable_dpi_awareness"),
+            patch.object(viewer, "time") as clock,
+            patch.object(sdl2, "SDL_WaitEventTimeout", tick),
+            patch.object(sdl2, "SDL_UpdateTexture") as update,
+            patch.object(sdl2, "SDL_SetWindowTitle") as rename,
+        ):
+            self.assertEqual(v.run(), 0)
+        self.assertEqual(presented, [0.0, 0.0, 10.1, 10.1, 10.1, 10.1, 10.1, 12.12, 12.12])
+        titles = [call.args[1].decode() for call in rename.call_args_list]
+        self.assertIn("网络 RTT 等待回复", titles[0])
+        self.assertIn("网络 RTT 75ms", titles[1])
+        self.assertIn("画面已 0.5 秒未更新 · 等待关键帧", titles[2])
+        self.assertIn("网络 RTT 等待回复 · 画面已 2.0 秒未更新", titles[-3])
+        self.assertIn("网络 RTT 等待回复", titles[-2])
+        self.assertNotIn("未更新", titles[-2])
+        self.assertIn("网络 RTT 83ms", titles[-1])
+
     def test_burst_keeps_every_video_packet_without_repeating_timer_work(self):
         v = self.v
         v._reassembler.feed = Mock(return_value=None)

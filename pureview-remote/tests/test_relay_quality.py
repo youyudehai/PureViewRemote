@@ -109,6 +109,16 @@ class RelayQualityTests(unittest.TestCase):
         self.run_stats(35)
         self.assertEqual(len(self.requests), 1)
 
+    def test_fast_pongs_with_frequent_video_repairs_keep_quality_steady(self):
+        self.start()
+        for fid in range(40):
+            self.v._record_repair(fid, self.now)
+            self.v._record_repair(fid, self.now + 0.02)
+            self.run_stats(1, rtts=(5, 7))
+        self.assertEqual(len(self.requests), 1)
+        self.run_stats(20, rtts=(5, 7))
+        self.assertEqual(len(self.requests), 2)
+
     def test_first_raise_after_clean_window_then_30s_apart_without_delaying_backoff(self):
         self.start()
         started = self.now

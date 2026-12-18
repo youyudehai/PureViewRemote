@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
 from cursor_win import WindowsCursorTracker
+import session_path
 from mp4_parser import MediaSample, StreamInitInfo
 from udp_proto import (
     C_AUTH,
@@ -46,7 +47,7 @@ from udp_proto import (
     S_PONG,
     S_VIDEO_CHUNK,
     S_VIDEO_CONFIG,
-    VIDEO_CHUNK_HDR,
+    REPAIR_WINDOW,
     avcc_to_annexb_headers,
     codec_name_to_id,
     disable_udp_connreset,
@@ -75,15 +76,24 @@ class UdpClient:
     seen_req_ids: set[int] = field(default_factory=set)
     grant: AuthGrant | None = field(default=None, repr=False)
     auth_retry_until: float = 0.0
+    path: session_path.SessionPath | None = field(default=None, repr=False)
 
 
 class _UdpPacer:
     """Pace UDP chunks without holding the GIL while waiting for their send deadlines."""
 
+    @dataclass(slots=True)
+    class _Frame:
+        addrs: list[tuple[str, int]]
+        chunks: list[bytes]
+        key: bool
+        fps: int
+        expires: float
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending: tuple[list[tuple[str, int]], list[bytes], bool, int] | None = None
+        self._pending: list[_UdpPacer._Frame] = []
         self._retx_queue: list[tuple[tuple[str, int], list[bytes]]] = []
         self._sock: socket.socket | None = None
         self._stop = False
@@ -103,7 +113,7 @@ class _UdpPacer:
         with self._cond:
             self._stop = True
             self._epoch += 1
-            self._pending = None
+            self._pending.clear()
             self._retx_queue.clear()
             self._cond.notify_all()
         if self._thread and self._thread.is_alive():
@@ -115,19 +125,25 @@ class _UdpPacer:
         with self._cond:
             # Also invalidate any frame or retransmission already dequeued.
             self._epoch += 1
-            self._pending = None
+            self._pending.clear()
             self._retx_queue.clear()
 
     def enqueue(self, addrs: list[tuple[str, int]], chunks: list[bytes], is_keyframe: bool, target_fps: int) -> None:
         with self._cond:
-            # Always keep at most 1 waiting frame; never let a delta frame overwrite an unsent keyframe
-            if self._pending is not None and self._pending[2] and not is_keyframe:
-                return
-            self._pending = (addrs, chunks, is_keyframe, target_fps)
+            # P-frames depend on their predecessors. Absorb a brief scheduling
+            # stall or a large IDR without discarding its first three deltas.
+            if is_keyframe:
+                self._pending.clear()
+            elif self._pending and len(self._pending) >= 3 + int(self._pending[0].key):
+                # Overload: preserve the front of the chain and replace its
+                # tail with the latest frame. Never overwrite an unsent IDR.
+                self._pending.pop()
+            expires = time.perf_counter() + min(0.075, 3 / max(15, target_fps))
+            self._pending.append(self._Frame(addrs, chunks, is_keyframe, target_fps, expires))
             self._cond.notify()
 
     def enqueue_retransmit(self, addr: tuple[str, int], chunks: list[bytes]) -> None:
-        """High-priority selective NACK retransmission of missing keyframe chunks."""
+        """High-priority selective NACK retransmission of missing chunks."""
         if not chunks:
             return
         with self._cond:
@@ -137,7 +153,7 @@ class _UdpPacer:
             self._cond.notify()
 
     def _pace_send(self, sock: socket.socket, addrs: list[tuple[str, int]], chunks: list[bytes],
-                   gap: float, epoch: int, *, delta: bool = False) -> None:
+                   gap: float, epoch: int, *, coalesce: bool = False) -> None:
         # Each chunk fans out to all viewers. Limit the number of datagrams per
         # wake, including parity and retransmits, even after a scheduler stall.
         if not addrs:
@@ -154,9 +170,9 @@ class _UdpPacer:
         while i < n:
             if self._stop or epoch != self._epoch:
                 return
-            # Send the first chunk immediately. Coalesce deltas at the *last*
-            # chunk's deadline. Keyframes and NACKs retain per-chunk timing.
-            batch = min(3, limit, n - i) if delta and i and n > 8 else 1
+            # Send the first chunk immediately. Coalesce dense runs at the
+            # last chunk's deadline. Never send the batch ahead of schedule.
+            batch = min(3, limit, n - i) if coalesce and i and n > 8 else 1
             target = deadline + (batch - 1) * gap
             delay = target - time.perf_counter()
             if delay > 0:
@@ -194,7 +210,7 @@ class _UdpPacer:
                 retx_item = None
                 frame_item = None
                 with self._cond:
-                    while not self._stop and not self._retx_queue and self._pending is None:
+                    while not self._stop and not self._retx_queue and not self._pending:
                         self._cond.wait(timeout=0.5)
                     if self._stop:
                         return
@@ -202,8 +218,12 @@ class _UdpPacer:
                     if self._retx_queue:
                         retx_item = self._retx_queue.pop(0)
                     else:
-                        frame_item = self._pending
-                        self._pending = None
+                        # Bound queue age as well as depth. Keep an IDR even
+                        # after a stall, and always leave the newest frame.
+                        now = time.perf_counter()
+                        while len(self._pending) > 1 and not self._pending[0].key and self._pending[0].expires < now:
+                            self._pending.pop(0)
+                        frame_item = self._pending.pop(0)
 
                 sock = self._sock
                 if sock is None:
@@ -216,15 +236,20 @@ class _UdpPacer:
 
                 if frame_item is None:
                     continue
-                addrs, chunks, is_key, target_fps = frame_item
-                n = len(chunks)
-                if is_key:
-                    gap = 0.00019
+                n = max(1, len(frame_item.chunks))
+                period = 1 / max(15, frame_item.fps)
+                if frame_item.key:
+                    # At 60 fps a 300 kB IDR at a fixed 190 µs would occupy
+                    # over three frame periods. Allow 1.25 periods where possible.
+                    gap = max(0.00007, min(0.00019, 1.25 * period / n))
                 else:
-                    # Preserve the original 45% frame budget and 110–220 µs limits.
-                    ideal = (0.45 / max(30, target_fps)) / max(1, n)
-                    gap = max(0.00011, min(0.00022, ideal))
-                self._pace_send(sock, addrs, chunks, gap, epoch, delta=not is_key)
+                    # Retain normal pacing. The old 110 µs floor saturated
+                    # near 76 Mbps of video once FEC packets were included.
+                    ideal = 0.45 / max(30, frame_item.fps) / n
+                    normal = max(0.00011, min(0.00022, ideal))
+                    gap = max(0.000055, min(normal, 0.85 * period / n))
+                self._pace_send(sock, frame_item.addrs, frame_item.chunks, gap, epoch,
+                                coalesce=not frame_item.key or gap < 0.00019)
         finally:
             if timer_raised:
                 try:
@@ -266,10 +291,9 @@ class PureViewUdpServer:
         self._codec_id: int = CODEC_H264
         self._nal_len_size: int = 4
         self._annexb_headers: bytes = b""
-        self._last_nack_restart: float = 0.0
-        # Selective 1-RTT Keyframe Chunk NACK cache (latest keyframe only)
-        self._kf_cache_fid: int = 0
-        self._kf_cache_chunks: dict[int, bytes] = {}
+        # Retain packet references only for the latest key and a short tail of
+        # dependent frames. A new connection cannot replay another's frames.
+        self._repair_cache: dict[int, tuple[float, list[UdpClient], list[bytes]]] = {}
 
     @property
     def client_count(self) -> int:
@@ -311,6 +335,7 @@ class PureViewUdpServer:
         self._gc_task = None
         self._cursor_task = None
         self._pacer.stop()
+        self._repair_cache.clear()
         self.clients.clear()
         self._challenges.clear()
         self._pending_auth.clear()
@@ -375,8 +400,7 @@ class PureViewUdpServer:
 
     def clear_video_queue(self) -> None:
         self._pacer.clear_pending()
-        self._kf_cache_chunks.clear()
-        self._kf_cache_fid = 0
+        self._repair_cache.clear()
 
     def notify_video_settings(self, update: dict) -> None:
         self._broadcast_json(S_CTRL_JSON, update)
@@ -409,7 +433,11 @@ class PureViewUdpServer:
         }
 
     def _send_auth_state(self, addr: tuple[str, int]) -> None:
-        self._send_json(addr, S_AUTH_OK, self.parent._build_viewer_state())
+        state = self.parent._build_viewer_state()
+        client = self.clients.get(addr)
+        if client and client.path and addr[0] == "127.0.0.1":
+            state = dict(state, path_key=client.path.key.hex())
+        self._send_json(addr, S_AUTH_OK, state)
         # Never replay the previous session's codec headers after a restart.
         video = self.parent.video
         if video.is_running and video.init_info is not None:
@@ -424,10 +452,6 @@ class PureViewUdpServer:
         if not targets:
             return
 
-        if sample.is_keyframe:
-            for c in targets:
-                c.needs_keyframe = False
-
         # Convert length-prefixed AVC/HEVC from either muxer to Annex-B. AV1 uses raw OBU.
         if self._codec_id in (CODEC_H264, CODEC_HEVC):
             prefix = self._annexb_headers if sample.is_keyframe else b""
@@ -435,10 +459,10 @@ class PureViewUdpServer:
         else:
             elem = sample.sample_data
 
-        self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
+        fid = (self._frame_id + 1) & 0xFFFFFFFF
         chunks = pack_video_chunks(
             elem,
-            frame_id=self._frame_id,
+            frame_id=fid,
             is_keyframe=sample.is_keyframe,
             codec_id=self._codec_id,
             stream_gen=self._stream_gen,
@@ -446,16 +470,18 @@ class PureViewUdpServer:
         )
         if not chunks:
             return
+        self._frame_id = fid
 
-        # Cache latest keyframe's data chunks so C_CHUNK_NACK can retransmit lost chunks in 1 RTT!
+        # Data chunks are packed in index order with parity interleaved. Keep
+        # the first (keyframe) entry until the next key replaces this GOP.
         if sample.is_keyframe:
-            kmap: dict[int, bytes] = {}
-            for pkt in chunks:
-                if len(pkt) >= VIDEO_CHUNK_HDR.size and pkt[2] == S_VIDEO_CHUNK:
-                    idx = struct.unpack_from(">H", pkt, 9)[0]
-                    kmap[idx] = pkt
-            self._kf_cache_fid = self._frame_id
-            self._kf_cache_chunks = kmap
+            self._repair_cache.clear()
+            for c in targets:
+                c.needs_keyframe = False
+        elif len(self._repair_cache) >= REPAIR_WINDOW + 1:
+            del self._repair_cache[list(self._repair_cache)[1]]
+        expires = time.monotonic() + (2.5 if sample.is_keyframe else 0.150)
+        self._repair_cache[fid] = (expires, targets, [p for p in chunks if p[2] == S_VIDEO_CHUNK])
 
         # Pacing runs outside the event loop that handles input and PING.
         addrs = [c.addr for c in targets]
@@ -470,12 +496,52 @@ class PureViewUdpServer:
             if c.audio_enabled:
                 self._send(c.addr, pkt)
 
+    def _access_state(self):
+        cfg = self.parent.config
+        return self.parent._auth_hash(dict(device=cfg.device_id, pin=cfg.pin, token=cfg.token_secret,
+                                           password=cfg.password_public_key, unattended=cfg.unattended_active,
+                                           approval=cfg.require_approval))
+
+    def _handle_path(self, data, addr):
+        # EasyTier no-TUN delivers locally. Never enable migration on a raw
+        # LAN / Internet socket, for an unapproved client, or over another login.
+        if (addr[0] != "127.0.0.1" or self.parent._stopping or addr in self._pending_auth
+                or addr in self._challenges):
+            return
+        now = time.monotonic()
+        for client in self.clients.values():
+            path, grant = client.path, client.grant
+            if (not path or not grant or now - client.last_seen > 12
+                    or client.addr[0] != "127.0.0.1"
+                    or self.clients.get(addr, client) is not client):
+                continue
+            if (path.access_state != self._access_state() or
+                    (grant.policy == "trusted" and not self.parent.config.is_trusted(grant.public_key))):
+                client.path = None
+                continue
+            reply = path.handle(data, addr, now)
+            if not reply:
+                continue
+            packet, move = reply
+            if move:
+                # No await: input, video, and control ACKs transfer together.
+                del self.clients[client.addr]
+                client.addr = addr
+                client.last_seen = now
+                client.auth_retry_until = 0
+                self.clients[addr] = client
+            self._send(addr, packet)
+            return
+
     def on_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         if len(data) < 3 or data[:2] != MAGIC:
             return
         ptype = data[2]
         body = data[3:]
 
+        if ptype in (session_path.PROBE, session_path.COMMIT):
+            self._handle_path(data, addr)
+            return
         if ptype == C_HELLO:
             self._send(addr, MAGIC + bytes([S_HELLO_OK]))
             return
@@ -516,15 +582,24 @@ class PureViewUdpServer:
             code = body[1:].decode("ascii", errors="ignore")
             self.parent.input_ctrl.key_event(code, down)
         elif ptype == C_NACK:
-            client.needs_keyframe = True
+            # Legacy viewers may send this *after* recovering a new keyframe.
+            # It has no way to force an IDR and would mute the entire next GOP.
+            return
         elif ptype == C_CHUNK_NACK:
             parsed = unpack_chunk_nack(body)
-            if parsed is not None:
-                req_fid, indices = parsed
-                if req_fid == self._kf_cache_fid and self._kf_cache_chunks:
-                    retx = [self._kf_cache_chunks[i] for i in indices if i in self._kf_cache_chunks]
-                    if retx:
-                        self._pacer.enqueue_retransmit(addr, retx)
+            if parsed is None or client.last_seen - client.last_nack_time < 0.010:
+                return
+            req_fid, indices = parsed
+            cached = self._repair_cache.get(req_fid)
+            if cached is None:
+                return
+            expires, targets, packets = cached
+            if client.last_seen >= expires or not any(c is client for c in targets):
+                return
+            retx = [packets[i] for i in indices if i < len(packets)]
+            if retx:
+                client.last_nack_time = client.last_seen
+                self._pacer.enqueue_retransmit(addr, retx)
         elif ptype == C_DISCONNECT:
             self.clients.pop(addr, None)
             self.parent.input_ctrl.release_all()
@@ -646,6 +721,8 @@ class PureViewUdpServer:
                 self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
                 return
             client.auth_retry_until = time.monotonic() + 12.0
+            if addr[0] == "127.0.0.1" and msg.get("path_v") == 1 and grant.public_key:
+                client.path = session_path.SessionPath(self._access_state())
         finally:
             if self._pending_auth.get(addr) is grant:
                 self._pending_auth.pop(addr)

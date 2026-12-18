@@ -292,12 +292,10 @@ class EasyTierManager:
         # Only enable KCP proxy in TUN mode; in no-tun smoltcp port-forward mode KCP proxy breaks forwarding
         if cfg.enable_kcp and not cfg.no_tun and "--enable-kcp-proxy" in supported:
             cmd.append("--enable-kcp-proxy")
-        # Keep EasyTier's default shortest path preference. Proactively punch
-        # direct links while allowing relay fallback on restrictive networks.
+        # EasyTier attempts direct links by default. --need-p2p would override
+        # the explicit --disable-p2p on a peer's manual relay-only path.
         if "--default-protocol" in supported:
             cmd += ["--default-protocol", "udp"]
-        if "--need-p2p" in supported:
-            cmd.append("--need-p2p")
         # Use China domestic STUN servers so Clash/VPN proxies never poison NAT classification into unpunchable Symmetric!
         if "--stun-servers" in supported:
             cmd += ["--stun-servers"] + list(DEFAULT_CHINA_STUN_SERVERS)

@@ -29,6 +29,7 @@ from node_metrics import NodeMetric, measurements, relay_caption
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
 from pairing import derive_easytier_credentials, format_device_id, normalize_device_id
 from paths import RESOURCE_DIR, is_frozen
+from relay_control import RelayControl
 from route_channel import RouteChannel
 from tls_cert import get_der_spki_pin
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
@@ -194,6 +195,7 @@ class EasyTierClientTunnel:
         self._viewer_proc: subprocess.Popen | None = None
         self._viewer_lock = threading.Lock()
         self._session_pipe = None
+        self._relays: RelayControl | None = None
         self._auth_reported = False
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -272,6 +274,9 @@ class EasyTierClientTunnel:
                         except (OSError, subprocess.TimeoutExpired):
                             pass
             self._terminate(viewer)
+            if self._relays is not None:
+                self._relays.close()
+                self._relays = None
             self._terminate(self._proc)
             self._proc = None
             if self._channel is not None:
@@ -308,6 +313,9 @@ class EasyTierClientTunnel:
         ]
         if self._channel and self._channel.name:
             base_args += ["--route-channel", self._channel.name]
+            if self._relays:
+                for caption in self._relays.captions:
+                    base_args += ["--relay-option", caption]
         if self._mode == "relay":
             base_args.append("--relay")
         if is_frozen():
@@ -334,14 +342,20 @@ class EasyTierClientTunnel:
         if proc is None:
             return True  # Tunnel-only clients may open the viewer later.
         exited = proc.poll() is not None
-        if not self._auth_reported and self._session_pipe is not None:
+        pipe = self._session_pipe
+        if pipe is not None:
             try:
-                accepted = self._session_pipe.poll() and self._session_pipe.recv_bytes(1) == b"A"
+                while pipe.poll():
+                    data = pipe.recv_bytes(8)
+                    if data == b"A" and not self._auth_reported:
+                        self._auth_reported = True
+                        self._emit("authenticated", f"已通过远端验证 · {self.link_summary}")
+                    elif not exited and self._auth_reported and self._relays:
+                        self._relays.message(data, pipe.send_bytes, time.monotonic())
+                if not exited and self._auth_reported and self._relays:
+                    self._relays.tick(pipe.send_bytes, time.monotonic())
             except (EOFError, OSError):
-                accepted = False
-            if accepted:
-                self._auth_reported = True
-                self._emit("authenticated", f"已通过远端验证 · {self.link_summary}")
+                pass  # Pipe closure can precede process exit.
         if exited:
             self.connected = False
             self._emit("stopped", "远控窗口已关闭，连接已断开。")
@@ -388,6 +402,9 @@ class EasyTierClientTunnel:
         proc = self._proc
         if not self.connected or not proc or proc.poll() is not None or self._stop_evt.is_set():
             return {}
+        relays = self._relays
+        if relays and relays.selected:
+            return relays.node_metrics()
         rows = self._query_cli_json("peer", timeout=1.2, verbose=True)
         if proc is not self._proc or self._stop_evt.is_set():
             return {}
@@ -507,7 +524,7 @@ class EasyTierClientTunnel:
             str(core), "--ipv4", f"{local_ip}/24", "--no-tun", "--use-smoltcp",
             "-l", f"udp://{bind_ip}:{listen}", "-l", f"tcp://{bind_ip}:{listen}",
             *private_args,
-            "--default-protocol", "tcp" if tcp_retry else "udp", "--need-p2p",
+            "--default-protocol", "tcp" if tcp_retry else "udp",
             "--stun-servers", *DEFAULT_CHINA_STUN_SERVERS,
             "--network-name", name, "--network-secret", secret,
             "--rpc-portal", f"127.0.0.1:{self.rpc_port}",
@@ -565,6 +582,10 @@ class EasyTierClientTunnel:
                     self._emit("error", "EasyTier 启动后退出，请检查节点和本机端口是否可用。")
                     return
                 if _probe_udp_hello(self.connect_host, self.local_udp_port, min(1.0, left)):
+                    self._relays = RelayControl(
+                        core, name, secret, local_ip, self.remote_ip, self.remote_udp_port,
+                        self.local_udp_port, self.peers, dict(zip(self.peers, peers)),
+                    )
                     self._mesh_ready(auto_open, start + MESH_TIMEOUT)
                     return
                 if time.monotonic() >= next_inspect and not self._stop_evt.is_set():
@@ -622,7 +643,24 @@ class EasyTierClientTunnel:
         pending = ""
         next_route_check = time.monotonic() + (0.25 if mode == "relay" else 2.5)
         published = True
+        selected = 0
         while self._viewer_active():
+            # Continue to keep the original automatic mesh warm. Its route
+            # observations must never overwrite a confirmed manual selection.
+            if self._relays and selected != self._relays.selected:
+                selected = self._relays.selected
+                pending = ""
+                if selected:
+                    self._relay_label = self._relays.captions[selected - 1]
+                    self._set_route("relay", f"手动中继 · {self._relay_label}")
+                else:
+                    self._relay_label = self._mode = ""
+                    self._channel.publish("")
+                    published = False
+                    next_route_check = self._next_label_check = 0.0
+            if selected:
+                self._stop_evt.wait(0.1)
+                continue
             if self._proc.poll() is not None:
                 self.connected = False
                 self._emit("stopped", "远程隧道已断开，请重新连接。")
@@ -634,6 +672,8 @@ class EasyTierClientTunnel:
             _, found, direct, summary = self._inspect_easytier_progress(time.monotonic() + 1, check_connector=False)
             if not self._viewer_active():
                 return
+            if self._relays and self._relays.selected:
+                continue
             next_route_check = time.monotonic() + 2.5
             candidate = self._route_mode(direct, summary) if found else ""
             if not candidate or self._stop_evt.is_set():

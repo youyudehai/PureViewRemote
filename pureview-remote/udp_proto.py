@@ -6,7 +6,8 @@ import ctypes
 import os
 import socket
 import struct
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 MAGIC = b"PV"
 
@@ -65,6 +66,9 @@ S_CURSOR_SHAPE = 0x94
 # MTU-safe payload per UDP datagram (1180 + 20 hdr = 1200B, avoids IP fragmentation over PPPoE / EasyTier / VPN)
 MAX_CHUNK_PAYLOAD = 1180
 FEC_GROUP_SIZE = 8
+REPAIR_WINDOW = 8  # Maximum number of P-frames held for an earlier missing reference.
+_DELTA_DEADLINE = 0.100
+_KEY_DEADLINE = 0.350
 
 # Codec IDs packed into video chunk flags
 CODEC_H264 = 0
@@ -247,7 +251,7 @@ def pack_video_chunks(
 
 
 def pack_chunk_nack(frame_id: int, missing_indices: list[int]) -> bytes:
-    """Build C_CHUNK_NACK packet asking server to retransmit up to 48 missing chunks of an incomplete keyframe."""
+    """Request at most 48 missing data packets from one recent video frame."""
     sel = missing_indices[:48]
     buf = bytearray(MAGIC + bytes([C_CHUNK_NACK]) + struct.pack(">IH", frame_id & 0xFFFFFFFF, len(sel)))
     for idx in sel:
@@ -259,9 +263,9 @@ def unpack_chunk_nack(body: bytes) -> tuple[int, list[int]] | None:
     if len(body) < 6:
         return None
     fid, cnt = struct.unpack_from(">IH", body, 0)
-    if cnt == 0 or len(body) < 6 + cnt * 2:
+    if not 1 <= cnt <= 48 or len(body) != 6 + cnt * 2:
         return None
-    indices = [struct.unpack_from(">H", body, 6 + i * 2)[0] for i in range(cnt)]
+    indices = list(dict.fromkeys(struct.unpack_from(f">{cnt}H", body, 6)))
     return fid, indices
 
 
@@ -275,21 +279,54 @@ class AssembledFrame:
     data: bytes
 
 
+@dataclass
+class _Assembly:
+    flags: int
+    cap_ms: int
+    parts: list[bytes | None]
+    created: float
+    last_rx: float
+    received: int = 0
+    parity: dict[tuple[int, int], tuple[int, bytes]] = field(default_factory=dict)
+
+    def recover(self) -> int:
+        # An overlapping tail parity group can unlock one earlier group.
+        repaired = 0
+        while self.parity and self.received < len(self.parts):
+            before = repaired
+            for (start, count), (length, block) in list(self.parity.items()):
+                group = self.parts[start:start + count]
+                missing = group.count(None)
+                if missing > 1:
+                    continue
+                del self.parity[start, count]
+                if not missing:
+                    continue
+                blocks = [block]
+                for chunk in group:
+                    if chunk is not None:
+                        blocks.append(chunk)
+                        length ^= len(chunk)
+                if 0 < length <= MAX_CHUNK_PAYLOAD:
+                    self.parts[start + group.index(None)] = _xor_fixed_blocks(blocks, len(block))[:length]
+                    self.received += 1
+                    repaired += 1
+            if repaired == before:
+                break
+        return repaired
+
+
+def _after(fid: int, base: int) -> bool:
+    return 0 < ((fid - base) & 0xFFFFFFFF) < 0x80000000
+
+
 class FrameReassembler:
-    """Zero-lag UDP frame reassembler with protected keyframe slot, interleaved XOR FEC, and selective Chunk NACK."""
+    """Release intact frames immediately, holding dependents only for bounded repairs."""
 
     def __init__(self) -> None:
-        # fid -> [flags, gen, cap_ms, total, got, parts, fec_list, created_ts, last_rx_ts]
-        self._frames: dict[int, list] = {}
-        self._stream_gen: int | None = None
-        # Dedicated protected slot for the newest incomplete keyframe (NEVER evicted by arriving delta frames!)
-        self._kf_fid: int = 0
-        self._kf_entry: list | None = None
-        self.waiting_keyframe: bool = True
-        self.highest_completed_id: int = 0
-        self.highest_seen_id: int = 0
-        self.incomplete_drops: int = 0
-        self.fec_recoveries: int = 0
+        self.incomplete_drops = 0
+        self.fec_recoveries = 0
+        self.reset()
 
     def accept_generation(self, gen: int) -> bool:
         """Ignore late UDP packets from an old encoder, including 255 -> 0 wrap."""
@@ -302,221 +339,191 @@ class FrameReassembler:
         return True
 
     def reset(self) -> None:
-        self._stream_gen = None
+        self._stream_gen: int | None = None
         self.waiting_keyframe = True
-        self._frames.clear()
-        self._kf_fid = 0
-        self._kf_entry = None
+        self._frames: dict[int, _Assembly] = {}
+        self._kf_fid: int | None = None
+        self._kf_entry: _Assembly | None = None
         self.highest_completed_id = 0
         self.highest_seen_id = 0
+        self._have_completed = False
+        self._nack_fid: int | None = None
+        self._nack_count = 0
+        self._next_nack = 0.0
 
     def get_keyframe_progress(self) -> tuple[int, int, int] | None:
-        """Return (frame_id, received_chunks, total_chunks) for the in-progress keyframe, if any."""
-        if self._kf_entry is None:
+        entry = self._kf_entry
+        if entry is None or self._kf_fid is None:
             return None
-        return self._kf_fid, self._kf_entry[4], self._kf_entry[3]
+        return self._kf_fid, entry.received, len(entry.parts)
+
+    def _lost_reference(self) -> None:
+        self.incomplete_drops += 1
+        self._frames.clear()
+        self._kf_entry = None
+        self.waiting_keyframe = True
 
     def get_missing_keyframe_chunks(self, min_idle_s: float = 0.045, max_count: int = 48) -> tuple[int, list[int]] | None:
-        """Return missing chunk indices for the in-progress keyframe so the viewer can request 1-RTT selective NACK."""
-        import time as _time
         entry = self._kf_entry
-        if entry is None:
+        if entry is None or self._kf_fid is None:
             return None
-        now = _time.monotonic()
-        # Expire ancient incomplete keyframe (> 2.5s)
-        if (now - entry[7]) > 2.5:
-            self._kf_entry = None
-            self._kf_fid = 0
+        now = time.monotonic()
+        if now - entry.created > _KEY_DEADLINE:
+            self._lost_reference()
             return None
-        # Request NACK once chunks have arrived and either burst paused (>= min_idle_s) or keyframe age > 80ms
-        if (now - entry[8]) < min_idle_s and (now - entry[7]) < 0.08:
+        # Do not request the as-yet-unsent tail of a large key on a busy path.
+        if now - entry.last_rx < min_idle_s:
             return None
-        parts: list[bytes | None] = entry[5]
-        missing = [i for i, p in enumerate(parts) if p is None]
-        if not missing:
-            return None
-        return self._kf_fid, missing[:max_count]
+        missing = [i for i, part in enumerate(entry.parts) if part is None]
+        return (self._kf_fid, missing[:max_count]) if missing else None
 
-    def _get_or_create(self, fid: int, flags: int, gen: int, cap_ms: int, total: int) -> list | None:
-        import time as _time
-        now = _time.monotonic()
-        is_key = bool(flags & 1)
+    def get_missing_chunks(self) -> tuple[int, list[int]] | None:
+        """Poll every ~10 ms. Repair only the earliest undecodable reference."""
+        now = time.monotonic()
+        if now < self._next_nack:
+            return None
+        if self.waiting_keyframe:
+            request = self.get_missing_keyframe_chunks(min_idle_s=0.012)
+            if not request:
+                return None
+            fid, indices = request
+            limit = 8
+        elif self._frames:
+            fid = (self.highest_completed_id + 1) & 0xFFFFFFFF
+            entry = self._frames.get(fid)
+            first = min(e.created for e in self._frames.values())
+            if now - first > _DELTA_DEADLINE:
+                self._lost_reference()
+                return None
+            if entry is not None:
+                if now - entry.last_rx < 0.008:
+                    return None
+                indices = [i for i, part in enumerate(entry.parts) if part is None][:48]
+                if not indices:
+                    return None
+            else:
+                # A later frame arrived first. Allow brief reordering before
+                # requesting the missing frame even if *all* its packets were lost.
+                if now - first < 0.008:
+                    return None
+                indices = list(range(48))
+            limit = 3
+        else:
+            return None
+        if self._nack_fid != fid:
+            self._nack_fid = fid
+            self._nack_count = 0
+        if self._nack_count >= limit:
+            return None
+        self._nack_count += 1
+        self._next_nack = now + 0.020
+        return fid, indices
 
-        if is_key:
-            if self._kf_entry is not None and self._kf_fid == fid:
-                self._kf_entry[8] = now
+    def _get_or_create(self, fid: int, flags: int, cap_ms: int, total: int, now: float) -> _Assembly | None:
+        if self._have_completed and not _after(fid, self.highest_completed_id):
+            return None
+        if flags & 1:
+            if self._kf_fid == fid:
+                if self._kf_entry and now - self._kf_entry.created > _KEY_DEADLINE:
+                    self._lost_reference()
                 return self._kf_entry
-            if self._kf_entry is not None and fid < self._kf_fid and (self._kf_fid - fid) < 10000:
-                return None  # Ignore older keyframe once newer keyframe has started
+            if self._kf_fid is not None and not _after(fid, self._kf_fid):
+                return None
             if self._kf_entry is not None:
                 self.incomplete_drops += 1
-            entry = [flags, gen, cap_ms, total, 0, [None] * total, [], now, now]
+            # A new key supersedes stale deltas. Keep any *later* deltas that
+            # arrived first, but never allow them to advance past the key.
+            self._frames = {i: e for i, e in self._frames.items() if _after(i, fid)}
+            if self._kf_fid is None:
+                self.highest_seen_id = fid
             self._kf_fid = fid
-            self._kf_entry = entry
-            return entry
+            self._kf_entry = _Assembly(flags, cap_ms, [None] * total, now, now)
+            self.waiting_keyframe = True
+            return self._kf_entry
 
-        # While waiting for a keyframe, ignore delta frames completely so they never pollute buffers or drop keyframes
-        if self.waiting_keyframe:
+        if self.waiting_keyframe and self._kf_entry is None:
             return None
-
+        base = self._kf_fid if self._kf_entry is not None else self.highest_completed_id
+        assert base is not None
+        distance = (fid - base) & 0xFFFFFFFF
+        if not 1 <= distance <= REPAIR_WINDOW:
+            if REPAIR_WINDOW < distance < 0x80000000 and self._kf_entry is None:
+                self._lost_reference()
+            return None
         entry = self._frames.get(fid)
         if entry is None:
-            if len(self._frames) >= 3:
-                oldest = min(self._frames.keys())
-                if oldest < fid:
-                    self._frames.pop(oldest, None)
-                    self.incomplete_drops += 1
-            entry = [flags, gen, cap_ms, total, 0, [None] * total, [], now, now]
+            entry = _Assembly(flags, cap_ms, [None] * total, now, now)
             self._frames[fid] = entry
-        else:
-            entry[8] = now
         return entry
 
-    def _try_fec_recover(self, entry: list) -> None:
-        total: int = entry[3]
-        parts: list[bytes | None] = entry[5]
-        fecs: list[tuple[int, int, int, bytes]] = entry[6]
-        if not fecs or entry[4] >= total:
-            return
-        progressed = True
-        while progressed and entry[4] < total:
-            progressed = False
-            remaining_fecs = []
-            for grp_start, grp_len, xor_len, parity in fecs:
-                missing_idx = -1
-                missing_cnt = 0
-                for idx in range(grp_start, min(total, grp_start + grp_len)):
-                    if parts[idx] is None:
-                        missing_idx = idx
-                        missing_cnt += 1
-                        if missing_cnt > 1:
-                            break
-                if missing_cnt == 0:
-                    continue
-                if missing_cnt == 1 and missing_idx >= 0:
-                    present_blocks = [parity]
-                    rec_len = xor_len
-                    for idx in range(grp_start, min(total, grp_start + grp_len)):
-                        if idx != missing_idx:
-                            blk = parts[idx]
-                            assert blk is not None
-                            present_blocks.append(blk)
-                            rec_len ^= len(blk)
-                    width = len(parity)
-                    if 0 <= rec_len <= width:
-                        recovered = _xor_fixed_blocks(present_blocks, width)[:rec_len]
-                        parts[missing_idx] = recovered
-                        entry[4] += 1
-                        self.fec_recoveries += 1
-                        progressed = True
-                else:
-                    remaining_fecs.append((grp_start, grp_len, xor_len, parity))
-            fecs = remaining_fecs
-            entry[6] = fecs
-
-    def _complete_entry(self, fid: int, entry: list) -> AssembledFrame:
-        is_key = bool(entry[0] & 1)
-        parts = entry[5]
-        if is_key and self._kf_fid == fid:
-            self._kf_entry = None
-            self._kf_fid = 0
-            self.waiting_keyframe = False
-        else:
-            self._frames.pop(fid, None)
-        if fid > self.highest_completed_id or (self.highest_completed_id - fid) >= 10000:
-            self.highest_completed_id = fid
-        self._prune_older(fid)
+    def _complete(self, fid: int, entry: _Assembly) -> AssembledFrame:
+        assert self._stream_gen is not None
+        self.highest_completed_id = fid
+        self._have_completed = True
         return AssembledFrame(
-            frame_id=fid,
-            is_keyframe=is_key,
-            codec_id=(entry[0] >> 1) & 0x03,
-            stream_gen=entry[1],
-            capture_ts_ms=entry[2],
-            data=b"".join(p for p in parts if p is not None),
+            frame_id=fid, is_keyframe=bool(entry.flags & 1),
+            codec_id=(entry.flags >> 1) & 0x03, stream_gen=self._stream_gen,
+            capture_ts_ms=entry.cap_ms, data=b"".join(entry.parts),
         )
+
+    def pop_ready(self) -> AssembledFrame | None:
+        """Drain contiguous buffered deltas after feed() returns a repaired frame."""
+        if self.waiting_keyframe or not self._frames:
+            return None
+        fid = (self.highest_completed_id + 1) & 0xFFFFFFFF
+        entry = self._frames.get(fid)
+        if entry is None or entry.received != len(entry.parts):
+            return None
+        if time.monotonic() - entry.created > _DELTA_DEADLINE:
+            self._lost_reference()
+            return None
+        del self._frames[fid]
+        return self._complete(fid, entry)
 
     def feed(self, datagram: bytes) -> AssembledFrame | None:
         if len(datagram) < 3 or datagram[:2] != MAGIC:
             return None
         ptype = datagram[2]
-
         if ptype == S_VIDEO_CHUNK:
-            if len(datagram) < VIDEO_CHUNK_HDR.size:
+            if not VIDEO_CHUNK_HDR.size < len(datagram) <= VIDEO_CHUNK_HDR.size + MAX_CHUNK_PAYLOAD:
                 return None
-            _magic, _pt, flags, gen, fid, idx, total, cap_ms = VIDEO_CHUNK_HDR.unpack_from(datagram, 0)
-            if total == 0 or idx >= total:
+            _, _, flags, gen, fid, idx, total, cap_ms = VIDEO_CHUNK_HDR.unpack_from(datagram)
+            if idx >= total:
                 return None
-            if not self.accept_generation(gen):
+        elif ptype == S_VIDEO_FEC:
+            if len(datagram) != VIDEO_FEC_HDR.size + MAX_CHUNK_PAYLOAD:
                 return None
-            if fid <= self.highest_completed_id and (self.highest_completed_id - fid) < 10000:
+            _, _, flags, gen, fid, start, count, total, cap_ms, length = VIDEO_FEC_HDR.unpack_from(datagram)
+            if not 2 <= count <= FEC_GROUP_SIZE or start + count > total:
                 return None
-            if fid > self.highest_seen_id:
-                self.highest_seen_id = fid
-
-            is_key = bool(flags & 1)
-            if not is_key and self.waiting_keyframe:
-                return None
-
-            payload = datagram[VIDEO_CHUNK_HDR.size :]
-            if total == 1:
-                if is_key:
-                    self.waiting_keyframe = False
-                self.highest_completed_id = fid
-                self._prune_older(fid)
-                return AssembledFrame(
-                    frame_id=fid,
-                    is_keyframe=is_key,
-                    codec_id=(flags >> 1) & 0x03,
-                    stream_gen=gen,
-                    capture_ts_ms=cap_ms,
-                    data=payload,
-                )
-
-            entry = self._get_or_create(fid, flags, gen, cap_ms, total)
-            if entry is None or entry[3] != total:
-                return None
-            parts = entry[5]
-            if parts[idx] is None:
-                parts[idx] = payload
-                entry[4] += 1
-                self._try_fec_recover(entry)
-                if entry[4] >= total:
-                    return self._complete_entry(fid, entry)
+        else:
             return None
 
-        if ptype == S_VIDEO_FEC:
-            if len(datagram) <= VIDEO_FEC_HDR.size:
-                return None
-            _magic, _pt, flags, gen, fid, grp_start, grp_len, total, cap_ms, xor_len = VIDEO_FEC_HDR.unpack_from(datagram, 0)
-            if total < 2 or grp_len < 2 or grp_start + grp_len > total:
-                return None
-            if not self.accept_generation(gen):
-                return None
-            if fid <= self.highest_completed_id and (self.highest_completed_id - fid) < 10000:
-                return None
-            if fid > self.highest_seen_id:
-                self.highest_seen_id = fid
-
-            if not (flags & 1) and self.waiting_keyframe:
-                return None
-
-            parity = datagram[VIDEO_FEC_HDR.size :]
-            entry = self._get_or_create(fid, flags, gen, cap_ms, total)
-            if entry is None or entry[3] != total:
-                return None
-            entry[6].append((grp_start, grp_len, xor_len, parity))
-            self._try_fec_recover(entry)
-            if entry[4] >= total:
-                return self._complete_entry(fid, entry)
+        if not self.accept_generation(gen):
             return None
-
-        return None
-
-    def _prune_older(self, fid: int) -> None:
-        # Prune older delta frames only; protected keyframe slot is never killed by delta frames!
-        for k in [k for k in self._frames.keys() if k < fid]:
-            self._frames.pop(k, None)
-            self.incomplete_drops += 1
+        now = time.monotonic()
+        entry = self._get_or_create(fid, flags, cap_ms, total, now)
+        if entry is None or entry.flags != flags or len(entry.parts) != total or entry.cap_ms != cap_ms:
+            return None
+        if _after(fid, self.highest_seen_id):
+            self.highest_seen_id = fid
+        if ptype == S_VIDEO_CHUNK:
+            if entry.parts[idx] is not None:
+                return None
+            entry.parts[idx] = datagram[VIDEO_CHUNK_HDR.size:]
+            entry.received += 1
+        else:
+            entry.parity[start, count] = (length, datagram[VIDEO_FEC_HDR.size:])
+        entry.last_rx = now
+        if entry.parity:
+            self.fec_recoveries += entry.recover()
+        if entry.received != total:
+            return None
+        if flags & 1:
+            self._kf_entry = None
+            self.waiting_keyframe = False
+            return self._complete(fid, entry)
+        return self.pop_ready()
 
 
 # ---------------------------------------------------------------------------

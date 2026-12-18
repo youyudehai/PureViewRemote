@@ -313,7 +313,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.5.1")
+        self.root.title("PureView Remote v1.5.2")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -480,7 +480,7 @@ class PureViewGUI:
             icon(header, "screen", size=32).pack(side="left", padx=(0, p(9)))
         self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
         self._caption(header, " Remote", size=16, fg="#b4c0de").pack(side="left")
-        self._caption(header, "v1.5.1", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
+        self._caption(header, "v1.5.2", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=34).pack(side="right")
         self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=34)
         self.btn_theme.pack(side="right", padx=p(9))

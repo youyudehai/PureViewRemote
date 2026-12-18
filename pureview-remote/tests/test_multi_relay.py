@@ -31,7 +31,8 @@ class MultiRelayTests(unittest.TestCase):
             ):
                 args = EasyTierManager(cfg.easytier).build_command(Path("dummy"))
             self.assertEqual([args[i + 1] for i, v in enumerate(args) if v == "--peers"], nodes)
-            self.assertIn("--need-p2p", args)
+            self.assertNotIn("--need-p2p", args)
+            self.assertNotIn("--disable-p2p", args)
             self.assertNotIn("--latency-first", args)
             cfg.easytier.shanghai_relay = False
             cfg.save(path)

@@ -25,8 +25,10 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
+from manual_path import ManualPath
 from node_metrics import measurements
 from relay_probe import probe_missing
+from session_path import SessionPath, Transfer
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK
 
 BIN = ROOT / "bin" / "easytier"
@@ -61,7 +63,7 @@ def _environment(work):
 
 
 @contextmanager
-def _node(work, network, secret, address, rpc, args, *, private=True):
+def _node(work, network, secret, address, rpc, args, *, private=True, automatic=False):
     work.mkdir()
     cmd = [
         str(CORE), "--machine-id", str(uuid4()), "--hostname", work.name,
@@ -71,8 +73,9 @@ def _node(work, network, secret, address, rpc, args, *, private=True):
         # v2.6.4: explicitly empty lists disable STUN. Omission uses public defaults.
         "--stun-servers", "--stun-servers-v6", "--disable-ipv6", "--disable-upnp",
         "--disable-udp-hole-punching", "--disable-tcp-hole-punching", "--disable-sym-hole-punching",
-        # Only the manually specified UDP peer is allowed. --need-p2p requests extra probes.
-        "--disable-p2p", "--private-mode", "true" if private else "false", *args,
+        # The automatic test endpoints use --no-listener. Only the two
+        # explicit loopback relay processes can accept connections.
+        *([] if automatic else ["--disable-p2p"]), "--private-mode", "true" if private else "false", *args,
     ]
     with (work / "errors.txt").open("wb") as errors:
         proc = subprocess.Popen(cmd, cwd=work, env={**_environment(work), "ET_NETWORK_SECRET": secret},
@@ -415,6 +418,106 @@ def _competing_relays(work):
             print(f"EasyTier loopback: two-hop route and bidirectional UDP verified via {expected} relay")
 
 
+def _parallel_manual_path(work):
+    """Switch one probe socket between two live instances, then retire only the manual one."""
+    work.mkdir()
+    with _local_socket() as service, _local_socket() as probe, ExitStack() as stack:
+        host_rpc, auto_rpc, relay_rpc, manual_rpc, tcp = _ports(socket.SOCK_STREAM, 5)
+        udp, original = _ports(socket.SOCK_DGRAM, 2)
+        auto_url, manual_url = f"udp://{LOCAL}:{udp}", f"tcp://{LOCAL}:{tcp}"
+        network, secret = "pv-test-" + secrets.token_hex(8), secrets.token_hex(32)
+        host_port = service.getsockname()[1]
+        for index, (name, rpc, url) in enumerate((("pv-auto", relay_rpc, auto_url),
+                                                ("pv-selected", manual_rpc, manual_url))):
+            stack.enter_context(_node(
+                work / name, "pv-shared-" + secrets.token_hex(8), secrets.token_hex(32),
+                f"10.127.{index}.1", rpc, ["-l", url, "--relay-network-whitelist", network], private=False,
+            ))
+        auto_ip, manual_ip = "10.126.126.2", "10.126.126.3"
+        stack.enter_context(_node(
+            work / "pv-host", network, secret, HOST_IP, host_rpc,
+            ["--no-listener", "--peers", auto_url, manual_url], automatic=True,
+        ))
+        stack.enter_context(_node(
+            work / "pv-client", network, secret, auto_ip, auto_rpc,
+            ["--no-listener", "--peers", auto_url, "--port-forward",
+             f"udp://{LOCAL}:{original}/{HOST_IP}:{host_port}"], automatic=True,
+        ))
+
+        def two_hops(rpc, target, relay):
+            route = _route_to(_snapshot(work, rpc, "route") or [], target)
+            return route.get("path_len") == 2 and route.get("next_hop_hostname") == f"PublicServer_{relay}"
+
+        deadline = time.monotonic() + 40
+        sources = {}
+        # Use a synthetic authorized session. No user credentials or remote desktop.
+        session = SessionPath(secrets.token_bytes(32))
+
+        def hello(port, target, relay, ready):
+            while time.monotonic() < deadline:
+                if not ready() or not two_hops(host_rpc, target, relay):
+                    time.sleep(0.25)
+                    continue
+                try:
+                    probe.sendto(HELLO, (LOCAL, port))
+                    request, sender = service.recvfrom(64)
+                    if request != HELLO or sender[0] != LOCAL or sender == probe.getsockname():
+                        raise RuntimeError(f"Unexpected packet or non-loopback source from {relay}: {sender}")
+                    if sources.setdefault(target, sender) != sender:
+                        raise RuntimeError(f"UDP source changed mid-test for {target}")
+                    if len(set(sources.values())) != len(sources):
+                        raise RuntimeError("Manual and automatic paths shared a host UDP source port")
+                    service.sendto(HELLO_OK, sender)
+                    if probe.recvfrom(64) == (HELLO_OK, (LOCAL, port)):
+                        return
+                except (TimeoutError, ConnectionResetError):
+                    continue
+            raise RuntimeError(f"Missing two-way route or UDP response via {relay} for {target}")
+
+        def original_ready():
+            return two_hops(auto_rpc, HOST_IP, "pv-auto")
+
+        def migrate(port, target, serial):
+            transfer = Transfer(session.key, serial)
+            commits = 0
+            end = min(deadline, time.monotonic() + 3)
+            while time.monotonic() < end:
+                try:
+                    probe.sendto(transfer.packet(), (LOCAL, port))
+                    data, sender = service.recvfrom(128)
+                    if sender != sources[target]:
+                        raise RuntimeError("Migration did not use the verified loopback address")
+                    reply = session.handle(data, sender, time.monotonic())
+                    if reply is None:
+                        raise RuntimeError("Session rejected the migration proof")
+                    response, changed = reply
+                    commits += int(changed)
+                    service.sendto(response, sender)
+                    ack, source = probe.recvfrom(128)
+                    if source == (LOCAL, port) and transfer.receive(ack):
+                        if commits != 1 or session.address != sender:
+                            raise RuntimeError("Session was not migrated exactly once")
+                        return
+                except (TimeoutError, ConnectionResetError):
+                    continue
+            raise RuntimeError("Session path transfer timed out")
+
+        hello(original, auto_ip, "pv-auto", original_ready)
+        selected = ManualPath(CORE, network, secret, manual_ip, HOST_IP, host_port, [manual_url])
+        stack.callback(selected.close)
+        selected.start()
+        if selected.port == original:
+            raise RuntimeError("Manual path reused the automatic UDP forwarder")
+        hello(selected.port, manual_ip, "pv-selected", selected.confirmed)
+        migrate(selected.port, manual_ip, 1)
+        hello(original, auto_ip, "pv-auto", original_ready)
+        migrate(original, auto_ip, 2)
+        hello(selected.port, manual_ip, "pv-selected", selected.confirmed)
+        selected.close()
+        hello(original, auto_ip, "pv-auto", original_ready)
+    print("EasyTier loopback: authenticated path transfer and return used distinct stable 127.0.0.1 ports")
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("This integration test requires the bundled Windows binaries")
@@ -433,6 +536,7 @@ def main():
         print("EasyTier v2.6.4 loopback: private endpoints, shared relay(2) and forwarded UDP HELLO verified")
         _competing_relays(work / "competing")
         _standalone_probe(work / "probe")
+        _parallel_manual_path(work / "manual")
 
 
 if __name__ == "__main__":
