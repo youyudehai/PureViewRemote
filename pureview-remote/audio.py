@@ -166,9 +166,11 @@ class AudioStreamer:
         self._stop_evt.clear()
         self._running = True
 
-        # Probe native sample rate synchronously before spawning FFmpeg Opus
+        # WASAPI initialization can block. Keep control and video traffic flowing.
         if not self.synthetic_test:
-            probed = self._probe_mix_format()
+            probed = await asyncio.to_thread(self._probe_mix_format)
+            if self._stop_evt.is_set():
+                return
             if probed:
                 self.sample_rate = probed[0]
         else:
@@ -194,7 +196,7 @@ class AudioStreamer:
         self._running = False
         self._stop_evt.set()
         if self._capture_thread and self._capture_thread.is_alive():
-            self._capture_thread.join(timeout=1.5)
+            await asyncio.to_thread(self._capture_thread.join, timeout=1.5)
         self._capture_thread = None
 
         if self._opus_proc is not None:
@@ -233,7 +235,7 @@ class AudioStreamer:
 
     def _probe_mix_format(self) -> tuple[int, int, int, bool] | None:
         ole32 = ctypes.windll.ole32
-        ole32.CoInitializeEx(None, 0)
+        com_result = ole32.CoInitializeEx(None, 0)
         enum_ptr = ctypes.c_void_p()
         dev_ptr = ctypes.c_void_p()
         ac_ptr = ctypes.c_void_p()
@@ -271,6 +273,8 @@ class AudioStreamer:
             _com_release(ac_ptr)
             _com_release(dev_ptr)
             _com_release(enum_ptr)
+            if com_result in (0, 1):  # Balance S_OK and S_FALSE on the pool worker.
+                ole32.CoUninitialize()
 
     async def _start_opus_encoder(self) -> None:
         cmd = [

@@ -242,7 +242,8 @@ class VideoEncoderPipeline:
         """Runs FFmpeg with automatic ddagrab -> gdigrab fallback and crash recovery."""
         mon = self.get_monitor()
         self.active_monitor = mon
-        enc_name, enc_label = self._select_encoder()
+        # A cold capability probe launches several subprocesses. Keep controls responsive.
+        enc_name, enc_label = await asyncio.to_thread(self._select_encoder)
 
         if self.config.capture_backend == "testsrc":
             backends = ["testsrc"]

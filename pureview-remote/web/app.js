@@ -102,6 +102,7 @@
     videoWidth: 1920,
     videoHeight: 1080,
     videoCodecLabel: "-",
+    videoFormSnapshot: null,
     decoder: null,
     waitingKey: true,
     ctx2d: null,
@@ -776,6 +777,7 @@
     els.chkAbr.checked = vc.auto_bitrate !== false;
     els.selChroma.value = vc.chroma || "420";
     els.selPreset.value = vc.preset || "ull";
+    state.videoFormSnapshot = readVideoForm();
   }
 
   function syncAudioConfigUI(ac) {
@@ -1375,9 +1377,9 @@
     }
   });
 
-  function applyVideoSettings(override = null) {
+  function readVideoForm() {
     const [w, h] = (els.selRes.value || "0x0").split("x").map(Number);
-    const payload = override || {
+    return {
       codec: els.selCodec.value,
       width: w,
       height: h,
@@ -1388,6 +1390,17 @@
       preset: els.selPreset.value,
       monitor_index: Number(els.selMonitor.value || 0),
     };
+  }
+
+  function applyVideoSettings(override = null) {
+    // Keep automatic relay/ABR limits out of a saved profile on partial edits.
+    const payload = override || Object.fromEntries(
+      Object.entries(readVideoForm()).filter(([key, value]) => state.videoFormSnapshot?.[key] !== value)
+    );
+    if (!Object.keys(payload).length) {
+      showToast("画质设置没有变化");
+      return;
+    }
     sendJson({ type: "set_video", ...payload });
     showToast("正在应用新画质参数...");
   }

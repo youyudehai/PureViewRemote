@@ -10,7 +10,7 @@ import secrets
 import socket
 import struct
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import parse_qs, urlparse
@@ -21,7 +21,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 from audio import AudioStreamer
-from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, EasyTierConfig, VideoConfig
+from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, VideoConfig
 from easytier_mgr import EasyTierManager
 from encoder import VideoEncoderPipeline
 from input_win import WindowsInputController
@@ -106,14 +106,12 @@ class PureViewServer:
         self.easytier = EasyTierManager(self.config.easytier)
         self.udp = PureViewUdpServer(self, port=(self.config.port + 1) if self.config.port else 0)
         self._lan_responder: LanDiscoveryResponder | None = None
-        self.net_info: NetworkInfo = get_network_info(
-            easytier_ip=self.config.easytier.target_ip if self.config.easytier.enabled else "",
-            easytier_running=False,
-        )
+        self.net_info = NetworkInfo()  # Filled during start(), without probing twice.
         self.clients: dict[ServerConnection, ClientSession] = {}
         self._sessions_by_id: dict[str, ClientSession] = {}
         self._failed_auth: dict[str, list[float]] = {}
         self._pipeline_lock = asyncio.Lock()
+        self._easytier_lock = asyncio.Lock()
         self._abr_task: asyncio.Task | None = None
         self._abr_clean_ticks: int = 0
         self._abr_last_change: float = 0.0
@@ -123,7 +121,7 @@ class PureViewServer:
         self._synthetic_audio = synthetic_audio
 
         self.video = VideoEncoderPipeline(
-            config=self.config.video,
+            config=replace(self.config.video),
             on_init=self._on_video_init,
             on_frame=self._on_video_frame,
             on_error=self._on_video_error,
@@ -223,10 +221,13 @@ class PureViewServer:
     def _has_any_client(self) -> bool:
         return bool(self.clients) or (self.udp.client_count > 0)
 
-    async def _ensure_pipelines_started(self) -> None:
+    async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
             if self._has_any_client():
                 if not self.video.is_running:
+                    # A native viewer's cursor preference only applies to this stream.
+                    if single_cursor:
+                        self.video.config.draw_mouse = False
                     await self.video.start()
                 if self.config.audio.enabled and not self.audio.is_running:
                     await self.audio.start()
@@ -246,14 +247,88 @@ class PureViewServer:
                         pass
                     self._abr_task = None
                 await self.video.stop()
+                self.udp.clear_video_queue()
+                self.video.config = replace(self.config.video)
+                self._base_fps = self.config.video.fps
+                self._abr_last_change = 0.0
                 await self.audio.stop()
+
+    async def apply_video_settings(self, updates: dict, *, persist: bool = True) -> VideoConfig:
+        """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
+        async with self._pipeline_lock:
+            if not persist and not self._has_any_client():
+                # A delayed congestion report must not affect the next session.
+                return self.video.config
+
+            # Apply the same patch to two independent profiles. A partial user
+            # change must neither persist nor undo the current relay/ABR cap.
+            changes = {
+                key: type(value)(updates[key])
+                for key, value in asdict(self.video.config).items()
+                if key in updates
+            }
+            vc = replace(self.video.config, **changes).sanitize()
+            if persist:
+                previous = self.config.video
+                preferred = replace(previous, **changes).sanitize()
+                if preferred != previous:
+                    self.config.video = preferred
+                    if self.config_path is not None:
+                        try:
+                            await asyncio.to_thread(self.config.save, self.config_path)
+                        except Exception:
+                            self.config.video = previous
+                            raise
+                    self._base_fps = preferred.fps
+
+            if vc != self.video.config:
+                self._abr_clean_ticks = 0
+                self._abr_last_change = time.monotonic()
+                # Toggling adaptive bitrate only changes policy, not FFmpeg options.
+                encoder_changed = replace(self.video.config, auto_bitrate=vc.auto_bitrate) != vc
+                if self.video.is_running and encoder_changed:
+                    await self.video.restart(vc)
+                else:
+                    self.video.config = vc
+
+        # Never let a slow socket hold the pipeline lock. Acknowledge no-ops too.
+        update = {"type": "config_updated", "video_config": asdict(vc)}
+        self.udp.notify_video_settings(update)
+        await self._broadcast_json(update)
+        return vc
+
+    async def apply_audio_settings(self, updates: dict) -> AudioConfig:
+        """Change the shared capture settings, including a disabled-to-enabled transition."""
+        async with self._pipeline_lock:
+            current = self.config.audio
+            ac = AudioConfig(
+                enabled=bool(updates.get("enabled", current.enabled)),
+                codec=str(updates.get("codec", current.codec)),
+                bitrate_kbps=int(updates.get("bitrate_kbps", current.bitrate_kbps)),
+            ).sanitize()
+            if ac != current:
+                self.config.audio = ac
+                if self.config_path is not None:
+                    try:
+                        await asyncio.to_thread(self.config.save, self.config_path)
+                    except Exception:
+                        self.config.audio = current
+                        raise
+                await self.audio.restart(ac)
+            # restart() deliberately preserves a stopped pipeline. Re-enabling
+            # audio with viewers still connected must start it explicitly.
+            if ac.enabled and self._has_any_client() and not self.audio.is_running:
+                await self.audio.start()
+
+        await self._broadcast_json({"type": "config_updated", "audio_config": asdict(ac)})
+        return ac
 
     async def _abr_loop(self) -> None:
         """Automatic Adaptive Bitrate (ABR): keeps latency low on congested WAN/relays and scales up on fast P2P/LAN."""
         try:
             while self.clients:
                 await asyncio.sleep(2.5)
-                if not self.clients or not self.video.config.auto_bitrate:
+                if not self.clients or not self.video.config.auto_bitrate or self._pipeline_lock.locked():
                     continue
                 if self.video.config.capture_backend == "testsrc":
                     continue
@@ -289,17 +364,10 @@ class PureViewServer:
                     if drop_ratio >= 0.28 and cur_mbps <= 5 and cur_fps > 30:
                         new_fps = 30
                     if new_mbps != cur_mbps or new_fps != cur_fps:
-                        self._abr_last_change = now
-                        vc = VideoConfig(**asdict(self.video.config))
-                        vc.bitrate_mbps = new_mbps
-                        vc.fps = new_fps
                         log.info("ABR stepping down: %dMbps@%dfps -> %dMbps@%dfps (drops=%.0f%%, rtt=%.0fms)", cur_mbps, cur_fps, new_mbps, new_fps, drop_ratio * 100, max_rtt)
-                        async with self._pipeline_lock:
-                            await self.video.restart(vc)
-                        await self._broadcast_json({
-                            "type": "config_updated",
-                            "video_config": asdict(vc),
-                        })
+                        await self.apply_video_settings(
+                            {"bitrate_mbps": new_mbps, "fps": new_fps}, persist=False,
+                        )
                         await self._broadcast_json({
                             "type": "notice",
                             "level": "info",
@@ -314,17 +382,10 @@ class PureViewServer:
                         new_mbps = higher[0] if higher else cur_mbps
                         new_fps = min(self._base_fps, 60) if cur_fps < 60 and cur_mbps >= 8 else cur_fps
                         if new_mbps != cur_mbps or new_fps != cur_fps:
-                            self._abr_last_change = now
-                            vc = VideoConfig(**asdict(self.video.config))
-                            vc.bitrate_mbps = new_mbps
-                            vc.fps = new_fps
                             log.info("ABR stepping up: %dMbps@%dfps -> %dMbps@%dfps (rtt=%.0fms)", cur_mbps, cur_fps, new_mbps, new_fps, max_rtt)
-                            async with self._pipeline_lock:
-                                await self.video.restart(vc)
-                            await self._broadcast_json({
-                                "type": "config_updated",
-                                "video_config": asdict(vc),
-                            })
+                            await self.apply_video_settings(
+                                {"bitrate_mbps": new_mbps, "fps": new_fps}, persist=False,
+                            )
                 else:
                     self._abr_clean_ticks = 0
         except asyncio.CancelledError:
@@ -449,27 +510,38 @@ class PureViewServer:
         except Exception:
             pass
 
+    def _build_viewer_state(self) -> dict:
+        # Native UDP clients only consume these fields. Avoid CLI/DNS probes and
+        # exclude web-only pairing credentials from the datagram.
+        return {
+            "monitors": [m.to_dict() for m in list_monitors()],
+            "video_config": asdict(self.video.config),
+        }
+
+    async def _get_state_payload(self) -> dict:
+        # EasyTier CLI, DNS and GPU probes can block for seconds on Windows.
+        return await asyncio.to_thread(self._build_state_payload)
+
     def _build_state_payload(self) -> dict:
         et_status = self.easytier.get_status()
-        self.net_info = get_network_info(
+        net_info = get_network_info(
             easytier_ip=et_status.ipv4 or (self.config.easytier.target_ip if self.config.easytier.enabled else ""),
             easytier_running=et_status.running,
         )
         pair_token = self.config.make_pair_token()
         return {
-            "monitors": [m.to_dict() for m in list_monitors()],
             "gpu": detect_gpu_info(),
-            "video_config": asdict(self.config.video),
+            **self._build_viewer_state(),
             "audio_config": asdict(self.config.audio),
             "easytier_config": asdict(self.config.easytier),
             "easytier": et_status.to_dict(),
             "pair_token": pair_token,
             "network": {
-                "hostname": self.net_info.hostname,
-                "lan_ips": self.net_info.lan_ips,
-                "easytier_ip": self.net_info.easytier_ip,
-                "easytier_running": self.net_info.easytier_running,
-                "urls": self.net_info.build_urls(self.config.port, self.config.use_tls, pair_token),
+                "hostname": net_info.hostname,
+                "lan_ips": net_info.lan_ips,
+                "easytier_ip": net_info.easytier_ip,
+                "easytier_running": net_info.easytier_running,
+                "urls": net_info.build_urls(self.config.port, self.config.use_tls, pair_token),
             },
         }
 
@@ -567,6 +639,11 @@ class PureViewServer:
                     self.on_event(f"已拒绝连接请求：{client_name}")
                 return
 
+        # Finish the slow probe before registering this socket for broadcasts.
+        state = await self._get_state_payload()
+        if len(self.clients) >= self.config.max_clients:
+            await ws.close(4008, "Max clients")
+            return
         mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
         audio_en = bool(auth.get("audio", True))
         sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en)
@@ -577,7 +654,7 @@ class PureViewServer:
             self.on_event(f"远程设备已接入：{client_name}（当前在线 {len(self.clients)} 台）")
 
         try:
-            await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **self._build_state_payload()})
+            await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **state})
             await self._ensure_pipelines_started()
 
             # Send current init info immediately if encoder was already running
@@ -632,6 +709,45 @@ class PureViewServer:
             if ack_seq > sess.last_acked_seq:
                 sess.last_acked_seq = ack_seq
 
+    async def _apply_easytier_settings(self, msg: dict) -> bool:
+        async with self._easytier_lock:
+            current = self.config.easytier
+            peers_in = msg.get("peers", current.peers)
+            if isinstance(peers_in, str):
+                peers_list = [p.strip() for p in peers_in.replace(",", "\n").splitlines() if p.strip()]
+            elif isinstance(peers_in, list):
+                peers_list = [str(p).strip() for p in peers_in if str(p).strip()]
+            else:
+                peers_list = list(current.peers)
+            ec = replace(
+                current,
+                enabled=bool(msg.get("enabled", current.enabled)),
+                auto_start=bool(msg.get("auto_start", current.auto_start)),
+                network_name=str(msg.get("network_name", current.network_name)),
+                network_secret=str(msg.get("network_secret", current.network_secret)),
+                ipv4=str(msg.get("ipv4", current.ipv4)),
+                peers=peers_list,
+                enable_kcp=bool(msg.get("enable_kcp", current.enable_kcp)),
+                latency_first=bool(msg.get("latency_first", current.latency_first)),
+            ).sanitize()
+            ec.ensure_secrets()
+            if ec == current:
+                return False
+            self.config.easytier = ec
+            if self.config_path is not None:
+                try:
+                    await asyncio.to_thread(self.config.save, self.config_path)
+                except Exception:
+                    self.config.easytier = current
+                    raise
+                # AppConfig.save may restore pairing-derived network credentials.
+                if ec == current:
+                    self.config.easytier = current
+                    return False
+            if self.manage_easytier:
+                await self.easytier.restart(ec)
+            return True
+
     async def _handle_json_message(self, sess: ClientSession, raw: str, reply_ws: ServerConnection | None = None) -> None:
         out_ws = reply_ws or sess.ctrl_ws or sess.ws
         try:
@@ -673,66 +789,27 @@ class PureViewServer:
         elif mtype == "set_client_audio":
             sess.audio_enabled = bool(msg.get("enabled", True))
         elif mtype == "set_video":
-            vc = VideoConfig(
-                codec=str(msg.get("codec", self.config.video.codec)),
-                width=int(msg.get("width", self.config.video.width)),
-                height=int(msg.get("height", self.config.video.height)),
-                fps=int(msg.get("fps", self.config.video.fps)),
-                bitrate_mbps=int(msg.get("bitrate_mbps", self.config.video.bitrate_mbps)),
-                auto_bitrate=bool(msg.get("auto_bitrate", self.config.video.auto_bitrate)),
-                chroma=str(msg.get("chroma", self.config.video.chroma)),
-                preset=str(msg.get("preset", self.config.video.preset)),
-                monitor_index=int(msg.get("monitor_index", self.config.video.monitor_index)),
-                capture_backend=str(msg.get("capture_backend", self.config.video.capture_backend)),
-                draw_mouse=bool(msg.get("draw_mouse", self.config.video.draw_mouse)),
-                gop_seconds=int(msg.get("gop_seconds", self.config.video.gop_seconds)),
-            ).sanitize()
-            self._base_fps = vc.fps
-            self.config.video = vc
-            if self.config_path is not None:
-                self.config.save(self.config_path)
-            async with self._pipeline_lock:
-                await self.video.restart(vc)
-            await self._broadcast_json({"type": "config_updated", "video_config": asdict(vc)})
+            try:
+                await self.apply_video_settings(msg)
+            except (TypeError, ValueError, OverflowError, OSError):
+                log.exception("Unable to apply WebSocket video settings")
+                await self._send_json(out_ws, {"type": "notice", "level": "warn", "message": "画质配置未能保存，请检查参数和文件权限"})
         elif mtype == "set_audio":
-            ac = AudioConfig(
-                enabled=bool(msg.get("enabled", self.config.audio.enabled)),
-                codec=str(msg.get("codec", self.config.audio.codec)),
-                bitrate_kbps=int(msg.get("bitrate_kbps", self.config.audio.bitrate_kbps)),
-            ).sanitize()
-            self.config.audio = ac
-            if self.config_path is not None:
-                self.config.save(self.config_path)
-            async with self._pipeline_lock:
-                await self.audio.restart(ac)
-            await self._broadcast_json({"type": "config_updated", "audio_config": asdict(ac)})
+            try:
+                await self.apply_audio_settings(msg)
+            except (TypeError, ValueError, OverflowError, OSError):
+                log.exception("Unable to apply WebSocket audio settings")
+                await self._send_json(out_ws, {"type": "notice", "level": "warn", "message": "音频配置未能保存，请检查参数和文件权限"})
         elif mtype == "set_easytier":
-            peers_in = msg.get("peers", self.config.easytier.peers)
-            if isinstance(peers_in, str):
-                peers_list = [p.strip() for p in peers_in.replace(",", "\n").splitlines() if p.strip()]
-            elif isinstance(peers_in, list):
-                peers_list = [str(p).strip() for p in peers_in if str(p).strip()]
-            else:
-                peers_list = list(self.config.easytier.peers)
-            ec = EasyTierConfig(
-                enabled=bool(msg.get("enabled", self.config.easytier.enabled)),
-                auto_start=bool(msg.get("auto_start", self.config.easytier.auto_start)),
-                network_name=str(msg.get("network_name", self.config.easytier.network_name)),
-                network_secret=str(msg.get("network_secret", self.config.easytier.network_secret)),
-                ipv4=str(msg.get("ipv4", self.config.easytier.ipv4)),
-                peers=peers_list,
-                enable_kcp=bool(msg.get("enable_kcp", self.config.easytier.enable_kcp)),
-                latency_first=bool(msg.get("latency_first", self.config.easytier.latency_first)),
-                rpc_port=self.config.easytier.rpc_port,
-            ).sanitize()
-            ec.ensure_secrets()
-            self.config.easytier = ec
-            if self.config_path is not None:
-                self.config.save(self.config_path)
-            if self.manage_easytier:
-                await self.easytier.restart(ec)
-            await self._send_json(sess.ws, {"type": "state", **self._build_state_payload()})
-            await self._send_json(sess.ws, {"type": "notice", "level": "info", "message": "EasyTier 组网配置已更新"})
+            try:
+                changed = await self._apply_easytier_settings(msg)
+            except (TypeError, ValueError, OverflowError, OSError):
+                log.exception("Unable to apply network settings")
+                await self._send_json(out_ws, {"type": "notice", "level": "warn", "message": "组网设置未能保存，请检查参数和文件权限"})
+                return
+            await self._send_json(sess.ws, {"type": "state", **await self._get_state_payload()})
+            message = "EasyTier 组网配置已更新" if changed else "EasyTier 组网配置未变化"
+            await self._send_json(sess.ws, {"type": "notice", "level": "info", "message": message})
         elif mtype == "request_keyframe":
             sess.needs_keyframe = True
             # Fast IDR restart if requested explicitly after decoder reset
@@ -751,20 +828,23 @@ class PureViewServer:
             if act == "lock":
                 self.input_ctrl.lock_workstation()
             elif act == "refresh_network":
-                await self._send_json(sess.ws, {"type": "state", **self._build_state_payload()})
+                await self._send_json(sess.ws, {"type": "state", **await self._get_state_payload()})
             elif act == "pin_update":
                 new_pin = str(msg.get("pin", "")).strip()
                 if 4 <= len(new_pin) <= 32:
-                    self.config.pin = new_pin
-                    self.config.sync_easytier_from_pairing()
-                    if self.config_path is not None:
-                        self.config.save(self.config_path)
-                    if self.manage_easytier:
-                        await self.easytier.restart(self.config.easytier)
+                    async with self._easytier_lock:
+                        if self.config.pin != new_pin:
+                            self.config.pin = new_pin
+                            self.config.sync_easytier_from_pairing()
+                            if self.config_path is not None:
+                                await asyncio.to_thread(self.config.save, self.config_path)
+                            if self.manage_easytier:
+                                await self.easytier.restart(self.config.easytier)
+                    state = await self._get_state_payload()
                     await self._send_json(sess.ws, {
                         "type": "pin_updated",
                         "pair_token": self.config.make_pair_token(),
-                        "network": self._build_state_payload()["network"],
+                        "network": state["network"],
                     })
 
     async def start(self) -> int:
@@ -772,8 +852,9 @@ class PureViewServer:
         if self.manage_easytier and self.config.easytier.enabled and self.config.easytier.auto_start:
             await self.easytier.start()
 
-        et_status = self.easytier.get_status()
-        self.net_info = get_network_info(
+        et_status = await asyncio.to_thread(self.easytier.get_status)
+        self.net_info = await asyncio.to_thread(
+            get_network_info,
             easytier_ip=et_status.ipv4 or (self.config.easytier.target_ip if self.config.easytier.enabled else ""),
             easytier_running=et_status.running,
         )

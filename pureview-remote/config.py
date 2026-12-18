@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import json
 import secrets
+import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,8 @@ from pairing import (
     normalize_device_id,
 )
 from paths import DATA_DIR, RESOURCE_DIR
+
+_SAVE_LOCK = threading.Lock()
 
 BASE_DIR = RESOURCE_DIR
 CONFIG_PATH = DATA_DIR / "config.json"
@@ -250,15 +254,27 @@ class AppConfig:
         return False
 
     def save(self, path: Path = CONFIG_PATH) -> None:
-        self.video.sanitize()
-        self.audio.sanitize()
-        self.easytier.sanitize()
-        if self.device_id and self.pin:
-            self.sync_easytier_from_pairing()
-        self.pair_token = self.make_pair_token()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = asdict(self)
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        # GUI, WebSocket and UDP settings can be saved from different threads.
+        # A failed or interrupted write must leave the previous file intact.
+        with _SAVE_LOCK:
+            self.video.sanitize()
+            self.audio.sanitize()
+            self.easytier.sanitize()
+            if self.device_id and self.pin:
+                self.sync_easytier_from_pairing()
+            self.pair_token = self.make_pair_token()
+            data = json.dumps(asdict(self), indent=2, ensure_ascii=False)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=".pv-config-", delete=False
+            )
+            temp_path = Path(tmp.name)
+            try:
+                with tmp:
+                    tmp.write(data)
+                temp_path.replace(path)
+            finally:
+                temp_path.unlink(missing_ok=True)
 
     def remember_device(self, device_id: str, auth_code: str = "", label: str = "") -> None:
         did = normalize_device_id(device_id)

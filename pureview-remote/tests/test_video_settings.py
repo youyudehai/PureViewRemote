@@ -1,0 +1,256 @@
+"""Offline tests for hot-switching one encoder shared by web and native clients."""
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import audio
+from config import AppConfig, VideoConfig
+from easytier_mgr import EasyTierStatus
+from mp4_parser import StreamInitInfo
+from network_info import NetworkInfo
+from udp_proto import S_AUTH_OK, S_VIDEO_CONFIG
+from udp_server import UdpClient
+
+# The input driver binds Windows DLLs at import time. No session needs real input.
+with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+    import encoder
+    import server
+
+
+class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "config.json"
+        self.cfg = AppConfig(video=VideoConfig(bitrate_mbps=30))
+        self.cfg.audio.enabled = False
+        self.cfg.ensure_secrets()
+        self.cfg.save(self.path)
+        with (
+            patch.object(server, "get_network_info"),
+            patch.object(server, "WindowsInputController"),
+            patch.object(server, "AudioStreamer"),
+            patch.object(server, "EasyTierManager"),
+            patch.object(encoder, "get_ffmpeg_exe", return_value="unused"),
+        ):
+            self.host = server.PureViewServer(self.cfg, config_path=self.path)
+        self.host.audio.stop = AsyncMock()
+        self.video = self.host.video
+        self.video._running = True
+        self.client = UdpClient(("127.0.0.1", 1), "test")
+        self.udp = self.host.udp
+        self.udp.clients[self.client.addr] = self.client
+
+        async def restart(config):
+            self.assertTrue(self.host._pipeline_lock.locked())
+            await asyncio.sleep(0)
+            self.video.config = config
+            self.video.init_info = None
+
+        self.video.restart = AsyncMock(side_effect=restart)
+
+    async def send_udp(self, **updates):
+        data = json.dumps({"type": "set_video", **updates}).encode()
+        await self.udp._handle_ctrl_json(self.client, data)
+
+    async def test_duplicate_gui_web_and_udp_settings_restart_once(self):
+        ws = AsyncMock()
+        session = server.ClientSession(ws=ws, remote_ip="127.0.0.1")
+        self.host.clients[ws] = session
+        msg = json.dumps({"type": "set_video", "fps": 30})
+        with patch.object(self.cfg, "save", wraps=self.cfg.save) as save:
+            await asyncio.gather(
+                self.host.apply_video_settings({"fps": 30}),
+                self.send_udp(fps=30),
+                self.host._handle_json_message(session, msg),
+            )
+            save.assert_called_once_with(self.path)
+        self.video.restart.assert_awaited_once()
+        self.assertIsNot(self.cfg.video, self.video.config)
+        self.assertEqual(self.video.config.fps, 30)
+        self.assertEqual(self.host._base_fps, 30)
+        self.assertEqual(json.loads(ws.send.call_args.args[0])["video_config"]["fps"], 30)
+
+    async def test_abr_flag_and_audio_only_save_do_not_restart_video(self):
+        await self.host.apply_video_settings({"auto_bitrate": True})
+        self.assertTrue(self.video.config.auto_bitrate)
+        await self.send_udp(fps=60, bitrate_mbps=30)
+        self.assertFalse(self.video.config.auto_bitrate)
+        self.video.restart.assert_not_awaited()
+
+    async def test_transient_cap_cannot_leak_to_disk_or_next_session(self):
+        saved = replace(self.cfg.video)
+        await self.send_udp(bitrate_mbps=10, fps=30, persist=False)
+        self.assertEqual(self.video.config.bitrate_mbps, 10)
+        self.assertEqual(self.host._base_fps, 60)
+        self.cfg.save(self.path)  # Unrelated setting saved during a relay session.
+        self.assertEqual(AppConfig.load(self.path).video, saved)
+        await self.host._maybe_stop_pipelines_if_idle()
+        self.assertEqual(self.video.config.bitrate_mbps, 10)
+        self.udp.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        await self.host.apply_video_settings({"bitrate_mbps": 5}, persist=False)
+        self.assertEqual(self.video.config, saved)
+        self.assertIsNot(self.video.config, self.cfg.video)
+
+    async def test_partial_manual_change_does_not_persist_abr_step(self):
+        await self.host.apply_video_settings({"bitrate_mbps": 5}, persist=False)
+        await self.host.apply_video_settings({"width": 1281})
+        self.assertEqual(self.video.config.width, 1280)
+        self.assertEqual(self.video.config.bitrate_mbps, 5)
+        self.assertEqual(self.cfg.video.width, 1280)
+        self.assertEqual(self.cfg.video.bitrate_mbps, 30)
+        self.assertEqual(AppConfig.load(self.path).video, self.cfg.video)
+        self.udp.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        self.assertEqual(self.video.config, self.cfg.video)
+
+    async def test_saving_current_live_settings_needs_no_second_restart(self):
+        await self.send_udp(bitrate_mbps=10, persist=False)
+        await self.send_udp(bitrate_mbps=10)
+        self.video.restart.assert_awaited_once()
+        self.assertEqual(AppConfig.load(self.path).video.bitrate_mbps, 10)
+
+    async def test_save_failure_preserves_old_profile_and_running_stream(self):
+        saved = replace(self.cfg.video)
+        with patch.object(self.cfg, "save", side_effect=PermissionError), self.assertRaises(PermissionError):
+            await self.host.apply_video_settings({"fps": 30})
+        self.assertEqual(self.cfg.video, saved)
+        self.assertEqual(self.video.config, saved)
+        self.video.restart.assert_not_awaited()
+
+    async def test_idle_and_cursor_preferences(self):
+        self.video._running = False
+        await self.host.apply_video_settings({"draw_mouse": True})
+        self.video.restart.assert_not_awaited()
+        with patch.object(self.video, "start", new_callable=AsyncMock):
+            await self.host._ensure_pipelines_started(single_cursor=True)
+        self.assertFalse(self.video.config.draw_mouse)
+        self.assertTrue(self.cfg.video.draw_mouse)
+
+    async def test_reenable_audio_without_restarting_unchanged_stream(self):
+        with patch.object(audio, "get_ffmpeg_exe", return_value="unused"):
+            capture = audio.AudioStreamer(self.cfg.audio, AsyncMock(), AsyncMock())
+        self.host.audio = capture
+        capture._start_opus_encoder = AsyncMock()
+        capture._probe_mix_format = Mock(return_value=None)
+        capture._wasapi_loop = Mock()
+        session = server.ClientSession(ws=AsyncMock(), remote_ip="127.0.0.1")
+        enable = '{"type":"set_audio","enabled":true}'
+        try:
+            await self.host._handle_json_message(session, enable)
+            self.assertTrue(capture.is_running)
+            await self.udp._handle_ctrl_json(self.client, enable.encode())
+            capture._start_opus_encoder.assert_awaited_once()
+            await self.host.apply_audio_settings({"enabled": False})
+            self.assertFalse(capture.is_running)
+            await self.udp._handle_ctrl_json(self.client, enable.encode())
+            self.assertTrue(capture.is_running)
+            self.assertEqual(capture._start_opus_encoder.await_count, 2)
+            self.video.restart.assert_not_awaited()
+        finally:
+            await capture.stop()
+
+    async def test_audio_device_probe_and_thread_join_do_not_block_event_loop(self):
+        loop_thread = threading.get_ident()
+        workers = []
+        with patch.object(audio, "get_ffmpeg_exe", return_value="unused"):
+            capture = audio.AudioStreamer(audio.AudioConfig(codec="pcm"), AsyncMock(), AsyncMock())
+        release = threading.Event()
+
+        def probe():
+            workers.append(threading.get_ident())
+            return 48000, 2, 32, True
+
+        def join(timeout):
+            workers.append(threading.get_ident())
+            release.set()
+            real_join(timeout)
+
+        capture._probe_mix_format = probe
+        capture._wasapi_loop = lambda: release.wait(3)
+        try:
+            await capture.start()
+            real_join = capture._capture_thread.join
+            with patch.object(capture._capture_thread, "join", side_effect=join):
+                await capture.stop()
+        finally:
+            release.set()
+        self.assertEqual(len(workers), 2)
+        self.assertNotIn(loop_thread, workers)
+
+    async def test_refresh_keeps_cli_dns_and_gpu_probes_off_event_loop(self):
+        loop_thread = threading.get_ident()
+        threads = []
+
+        def probe(value):
+            def run(*args, **kwargs):
+                threads.append(threading.get_ident())
+                return value
+            return run
+
+        self.host.easytier.get_status.side_effect = probe(EasyTierStatus())
+        ws = AsyncMock()
+        session = server.ClientSession(ws=ws, remote_ip="127.0.0.1")
+        with (
+            patch.object(server, "list_monitors", return_value=[]),
+            patch.object(server, "detect_gpu_info", side_effect=probe({})),
+            patch.object(server, "get_network_info", side_effect=probe(NetworkInfo())),
+        ):
+            await self.host._handle_json_message(session, '{"type":"action","action":"refresh_network"}')
+        self.assertEqual(len(threads), 3)
+        self.assertNotIn(loop_thread, threads)
+        self.assertEqual(json.loads(ws.send.call_args.args[0])["type"], "state")
+
+    async def test_web_node_save_restarts_only_for_effective_changes(self):
+        self.host.easytier.restart = AsyncMock()
+        session = server.ClientSession(ws=AsyncMock(), remote_ip="127.0.0.1")
+        peers = ", ".join(self.cfg.easytier.peers)
+        unchanged = json.dumps({"type": "set_easytier", "peers": "  " + peers, "enable_kcp": True})
+        with (
+            patch.object(self.host, "_get_state_payload", return_value={}),
+            patch.object(self.cfg, "save", wraps=self.cfg.save) as save,
+        ):
+            # no_tun mode sanitizes KCP back to False.
+            await self.host._handle_json_message(session, unchanged)
+            save.assert_not_called()
+            self.host.easytier.restart.assert_not_awaited()
+            changed = json.dumps({"type": "set_easytier", "peers": ["udp://example.test:11010"]})
+            await asyncio.gather(*(self.host._handle_json_message(session, changed) for _ in range(2)))
+            save.assert_called_once()
+            self.host.easytier.restart.assert_awaited_once()
+            self.assertEqual(self.cfg.easytier.peers, ["udp://example.test:11010"])
+
+    async def test_auth_uses_live_settings_and_no_stale_codec_info(self):
+        await self.send_udp(bitrate_mbps=10, persist=False)
+        self.video.init_info = StreamInitInfo("video", "avc1.640033", "", b"", 1280, 720, 90000, b"")
+        self.udp.on_video_init(self.video.init_info, {})
+        with (
+            patch.object(server, "list_monitors", return_value=[]),
+            patch.object(self.udp, "_send_json") as send,
+        ):
+            self.udp._send_auth_state(self.client.addr)
+            self.assertEqual([call.args[1] for call in send.call_args_list], [S_AUTH_OK, S_VIDEO_CONFIG])
+            self.assertEqual(set(send.call_args_list[0].args[2]), {"monitors", "video_config"})
+            self.host.easytier.get_status.assert_not_called()
+            for call in send.call_args_list:
+                self.assertEqual(call.args[2]["video_config"]["bitrate_mbps"], 10)
+            await self.send_udp(codec="hevc")
+            send.reset_mock()
+            self.udp._send_auth_state(self.client.addr)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], S_AUTH_OK)
+            self.assertEqual(send.call_args.args[2]["video_config"]["codec"], "hevc")
+
+
+if __name__ == "__main__":
+    unittest.main()

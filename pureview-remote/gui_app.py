@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import tkinter as tk
+from dataclasses import replace
 from tkinter import messagebox, simpledialog
 
 from PIL import Image, ImageTk
@@ -77,6 +78,7 @@ class _HostEngine:
         self.on_event = on_event
         self.on_state_change = on_state_change
         self.loop = asyncio.new_event_loop()
+        self._settings_lock = asyncio.Lock()
         self.server: PureViewServer | None = None
         self.running = False
         self._thread = threading.Thread(target=self._run_loop, name="host-asyncio", daemon=True)
@@ -89,27 +91,21 @@ class _HostEngine:
     def start(self) -> None:
         asyncio.run_coroutine_threadsafe(self._start_async(), self.loop)
 
-    def stop(self) -> None:
-        fut = asyncio.run_coroutine_threadsafe(self._stop_async(), self.loop)
-        try:
-            fut.result(timeout=4.0)
-        except Exception:
-            pass
+    def stop(self):
+        # Tk must keep processing worker callbacks while shutdown is in progress.
+        return asyncio.run_coroutine_threadsafe(self._stop_async(), self.loop)
 
-    def restart_easytier(self) -> None:
-        asyncio.run_coroutine_threadsafe(self._restart_et_async(), self.loop)
+    def save_settings(self, *, reload_network: bool = False, peers: list[str] | None = None) -> None:
+        asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers), self.loop)
 
     def apply_video_preset(self, preset_name: str) -> None:
         asyncio.run_coroutine_threadsafe(self._apply_preset_async(preset_name), self.loop)
 
-    def shutdown(self) -> None:
-        self.stop()
-        try:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-        except Exception:
-            pass
-
     async def _start_async(self) -> None:
+        async with self._settings_lock:
+            await self._start_locked()
+
+    async def _start_locked(self) -> None:
         if self.running:
             return
         self.on_state_change("starting", "正在启动原画编码与 EasyTier P2P 通道...")
@@ -123,7 +119,7 @@ class _HostEngine:
             )
             await self.server.start()
             self.running = True
-            et = self.server.easytier.get_status()
+            et = await asyncio.to_thread(self.server.easytier.get_status)
             if et.running and et.connected_connectors > 0:
                 self.on_state_change("online", et.note)
             elif et.running:
@@ -137,38 +133,68 @@ class _HostEngine:
             self.on_event(f"被控服务启动失败: {exc}")
 
     async def _stop_async(self) -> None:
-        self.running = False
-        if self.server is not None:
-            try:
-                await self.server.stop()
-            except Exception:
-                pass
-            self.server = None
-        self.on_state_change("offline", "被控服务已暂停")
+        async with self._settings_lock:
+            self.running = False
+            if self.server is not None:
+                try:
+                    await self.server.stop()
+                except Exception:
+                    log.exception("Error stopping host")
+                self.server = None
+            self.on_state_change("offline", "被控服务已暂停")
 
-    async def _restart_et_async(self) -> None:
-        if self.server is not None and self.running:
-            self.config.sync_easytier_from_pairing()
-            self.config.save(CONFIG_PATH)
-            await self.server.easytier.restart(self.config.easytier)
-            et = self.server.easytier.get_status()
-            if et.running:
-                self.on_state_change("online", "在线就绪 · EasyTier P2P 凭证已刷新")
-            else:
-                self.on_state_change("warn", et.note)
+    async def _save_settings_async(self, reload_network: bool, peers: list[str] | None = None) -> None:
+        async with self._settings_lock:
+            try:
+                server = self.server
+                if peers is not None and server is not None and self.running:
+                    await server._apply_easytier_settings({"peers": peers})
+                else:
+                    previous_peers = self.config.easytier.peers
+                    if peers is not None:
+                        self.config.easytier.peers = peers
+                    try:
+                        await asyncio.to_thread(self.config.save, CONFIG_PATH)
+                    except Exception:
+                        if peers is not None:
+                            self.config.easytier.peers = previous_peers
+                        raise
+                    if reload_network and server is not None and self.running:
+                        async with server._easytier_lock:
+                            await server.easytier.restart(self.config.easytier)
+                if reload_network and server is not None and self.running:
+                    et = await asyncio.to_thread(server.easytier.get_status)
+                    self.on_state_change("online" if et.running else "warn", et.note)
+                if reload_network:
+                    self.on_event("组网设置已保存")
+            except Exception as exc:
+                log.exception("Cannot save or apply host settings")
+                self.on_event(f"保存或应用设置失败，请检查配置目录权限与网络状态。{exc}")
 
     async def _apply_preset_async(self, preset_name: str) -> None:
-        vc = self.config.video
-        if preset_name == "game":
-            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "h264", 0, 0, 60, 18, "420", "ull"
-        elif preset_name == "ultra":
-            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "hevc", 0, 0, 60, 35, "420", "hq"
-        elif preset_name == "wan":
-            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "hevc", 0, 0, 60, 8, "420", "ull"
-        self.config.save(CONFIG_PATH)
-        if self.server and self.running and self.server.video.is_running:
-            await self.server.video.restart(vc)
-        self.on_event(f"默认原画画质已切换为: {vc.codec.upper()} · {vc.fps}FPS · {vc.bitrate_mbps}Mbps · {vc.chroma}")
+        codec, bitrate, preset = {
+            "game": ("h264", 18, "ull"),
+            "ultra": ("hevc", 35, "hq"),
+            "wan": ("hevc", 8, "ull"),
+        }[preset_name]
+        updates = dict(codec=codec, width=0, height=0, fps=60, bitrate_mbps=bitrate,
+                       chroma="420", preset=preset)
+        async with self._settings_lock:
+            try:
+                if self.server is not None:
+                    vc = await self.server.apply_video_settings(updates)
+                else:
+                    previous = self.config.video
+                    self.config.video = vc = replace(previous, **updates)
+                    try:
+                        await asyncio.to_thread(self.config.save, CONFIG_PATH)
+                    except Exception:
+                        self.config.video = previous
+                        raise
+                self.on_event(f"默认原画画质已切换为 {vc.codec.upper()} · {vc.fps}FPS · {vc.bitrate_mbps}Mbps · {vc.chroma}")
+            except Exception as exc:
+                log.exception("Cannot apply video preset")
+                self.on_event(f"画质设置失败，请检查配置目录权限。{exc}")
 
 
 class PureViewGUI:
@@ -596,10 +622,8 @@ class PureViewGUI:
 
     def _refresh_pin(self) -> None:
         self.config.pin = generate_auth_code()
-        self.config.save(CONFIG_PATH)
         self.lbl_pin.configure(text=self.config.pin if self.show_pin else "•" * len(self.config.pin))
-        self.host.restart_easytier()
-        self._log_from_thread("已刷新授权码并同步更新 P2P 加密通道")
+        self.host.save_settings(reload_network=True)
 
     def _set_custom_pin(self) -> None:
         new_pin = simpledialog.askstring(
@@ -614,15 +638,15 @@ class PureViewGUI:
         if len(cleaned) < 4 or len(cleaned) > 24 or " " in cleaned:
             messagebox.showwarning("格式无效", "授权码需为 4~24 位不含空格的字符。", parent=self.root)
             return
+        if cleaned == self.config.pin:
+            return
         self.config.pin = cleaned
-        self.config.save(CONFIG_PATH)
         self.lbl_pin.configure(text=self.config.pin if self.show_pin else "•" * len(self.config.pin))
-        self.host.restart_easytier()
-        self._log_from_thread("已更新固定授权码并重载 P2P 通道")
+        self.host.save_settings(reload_network=True)
 
     def _on_approval_toggle(self) -> None:
         self.config.require_approval = bool(self.var_approval.get())
-        self.config.save(CONFIG_PATH)
+        self.host.save_settings()
         mode = "开启本机弹窗确认授权" if self.config.require_approval else "开启无人值守（凭授权码直连）"
         self._log_from_thread(f"已{mode}")
 
@@ -697,7 +721,7 @@ class PureViewGUI:
                 self.config.remember_device(did, code)
             else:
                 self.config.remember_device(did, "")
-            self.config.save(CONFIG_PATH)
+            self.host.save_settings()
             self._refresh_recent_list()
 
         self._style_btn(self.btn_connect, "⏹ 取消 / 断开连接", DANGER, "#dc2626")
@@ -751,7 +775,24 @@ class PureViewGUI:
         if srv is None:
             messagebox.showinfo("提示", "请先启动本机被控服务。", parent=self.root)
             return
-        st = srv._build_state_payload()
+        pending = asyncio.run_coroutine_threadsafe(srv._get_state_payload(), self.host.loop)
+
+        def show_when_ready():
+            if self.host.server is not srv:
+                return
+            if not pending.done():
+                self.root.after(50, show_when_ready)
+                return
+            try:
+                st = pending.result()
+            except Exception:
+                self._log_from_thread("获取组网信息失败，请稍后重试")
+                return
+            self._show_qr_dialog(st)
+
+        self.root.after(50, show_when_ready)
+
+    def _show_qr_dialog(self, st: dict) -> None:
         urls = st["network"]["urls"]
         lan_url = urls["lan"][0]["pair_url"] if urls["lan"] else urls["local"][0]["pair_url"]
         et_url = urls["remote"][0]["pair_url"] if urls["remote"] else ""
@@ -815,15 +856,17 @@ class PureViewGUI:
         var_peers = tk.StringVar(value=", ".join(self.config.easytier.peers))
         tk.Entry(dlg, textvariable=var_peers, bg=INPUT_BG, fg=TEXT, insertbackground=ACCENT, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=(MONO_FAMILY, 10)).pack(fill="x", padx=20, ipady=7)
 
-        tk.Label(dlg, text="默认已配置实测无丢包满速国内节点（重庆移动专线 183.230.36.171 UDP/TCP，~35ms / 14+ Mbps）\n已移除限速中继节点并内置防拥堵保护；也可填入自建同城阿里云/腾讯云节点进一步降延迟。", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8), justify="left").pack(anchor="w", padx=20, pady=(12, 14))
+        tk.Label(dlg, text="当前节点未修改时不会重连。更改节点可能会暂时中断组网连接。\n建议选择你信任的节点。网络延迟和可用带宽因线路而异。", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8), justify="left").pack(anchor="w", padx=20, pady=(12, 14))
 
         def _save() -> None:
             peers = [p.strip() for p in var_peers.get().replace("\n", ",").split(",") if p.strip()]
-            if peers:
-                self.config.easytier.peers = peers
-            self.config.save(CONFIG_PATH)
-            self.host.restart_easytier()
-            self._log_from_thread("EasyTier 节点配置已保存并重载")
+            if not peers:
+                messagebox.showwarning("节点为空", "请填写一个节点，或恢复默认节点。", parent=dlg)
+                return
+            peers = replace(self.config.easytier, peers=peers).sanitize().peers
+            if peers != self.config.easytier.peers:
+                self._log_from_thread("正在后台保存并应用节点设置…")
+                self.host.save_settings(reload_network=True, peers=peers)
             dlg.destroy()
 
         def _reset_default() -> None:
@@ -835,11 +878,26 @@ class PureViewGUI:
         self._make_btn(brow, "保存并生效", _save, bg=PRIMARY, hover=PRIMARY_HOVER, bold=True, pady=8).pack(side="right", fill="x", expand=True)
 
     def _on_close(self) -> None:
-        if self.client_tunnel is not None:
-            self.client_tunnel.stop()
-            self.client_tunnel = None
-        self.host.shutdown()
-        self.root.destroy()
+        self.root.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.root.withdraw()
+        client = self.client_tunnel
+        self.client_tunnel = None
+        client_stop = None
+        if client is not None:
+            client_stop = threading.Thread(target=client.stop, daemon=True)
+            client_stop.start()
+        stop = self.host.stop()
+        deadline = time.monotonic() + 6.0
+
+        def finish():
+            waiting = not stop.done() or (client_stop is not None and client_stop.is_alive())
+            if waiting and time.monotonic() < deadline:
+                self.root.after(50, finish)
+                return
+            self.host.loop.call_soon_threadsafe(self.host.loop.stop)
+            self.root.destroy()
+
+        self.root.after(50, finish)
 
     def run(self) -> None:
         self.root.mainloop()

@@ -19,3 +19,4 @@ test_certs/
 .env.*
 self_test_*.txt
 PureViewRemote_Data/
+.pv-config-*

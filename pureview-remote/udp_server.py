@@ -15,7 +15,6 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
-from config import AudioConfig, VideoConfig
 from cursor_win import WindowsCursorTracker
 from mp4_parser import MediaSample, StreamInitInfo
 from udp_proto import (
@@ -108,6 +107,11 @@ class _UdpPacer:
             self._thread.join(timeout=1.5)
         self._thread = None
         self._sock = None
+
+    def clear_pending(self) -> None:
+        with self._cond:
+            self._pending = None
+            self._retx_queue.clear()
 
     def enqueue(self, addrs: list[tuple[str, int]], chunks: list[bytes], is_keyframe: bool, target_fps: int) -> None:
         with self._cond:
@@ -239,7 +243,6 @@ class PureViewUdpServer:
         self._codec_id: int = CODEC_H264
         self._nal_len_size: int = 4
         self._annexb_headers: bytes = b""
-        self._video_cfg_pkt: bytes = b""
         self._last_nack_restart: float = 0.0
         # Selective 1-RTT Keyframe Chunk NACK cache (latest keyframe only)
         self._kf_cache_fid: int = 0
@@ -343,7 +346,16 @@ class PureViewUdpServer:
         except asyncio.CancelledError:
             pass
 
+    def clear_video_queue(self) -> None:
+        self._pacer.clear_pending()
+        self._kf_cache_chunks.clear()
+        self._kf_cache_fid = 0
+
+    def notify_video_settings(self, update: dict) -> None:
+        self._broadcast_json(S_CTRL_JSON, update)
+
     def on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
+        self.clear_video_queue()
         self._stream_gen = (self._stream_gen + 1) & 0xFF
         self._codec_id = codec_name_to_id(info.codec)
         if self._codec_id == CODEC_H264:
@@ -353,7 +365,12 @@ class PureViewUdpServer:
         else:
             self._annexb_headers, self._nal_len_size = b"", 4
 
-        meta = {
+        for c in self.clients.values():
+            c.needs_keyframe = True
+        self._broadcast_json(S_VIDEO_CONFIG, self._stream_metadata(info, runtime_meta))
+
+    def _stream_metadata(self, info: StreamInitInfo, runtime_meta: dict) -> dict:
+        return {
             "codec": info.codec,
             "codec_id": self._codec_id,
             "stream_gen": self._stream_gen,
@@ -363,11 +380,14 @@ class PureViewUdpServer:
             "video_config": asdict(self.parent.video.config),
             "runtime": runtime_meta,
         }
-        self._video_cfg_pkt = MAGIC + bytes([S_VIDEO_CONFIG]) + json.dumps(meta, ensure_ascii=False).encode("utf-8")
-        for c in self.clients.values():
-            c.needs_keyframe = True
-        for addr in list(self.clients.keys()):
-            self._send(addr, self._video_cfg_pkt)
+
+    def _send_auth_state(self, addr: tuple[str, int]) -> None:
+        self._send_json(addr, S_AUTH_OK, self.parent._build_viewer_state())
+        # Never replay the previous session's codec headers after a restart.
+        video = self.parent.video
+        if video.is_running and video.init_info is not None:
+            meta = self._stream_metadata(video.init_info, self.parent._last_runtime_meta)
+            self._send_json(addr, S_VIDEO_CONFIG, meta)
 
     async def on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
         if not self.clients or self._transport is None:
@@ -496,9 +516,7 @@ class PureViewUdpServer:
         # Already authenticated (e.g. client retried AUTH before receiving AUTH_OK)
         if addr in self.clients:
             self.clients[addr].last_seen = time.monotonic()
-            self._send_json(addr, S_AUTH_OK, self.parent._build_state_payload())
-            if self._video_cfg_pkt:
-                self._send(addr, self._video_cfg_pkt)
+            self._send_auth_state(addr)
             return
         if addr in self._pending_auth:
             return
@@ -541,17 +559,8 @@ class PureViewUdpServer:
         if self.parent.on_event:
             self.parent.on_event(f"原生远控窗口已接入：{client_name}")
 
-        # Single hardware cursor mode (eliminates double cursor & ghosting!): disable baked-in cursor before starting encoder
-        if msg.get("single_cursor") and not self.parent.video.is_running and self.parent.config.video.draw_mouse:
-            self.parent.config.video.draw_mouse = False
-            self.parent.video.config.draw_mouse = False
-            if self.parent.config_path is not None:
-                self.parent.config.save(self.parent.config_path)
-
-        self._send_json(addr, S_AUTH_OK, self.parent._build_state_payload())
-        await self.parent._ensure_pipelines_started()
-        if self._video_cfg_pkt:
-            self._send(addr, self._video_cfg_pkt)
+        await self.parent._ensure_pipelines_started(single_cursor=bool(msg.get("single_cursor")))
+        self._send_auth_state(addr)
         if not self.parent.video.config.draw_mouse:
             cur = self._cursor_tracker.poll(force=True)
             if cur is not None:
@@ -564,39 +573,25 @@ class PureViewUdpServer:
             return
         mtype = msg.get("type")
         if mtype == "set_video":
-            vc = VideoConfig(
-                codec=str(msg.get("codec", self.parent.config.video.codec)),
-                width=int(msg.get("width", self.parent.config.video.width)),
-                height=int(msg.get("height", self.parent.config.video.height)),
-                fps=int(msg.get("fps", self.parent.config.video.fps)),
-                bitrate_mbps=int(msg.get("bitrate_mbps", self.parent.config.video.bitrate_mbps)),
-                auto_bitrate=False,  # User explicit setting; never auto-restart behind their back
-                chroma=str(msg.get("chroma", self.parent.config.video.chroma)),
-                preset=str(msg.get("preset", self.parent.config.video.preset)),
-                monitor_index=int(msg.get("monitor_index", self.parent.config.video.monitor_index)),
-                capture_backend=str(msg.get("capture_backend", self.parent.config.video.capture_backend)),
-                draw_mouse=bool(msg.get("draw_mouse", self.parent.config.video.draw_mouse)),
-                gop_seconds=int(msg.get("gop_seconds", 1)),
-            ).sanitize()
-            self.parent.config.video = vc
-            if msg.get("persist", True) and self.parent.config_path is not None:
-                self.parent.config.save(self.parent.config_path)
-            # Seamless in-session encoder hot-swap: UDP client stays 100% connected!
-            async with self.parent._pipeline_lock:
-                await self.parent.video.restart(vc)
-            self._broadcast_json(S_CTRL_JSON, {"type": "config_updated", "video_config": asdict(vc)})
+            # Native viewers handle congestion separately from browser ABR.
+            msg["auto_bitrate"] = False
+            try:
+                await self.parent.apply_video_settings(msg, persist=bool(msg.get("persist", True)))
+            except (TypeError, ValueError, OverflowError, OSError):
+                log.exception("Unable to apply native video settings")
+                self._send_json(client.addr, S_CTRL_JSON, {
+                    "type": "notice", "level": "warn", "message": "画质配置未能保存，请检查参数和文件权限",
+                })
         elif mtype == "set_audio":
-            ac = AudioConfig(
-                enabled=bool(msg.get("enabled", self.parent.config.audio.enabled)),
-                codec="opus",
-                bitrate_kbps=int(msg.get("bitrate_kbps", self.parent.config.audio.bitrate_kbps)),
-            ).sanitize()
-            client.audio_enabled = ac.enabled
-            self.parent.config.audio = ac
-            if self.parent.config_path is not None:
-                self.parent.config.save(self.parent.config_path)
-            async with self.parent._pipeline_lock:
-                await self.parent.audio.restart(ac)
+            msg["codec"] = "opus"
+            try:
+                ac = await self.parent.apply_audio_settings(msg)
+                client.audio_enabled = ac.enabled
+            except (TypeError, ValueError, OverflowError, OSError):
+                log.exception("Unable to apply native audio settings")
+                self._send_json(client.addr, S_CTRL_JSON, {
+                    "type": "notice", "level": "warn", "message": "音频配置未能保存，请检查参数和文件权限",
+                })
         elif mtype == "set_client_audio":
             client.audio_enabled = bool(msg.get("enabled", True))
         elif mtype == "combo":

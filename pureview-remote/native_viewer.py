@@ -223,6 +223,7 @@ class NativeRemoteViewer:
         self._last_congestion_step_ts = 0.0
         self._last_decoded_ts = 0.0
         self._congestion_notice = ""
+        self._settings_notice = ""
 
         # Audio state (SDL2 native low-latency playback)
         self._audio_dev: int = 0
@@ -327,7 +328,6 @@ class NativeRemoteViewer:
         self._vdec_gen = stream_gen
         self._waiting_key = True
         self._reassembler.waiting_keyframe = True
-        self._reassembler.reset()
         base_lbl = {CODEC_H264: "H.264", CODEC_HEVC: "HEVC", CODEC_AV1: "AV1"}.get(codec_id, "H.264")
         self.codec_label = base_lbl + hw_tag
 
@@ -366,6 +366,52 @@ class NativeRemoteViewer:
                 sdl2.SDL_ClearQueuedAudio(self._audio_dev)
             sdl2.SDL_QueueAudio(self._audio_dev, ctypes.c_char_p(pcm_bytes), len(pcm_bytes))
 
+    def _limit_relay_startup(self, bitrate: int, fps: int) -> None:
+        """Cap bandwidth without raising a low bitrate/FPS or changing resolution."""
+        vc = self.video_config
+        current = int(vc["bitrate_mbps"])
+        if current <= bitrate and vc["chroma"] == "420" and int(vc["fps"]) <= fps:
+            return
+        self.send_ctrl_reliable({
+            "type": "set_video", "persist": False,
+            "bitrate_mbps": min(current, bitrate), "fps": min(int(vc["fps"]), fps),
+            "codec": "hevc", "chroma": "420", "preset": "ull", "gop_seconds": 1,
+        })
+
+    def _check_relay_quality(self, now: float) -> None:
+        if not self.is_relay:
+            return
+        if not self._ever_decoded:
+            if not self._user_manual_config and self._authed_ts > 0:
+                if not self._startup_downshift_stage and now - self._authed_ts >= 4.2:
+                    self._startup_downshift_stage = 1
+                    self._limit_relay_startup(5, 30)
+            return
+        if now - self._last_congestion_step_ts < 5.0:
+            return
+        stalled = self._last_decoded_ts > 0 and now - self._last_decoded_ts >= 3.0
+        if self._high_rtt_streak < 3 and not (stalled and self.rtt_ms >= 260):
+            return
+
+        vc = self.video_config
+        current = int(vc["bitrate_mbps"])
+        fps = int(vc["fps"])
+        estimated = int(self.cur_mbps * 0.85) if self.cur_mbps >= 1.5 else current // 2
+        target = max(2, min(current - 2, estimated))
+        target_fps = min(30, fps) if target <= 5 else fps
+        if target == current and target_fps == fps and vc["chroma"] == "420":
+            if self.rtt_ms >= 1000:
+                self._congestion_notice = " [中继拥堵]"
+            return
+        self._last_congestion_step_ts = now
+        self._high_rtt_streak = 0
+        self._congestion_notice = f" [防拥堵→{target}M]"
+        log.info("Relay congestion: RTT=%dms -> %dM %dfps", self.rtt_ms, target, target_fps)
+        self.send_ctrl_reliable({
+            "type": "set_video", "persist": False, "bitrate_mbps": target,
+            "fps": target_fps, "chroma": "420",
+        })
+
     # ---------------- Background UDP Receive & Decode Thread ----------------
     def _rx_loop(self) -> None:
         last_auth_send = 0.0
@@ -390,7 +436,7 @@ class NativeRemoteViewer:
                     self._send(MAGIC + bytes([C_PING]) + struct.pack(">Q", ts_us))
                     last_ping_send = now
 
-                if self._waiting_key and (now - self._last_chunk_nack_ts) >= 0.075:
+                if self._reassembler.waiting_keyframe and (now - self._last_chunk_nack_ts) >= 0.075:
                     miss = self._reassembler.get_missing_keyframe_chunks(min_idle_s=0.045, max_count=48)
                     if miss is not None:
                         fid, indices = miss
@@ -402,82 +448,7 @@ class NativeRemoteViewer:
                         prefix = "已自动热切低带宽原画 · " if self._startup_downshift_stage > 0 else ""
                         self.auth_status = f"{prefix}正在接收首帧关键帧 ({got_c}/{tot_c} 分片)..."
 
-                # Startup self-healing: if remote saved an oversized bitrate (e.g. 60Mbps 4K 4:4:4) and
-                # first frame cannot complete over WAN/EasyTier after 1.8s, seamlessly hot-switch (ZERO reconnect!)
-                if not self._ever_decoded and not self._user_manual_config and self._authed_ts > 0:
-                    waited = now - self._authed_ts
-                    vc = self.video_config
-                    cur_br = int(vc.get("bitrate_mbps", 15))
-                    cur_chr = str(vc.get("chroma", "420"))
-                    cur_cod = str(vc.get("codec", "h264"))
-                    if self._startup_downshift_stage == 0 and waited >= 1.8 and (cur_br > 12 or cur_chr == "444" or cur_cod == "h264"):
-                        self._startup_downshift_stage = 1
-                        self.auth_status = f"远端原设定 ({cur_br}M {cur_cod.upper()} {cur_chr}) 带宽超限，正在自动热切为 HEVC 原画秒开..."
-                        log.info("Startup self-heal stage 1: %dM %s %s -> 10M hevc 420", cur_br, cur_cod, cur_chr)
-                        self.send_ctrl_reliable({
-                            "type": "set_video",
-                            "codec": "hevc",
-                            "width": 0,
-                            "height": 0,
-                            "fps": 60,
-                            "bitrate_mbps": 10,
-                            "chroma": "420",
-                            "preset": "ull",
-                            "gop_seconds": 1,
-                            "persist": False,
-                        })
-                    elif self._startup_downshift_stage <= 1 and waited >= 4.2:
-                        self._startup_downshift_stage = 2
-                        self.auth_status = "当前外网链路较慢（可能为中继），已自动热切为 5M HEVC 原画（进画面后可按 F8 随时调高）..."
-                        log.info("Startup self-heal stage 2: stepping down to 5M hevc native 30fps")
-                        self.send_ctrl_reliable({
-                            "type": "set_video",
-                            "codec": "hevc",
-                            "width": 0,
-                            "height": 0,
-                            "fps": 30,
-                            "bitrate_mbps": 5,
-                            "chroma": "420",
-                            "preset": "ull",
-                            "gop_seconds": 1,
-                            "persist": False,
-                        })
-
-                # Runtime Anti-Bufferbloat Guard: if relay/WAN queue explodes (RTT >= 420ms or 0 FPS stall >= 3s),
-                # automatically step down bitrate ONCE per 5s so latency drains back to ~40ms instead of 6000ms!
-                if self._ever_decoded and (now - self._last_congestion_step_ts) >= 5.0:
-                    stalled = (self._last_decoded_ts > 0) and ((now - self._last_decoded_ts) >= 3.0)
-                    congested = self._high_rtt_streak >= 3 or (stalled and self.rtt_ms >= 260)
-                    if congested:
-                        vc = self.video_config
-                        cur_br = int(vc.get("bitrate_mbps", 12))
-                        cur_fps = int(vc.get("fps", 60))
-                        # Target ~80% of actual measured goodput (clamped 2..cur_br-2), never exceeding link capacity
-                        est_cap = max(2, int(self.cur_mbps * 0.85)) if self.cur_mbps >= 1.5 else max(2, cur_br // 2)
-                        new_br = max(2, min(cur_br - 2, est_cap)) if cur_br > 2 else 2
-                        new_fps = 30 if new_br <= 5 else cur_fps
-                        if new_br < cur_br or new_fps < cur_fps or str(vc.get("chroma")) == "444":
-                            self._last_congestion_step_ts = now
-                            self._high_rtt_streak = 0
-                            self._congestion_notice = f" [⚡防拥堵→{new_br}M]"
-                            log.warning(
-                                "Anti-bufferbloat step-down: RTT=%dms cur=%.1fMbps stalled=%s -> %dM %dfps hevc",
-                                self.rtt_ms, self.cur_mbps, stalled, new_br, new_fps,
-                            )
-                            self.send_ctrl_reliable({
-                                "type": "set_video",
-                                "codec": "hevc",
-                                "width": 0,
-                                "height": 0,
-                                "fps": new_fps,
-                                "bitrate_mbps": new_br,
-                                "chroma": "420",
-                                "preset": "ull",
-                                "gop_seconds": 1,
-                                "persist": False,
-                            })
-                        elif self.rtt_ms >= 1000:
-                            self._congestion_notice = " [⚠️中继限速拥堵]"
+                self._check_relay_quality(now)
 
             # Resend unacknowledged reliable control commands
             if self._pending_ctrl:
@@ -515,7 +486,11 @@ class NativeRemoteViewer:
                         self._send(MAGIC + bytes([C_NACK]) + struct.pack(">I", self._reassembler.highest_completed_id))
                         self._last_nack_ts = now
                 if frame is not None:
-                    self._decode_assembled_frame(frame)
+                    try:
+                        self._decode_assembled_frame(frame)
+                    except (ValueError, RuntimeError, av.FFmpegError) as exc:
+                        log.warning("Could not initialize or convert video frame: %s", exc)
+                        self._waiting_key = self._reassembler.waiting_keyframe = True
             elif ptype == S_AUDIO_PKT:
                 self._handle_audio_packet(body)
             elif ptype == S_CURSOR_SHAPE and body:
@@ -547,6 +522,8 @@ class NativeRemoteViewer:
                     meta = json.loads(body.decode("utf-8"))
                     cid = int(meta.get("codec_id", CODEC_H264))
                     gen = int(meta.get("stream_gen", 0))
+                    if not 0 <= gen <= 255 or not self._reassembler.accept_generation(gen):
+                        continue
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
                     self._ensure_video_decoder(cid, gen)
@@ -565,25 +542,9 @@ class NativeRemoteViewer:
                 self.authenticated = True
                 if not self._ever_decoded:
                     self.auth_status = "已授权，正在接收原画首帧..."
-                # Proactive relay protection: keep relay sessions cleanly under the 14 Mbps cliff (~35ms zero-bloat!)
                 if self.is_relay and not self._relay_capped_once and not self._user_manual_config:
                     self._relay_capped_once = True
-                    cur_br = int(self.video_config.get("bitrate_mbps", 15))
-                    cur_chr = str(self.video_config.get("chroma", "420"))
-                    if cur_br > 10 or cur_chr == "444":
-                        log.info("Relay mode detected: capping initial stream %dM %s -> 10M HEVC 420 (non-persistent)", cur_br, cur_chr)
-                        self.send_ctrl_reliable({
-                            "type": "set_video",
-                            "codec": "hevc",
-                            "width": 0,
-                            "height": 0,
-                            "fps": 60,
-                            "bitrate_mbps": 10,
-                            "chroma": "420",
-                            "preset": "ull",
-                            "gop_seconds": 1,
-                            "persist": False,
-                        })
+                    self._limit_relay_startup(10, 60)
             elif ptype == S_AUTH_PENDING:
                 try:
                     msg = json.loads(body.decode("utf-8"))
@@ -601,6 +562,9 @@ class NativeRemoteViewer:
                     msg = json.loads(body.decode("utf-8"))
                     if msg.get("type") == "config_updated" and msg.get("video_config"):
                         self.video_config.update(msg["video_config"])
+                        self._settings_notice = ""
+                    elif msg.get("type") == "notice" and msg.get("level") == "warn":
+                        self._settings_notice = " [设置未保存，请检查参数和文件权限]"
                     elif msg.get("type") == "clipboard":
                         self._pending_clipboard_text = str(msg.get("text", ""))
                 except Exception:
@@ -667,6 +631,17 @@ class NativeRemoteViewer:
         self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
+    def _apply_video_choice(self, payload: dict, original: dict, *, preset: bool = False) -> None:
+        # Never turn an automatic relay cap into a saved default on an unrelated change.
+        if not preset:
+            payload = {k: v for k, v in payload.items() if k == "type" or original.get(k) != v}
+            if len(payload) == 1:
+                return
+        self._user_manual_config = True
+        self._high_rtt_streak = 0
+        self._last_congestion_step_ts = time.monotonic()
+        self.send_ctrl_reliable(payload)
+
     def _open_settings_popup(self) -> None:
         if self._settings_open:
             return
@@ -685,7 +660,8 @@ class NativeRemoteViewer:
             win.resizable(False, False)
             win.attributes("-topmost", True)
             win.update_idletasks()
-            _apply_dark_titlebar_hwnd(ctypes.windll.user32.GetParent(win.winfo_id()))
+            if os.name == "nt":
+                _apply_dark_titlebar_hwnd(ctypes.windll.user32.GetParent(win.winfo_id()))
 
             pad = tk.Frame(win, bg=BG)
             pad.pack(fill="both", expand=True, padx=18, pady=14)
@@ -703,7 +679,7 @@ class NativeRemoteViewer:
             # Monitor
             r_mon = _row("显示屏幕")
             mon_opts = [m.get("name", f"显示器 {i+1}") for i, m in enumerate(self.monitors)] or ["显示器 1 (主屏)"]
-            var_mon = tk.StringVar(value=mon_opts[min(int(vc.get("monitor_index", 0)), len(mon_opts) - 1)])
+            var_mon = tk.StringVar(master=win, value=mon_opts[min(int(vc.get("monitor_index", 0)), len(mon_opts) - 1)])
             om_mon = tk.OptionMenu(r_mon, var_mon, *mon_opts)
             om_mon.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat", activebackground=CARD)
             om_mon.pack(side="right", fill="x", expand=True)
@@ -711,9 +687,11 @@ class NativeRemoteViewer:
             # Resolution
             res_map = {"原画 (显示器原生)": (0, 0), "2K (2560×1440)": (2560, 1440), "1080p (1920×1080)": (1920, 1080), "720p (1280×720)": (1280, 720)}
             cur_wh = (int(vc.get("width", 0)), int(vc.get("height", 0)))
-            cur_res_label = next((k for k, v in res_map.items() if v == cur_wh), "原画 (显示器原生)")
+            if cur_wh not in res_map.values():
+                res_map[f"当前 ({cur_wh[0]}×{cur_wh[1]})"] = cur_wh
+            cur_res_label = next(k for k, v in res_map.items() if v == cur_wh)
             r_res = _row("分辨率")
-            var_res = tk.StringVar(value=cur_res_label)
+            var_res = tk.StringVar(master=win, value=cur_res_label)
             om_res = tk.OptionMenu(r_res, var_res, *res_map.keys())
             om_res.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_res.pack(side="right", fill="x", expand=True)
@@ -723,25 +701,25 @@ class NativeRemoteViewer:
             cur_c = str(vc.get("codec", "h264"))
             cur_c_lbl = next((k for k, v in codec_map.items() if v == cur_c), "H.264 (极速兼容)")
             r_cod = _row("编码格式")
-            var_cod = tk.StringVar(value=cur_c_lbl)
+            var_cod = tk.StringVar(master=win, value=cur_c_lbl)
             om_cod = tk.OptionMenu(r_cod, var_cod, *codec_map.keys())
             om_cod.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_cod.pack(side="right", fill="x", expand=True)
 
             # FPS
             r_fps = _row("目标帧率")
-            var_fps = tk.StringVar(value=str(vc.get("fps", 60)))
+            var_fps = tk.StringVar(master=win, value=str(vc.get("fps", 60)))
             om_fps = tk.OptionMenu(r_fps, var_fps, "30", "60", "90", "120")
             om_fps.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_fps.pack(side="right", fill="x", expand=True)
 
             # Bitrate slider
             r_br = _row("码率 (Mbps)")
-            var_br = tk.IntVar(value=max(3, min(60, int(vc.get("bitrate_mbps", 15)))))
+            var_br = tk.IntVar(master=win, value=max(2, min(120, int(vc.get("bitrate_mbps", 15)))))
             lbl_br = tk.Label(r_br, text=f"{var_br.get()} M", bg=BG, fg=ACCENT, font=("Consolas", 10, "bold"), width=5)
             lbl_br.pack(side="right")
             sc = tk.Scale(
-                r_br, from_=3, to=60, orient="horizontal", variable=var_br, showvalue=False,
+                r_br, from_=2, to=120, orient="horizontal", variable=var_br, showvalue=False,
                 bg=BG, fg=TEXT, troughcolor=INPUT_BG, highlightthickness=0,
                 command=lambda v: lbl_br.configure(text=f"{int(float(v))} M"),
             )
@@ -749,7 +727,7 @@ class NativeRemoteViewer:
 
             # Chroma
             r_chr = _row("色彩锐度")
-            var_chr = tk.StringVar(value="4:4:4 文字锐利" if vc.get("chroma") == "444" else "4:2:0 游戏推荐")
+            var_chr = tk.StringVar(master=win, value="4:4:4 文字锐利" if vc.get("chroma") == "444" else "4:2:0 游戏推荐")
             om_chr = tk.OptionMenu(r_chr, var_chr, "4:2:0 游戏推荐", "4:4:4 文字锐利")
             om_chr.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_chr.pack(side="right", fill="x", expand=True)
@@ -758,13 +736,13 @@ class NativeRemoteViewer:
             r_cur = _row("鼠标光标")
             cur_mode_single = "🚀 极速零延迟单光标（无拖影·推荐）"
             cur_mode_remote = "🎮 仅远端画面光标（隐藏本地光标）"
-            var_cur = tk.StringVar(value=cur_mode_remote if vc.get("draw_mouse") else cur_mode_single)
+            var_cur = tk.StringVar(master=win, value=cur_mode_remote if vc.get("draw_mouse") else cur_mode_single)
             om_cur = tk.OptionMenu(r_cur, var_cur, cur_mode_single, cur_mode_remote)
             om_cur.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_cur.pack(side="right", fill="x", expand=True)
 
             # Audio toggle
-            var_aud = tk.BooleanVar(value=self.audio_enabled)
+            var_aud = tk.BooleanVar(master=win, value=self.audio_enabled)
             tk.Checkbutton(
                 pad, text="开启远程电脑声音（Opus 低延迟音频）", variable=var_aud,
                 bg=BG, fg="#cbd5e1", selectcolor=INPUT_BG, activebackground=BG, font=("Microsoft YaHei UI", 9),
@@ -786,10 +764,8 @@ class NativeRemoteViewer:
                         "bitrate_mbps": int(var_br.get()),
                         "chroma": "444" if "4:4:4" in var_chr.get() else "420",
                         "draw_mouse": (var_cur.get() == cur_mode_remote),
-                        "preset": "ull",
                     }
-                self._user_manual_config = True
-                self.send_ctrl_reliable(payload)
+                self._apply_video_choice(payload, vc, preset=bool(override))
                 new_aud = bool(var_aud.get())
                 if new_aud != self.audio_enabled:
                     self.audio_enabled = new_aud
@@ -799,7 +775,7 @@ class NativeRemoteViewer:
                 win.destroy()
 
             tk.Button(
-                pad, text="✅ 应用画质（约 0.3 秒无缝热切，不重连）", command=_apply,
+                pad, text="应用设置", command=_apply,
                 bg=PRIMARY, fg=TEXT, relief="flat", font=("Microsoft YaHei UI", 10, "bold"), pady=8, cursor="hand2",
             ).pack(fill="x", pady=(4, 10))
 
@@ -902,6 +878,7 @@ class NativeRemoteViewer:
             rx_thread.start()
 
             ev = sdl2.SDL_Event()
+            local_keys: set[int] = set()
             dst_rect = sdl2.SDL_Rect(0, 0, 1440, 860)
             last_title_ts = 0.0
             last_present_ts = 0.0
@@ -994,9 +971,14 @@ class NativeRemoteViewer:
                 wrx = (win_w.value - wrw) / 2.0
                 wry = (win_h.value - wrh) / 2.0
 
-                # Event-driven wakeup: wait up to 4ms or wake in <0.05ms when a decoded frame arrives!
-                has_ev = sdl2.SDL_WaitEventTimeout(ctypes.byref(ev), 4) != 0
-                while has_ev:
+                # Fetch at the top so every continue consumes an event. Bound a burst
+                # of mouse/keyboard input so the latest frame still gets presented.
+                for index in range(128):
+                    if index == 0:
+                        if not sdl2.SDL_WaitEventTimeout(ctypes.byref(ev), 4):
+                            break
+                    elif not sdl2.SDL_PollEvent(ctypes.byref(ev)):
+                        break
                     etype = ev.type
                     if etype == sdl2.SDL_QUIT:
                         running = False
@@ -1008,25 +990,32 @@ class NativeRemoteViewer:
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_LEAVE:
                             mouse_inside = False
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_FOCUS_LOST:
+                            local_keys.clear()  # key-up may go to the settings dialog
                             if self.authenticated:
                                 self.send_ctrl_reliable({"type": "release_all"})
                     elif etype == sdl2.SDL_KEYDOWN:
                         sc = int(ev.key.keysym.scancode)
                         mod = int(ev.key.keysym.mod)
                         ctrl_shift = bool(mod & sdl2.KMOD_CTRL) and bool(mod & sdl2.KMOD_SHIFT)
+                        if sc in local_keys:
+                            continue
                         if sc == sdl2.SDL_SCANCODE_F8 or (ctrl_shift and sc == sdl2.SDL_SCANCODE_S):
+                            local_keys.add(sc)
                             self._open_settings_popup()
                             continue
                         if sc == sdl2.SDL_SCANCODE_F11 or (bool(mod & sdl2.KMOD_ALT) and sc == sdl2.SDL_SCANCODE_RETURN):
+                            local_keys.add(sc)
                             self.fullscreen = not self.fullscreen
                             sdl2.SDL_SetWindowFullscreen(window, sdl2.SDL_WINDOW_FULLSCREEN_DESKTOP if self.fullscreen else 0)
                             continue
                         if ctrl_shift and sc == sdl2.SDL_SCANCODE_L:
+                            local_keys.add(sc)
                             self.pointer_locked = not self.pointer_locked
                             sdl2.SDL_SetRelativeMouseMode(sdl2.SDL_TRUE if self.pointer_locked else sdl2.SDL_FALSE)
-                            cursor_shown_state = None  # Force cursor visibility resync upon unlock
+                            cursor_shown_state = None
                             continue
                         if ctrl_shift and sc == sdl2.SDL_SCANCODE_M:
+                            local_keys.add(sc)
                             self.audio_enabled = not self.audio_enabled
                             self.send_ctrl_reliable({"type": "set_client_audio", "enabled": self.audio_enabled})
                             continue
@@ -1034,7 +1023,8 @@ class NativeRemoteViewer:
                             self._send_key_sdl(sc, True)
                     elif etype == sdl2.SDL_KEYUP:
                         sc_up = int(ev.key.keysym.scancode)
-                        if sc_up in (sdl2.SDL_SCANCODE_F8, sdl2.SDL_SCANCODE_F11):
+                        if sc_up in local_keys:
+                            local_keys.discard(sc_up)
                             continue
                         if self.authenticated:
                             self._send_key_sdl(sc_up, False)
@@ -1067,7 +1057,6 @@ class NativeRemoteViewer:
                         if self.authenticated:
                             # SDL wheel y > 0 is scroll up; our server expects positive dy = scroll down
                             self._send_mouse_wheel(int(ev.wheel.x) * 120, -int(ev.wheel.y) * 120)
-                    has_ev = sdl2.SDL_PollEvent(ctypes.byref(ev)) != 0
 
                 # Upload latest decoded frame directly to GPU Direct3D11 texture (ZERO CPU plane copy!)
                 slot = None
@@ -1152,8 +1141,8 @@ class NativeRemoteViewer:
                         mode_tag = f" · {self.link_label}" if self.link_label else ""
                         title = (
                             f"PureView 原画{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
-                            f"延迟 {self.rtt_ms}ms · {self.cur_mbps} Mbps · {self.codec_label}"
-                            f"{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
+                            f"网络 RTT {self.rtt_ms}ms · {self.cur_mbps} Mbps · {self.codec_label}"
+                            f"{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
                         title = f"PureView 原画 | {self.auth_status}"

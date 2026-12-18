@@ -1,0 +1,8 @@
+# Windows x64 / CPython 3.12 with Tcl/Tk
+av==19.1.0
+imageio-ffmpeg==0.8.2
+Pillow==13.0.0
+PySDL2==0.9.17
+pysdl2-dll==2.32.10
+requests==2.34.2
+websockets==15.0.1

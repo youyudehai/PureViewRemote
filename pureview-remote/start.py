@@ -51,7 +51,7 @@ def _print_banner(server: PureViewServer) -> None:
     print(f"  默认画质 : 原生分辨率 · {cfg.video.fps} FPS · {cfg.video.bitrate_mbps} Mbps · {cfg.video.codec.upper()} ({cfg.video.chroma})")
     print(f"  传输加密 : {'HTTPS + WSS (TLS)' if cfg.use_tls else 'HTTP + WS (纯内网调试)'}")
     print("-" * 68)
-    print(f"  ★ 连接码 (PIN) : {cfg.pin}")
+    print(f"  本机设备码 {cfg.device_id}    连接码 (PIN) {cfg.pin}")
     print("-" * 68)
 
     # EasyTier P2P section
@@ -67,7 +67,7 @@ def _print_banner(server: PureViewServer) -> None:
     print(f"    网络名称 : {cfg.easytier.network_name}")
     print(f"    网络密钥 : {cfg.easytier.network_secret}")
     print(f"    公共节点 : {', '.join(cfg.easytier.peers)}")
-    print("    • 另一台 Windows 电脑：直接发送便携包解压，双击「2-控制端-连接家里电脑.bat」零配置直连！")
+    print("    • 另一台 Windows 电脑打开 PureViewRemote.exe，输入本机设备码和授权码。")
     print("    • 手机 / Mac：安装 EasyTier App 填入以上 3 项，打开后浏览器访问外网网址即可。")
 
     print("-" * 68)

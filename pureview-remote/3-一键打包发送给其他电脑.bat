@@ -1,10 +1,24 @@
 @echo off
-chcp 65001 >nul
-title PureView Remote - 3.一键打包发送给其他电脑
+setlocal
 cd /d "%~dp0"
-python pack_portable.py
-echo.
-if exist "dist\PureView-Remote-双端便携包.zip" (
-    explorer /select,"%~dp0dist\PureView-Remote-双端便携包.zip"
+title PureView Remote - Windows x64 build
+if not exist ".venv\Scripts\python.exe" (
+    where py >nul 2>&1
+    if errorlevel 1 (
+        python -m venv .venv
+    ) else (
+        py -3.12 -m venv .venv
+    )
+    if errorlevel 1 goto failed
 )
+set "PY=.venv\Scripts\python.exe"
+"%PY%" -m pip install --only-binary=:all: -r requirements-build.txt
+if errorlevel 1 goto failed
+"%PY%" pack_portable.py
+if errorlevel 1 goto failed
+explorer /select,"%~dp0dist\PureViewRemote.exe"
+exit /b 0
+:failed
+echo Build failed. Check Python 3.12 x64, Tcl/Tk and the error above.
 pause
+exit /b 1

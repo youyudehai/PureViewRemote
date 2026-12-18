@@ -281,6 +281,7 @@ class FrameReassembler:
     def __init__(self) -> None:
         # fid -> [flags, gen, cap_ms, total, got, parts, fec_list, created_ts, last_rx_ts]
         self._frames: dict[int, list] = {}
+        self._stream_gen: int | None = None
         # Dedicated protected slot for the newest incomplete keyframe (NEVER evicted by arriving delta frames!)
         self._kf_fid: int = 0
         self._kf_entry: list | None = None
@@ -290,7 +291,19 @@ class FrameReassembler:
         self.incomplete_drops: int = 0
         self.fec_recoveries: int = 0
 
+    def accept_generation(self, gen: int) -> bool:
+        """Ignore late UDP packets from an old encoder, including 255 -> 0 wrap."""
+        if self._stream_gen == gen:
+            return True
+        if self._stream_gen is not None and ((gen - self._stream_gen) & 0xFF) >= 128:
+            return False
+        self.reset()
+        self._stream_gen = gen
+        return True
+
     def reset(self) -> None:
+        self._stream_gen = None
+        self.waiting_keyframe = True
         self._frames.clear()
         self._kf_fid = 0
         self._kf_entry = None
@@ -433,6 +446,8 @@ class FrameReassembler:
             _magic, _pt, flags, gen, fid, idx, total, cap_ms = VIDEO_CHUNK_HDR.unpack_from(datagram, 0)
             if total == 0 or idx >= total:
                 return None
+            if not self.accept_generation(gen):
+                return None
             if fid <= self.highest_completed_id and (self.highest_completed_id - fid) < 10000:
                 return None
             if fid > self.highest_seen_id:
@@ -474,6 +489,8 @@ class FrameReassembler:
                 return None
             _magic, _pt, flags, gen, fid, grp_start, grp_len, total, cap_ms, xor_len = VIDEO_FEC_HDR.unpack_from(datagram, 0)
             if total < 2 or grp_len < 2 or grp_start + grp_len > total:
+                return None
+            if not self.accept_generation(gen):
                 return None
             if fid <= self.highest_completed_id and (self.highest_completed_id - fid) < 10000:
                 return None

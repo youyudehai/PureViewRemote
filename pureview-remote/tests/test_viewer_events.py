@@ -1,0 +1,129 @@
+"""Exercise the real SDL event queue offline without opening a network connection."""
+import ctypes
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+import native_viewer as viewer
+from native_viewer import sdl2
+
+
+class ViewerEventTests(unittest.TestCase):
+    def test_shortcuts_progress_to_quit(self):
+        def push(kind, scancode=0, modifiers=0, repeat=0):
+            event = sdl2.SDL_Event()
+            event.type = kind
+            if kind in (sdl2.SDL_KEYDOWN, sdl2.SDL_KEYUP):
+                event.key.keysym.scancode = scancode
+                event.key.keysym.mod = modifiers
+                event.key.repeat = repeat
+            self.assertEqual(sdl2.SDL_PushEvent(ctypes.byref(event)), 1)
+
+        def enqueue():
+            push(sdl2.SDL_KEYDOWN, sdl2.SDL_SCANCODE_F8)
+            push(sdl2.SDL_KEYDOWN, sdl2.SDL_SCANCODE_F8, repeat=1)
+            push(sdl2.SDL_KEYUP, sdl2.SDL_SCANCODE_F8)
+            push(sdl2.SDL_MOUSEMOTION)  # still waiting for authentication
+            push(sdl2.SDL_MOUSEBUTTONUP)
+            for key, mod in (
+                (sdl2.SDL_SCANCODE_F11, 0),
+                (sdl2.SDL_SCANCODE_S, sdl2.KMOD_CTRL | sdl2.KMOD_SHIFT),
+                (sdl2.SDL_SCANCODE_M, sdl2.KMOD_CTRL | sdl2.KMOD_SHIFT),
+                (sdl2.SDL_SCANCODE_L, sdl2.KMOD_CTRL | sdl2.KMOD_SHIFT),
+            ):
+                push(sdl2.SDL_KEYDOWN, key, mod)
+                push(sdl2.SDL_KEYDOWN, key, mod, repeat=1)
+                push(sdl2.SDL_KEYUP, key, mod)
+            push(sdl2.SDL_QUIT)
+
+        with (
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
+            patch.object(viewer.socket, "socket"),
+            patch.object(viewer, "enable_dpi_awareness"),
+            patch.object(viewer, "_render_status_splash_bgra", return_value=bytes(1280*720*4)),
+            patch.object(sdl2, "SDL_SetWindowFullscreen") as fullscreen,
+            patch.object(sdl2, "SDL_SetRelativeMouseMode") as relative,
+        ):
+            v = viewer.NativeRemoteViewer("localhost", 0, "")
+            v._init_audio = enqueue  # SDL is initialized, no network or audio needed
+            v._rx_loop = lambda: None
+            v._open_settings_popup = Mock(side_effect=[None, None, AssertionError("replayed shortcut")])
+            v.send_ctrl_reliable = Mock()
+            self.assertEqual(v.run(), 0)
+            self.assertEqual(v._open_settings_popup.call_count, 2)
+            fullscreen.assert_called_once()
+            relative.assert_called_once()
+            v.send_ctrl_reliable.assert_called_once_with({"type": "set_client_audio", "enabled": False})
+
+
+class RelayAndSettingsTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(viewer.socket, "socket"):
+            self.v = viewer.NativeRemoteViewer("localhost", 0, "")
+        self.v.send_ctrl_reliable = Mock()
+
+    def test_audio_only_and_partial_changes(self):
+        v = self.v
+        original = dict(v.video_config, bitrate_mbps=10)
+        v._apply_video_choice({"type": "set_video", **original}, original)
+        v.send_ctrl_reliable.assert_not_called()
+        self.assertFalse(v._user_manual_config)
+        v._apply_video_choice({"type": "set_video", **original, "fps": 30}, original)
+        v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "fps": 30})
+        self.assertTrue(v._user_manual_config)
+
+    def test_direct_link_never_downshifts(self):
+        v = self.v
+        v._authed_ts = 1
+        v._check_relay_quality(10)
+        v._ever_decoded = True
+        v._high_rtt_streak = 5
+        v.rtt_ms = 700
+        v._check_relay_quality(20)
+        v.send_ctrl_reliable.assert_not_called()
+
+    def test_congestion_step_preserves_format_and_respects_cooldown(self):
+        v = self.v
+        v.is_relay = True
+        v._ever_decoded = True
+        v.video_config.update(bitrate_mbps=10, fps=24, width=1280, height=720)
+        v._high_rtt_streak = 3
+        v.cur_mbps = 4
+        v._check_relay_quality(20)
+        v._high_rtt_streak = 3
+        v._check_relay_quality(21)
+        v.send_ctrl_reliable.assert_called_once_with({
+            "type": "set_video", "persist": False, "bitrate_mbps": 3,
+            "fps": 24, "chroma": "420",
+        })
+
+    def test_startup_cap_never_increases_rate_or_fps(self):
+        v = self.v
+        v.is_relay = True
+        v.video_config.update(bitrate_mbps=4, fps=24, chroma="444")
+        v._limit_relay_startup(10, 60)
+        payload = v.send_ctrl_reliable.call_args.args[0]
+        self.assertEqual((payload["bitrate_mbps"], payload["fps"]), (4, 24))
+        self.assertFalse(payload["persist"])
+
+    def test_old_packets_do_not_interrupt_new_keyframe_at_wrap(self):
+        from udp_proto import CODEC_H264, FrameReassembler, pack_video_chunks
+
+        rx = FrameReassembler()
+        frames = [
+            pack_video_chunks(bytes([gen]) * 3200, frame_id=fid, is_keyframe=True,
+                              codec_id=CODEC_H264, stream_gen=gen, capture_ts_ms=123, enable_fec=False)
+            for fid, gen in ((80, 255), (81, 0))
+        ]
+        old, new = frames
+        self.assertIsNone(rx.feed(old[0]))
+        self.assertIsNone(rx.feed(new[0]))
+        self.assertFalse(rx.accept_generation(255))
+        for packet in old:
+            self.assertIsNone(rx.feed(packet))
+        self.assertTrue(rx.accept_generation(0))
+        for packet in new[1:]:
+            frame = rx.feed(packet)
+        self.assertEqual(frame.data, bytes(3200))
+        self.assertEqual(frame.stream_gen, 0)
+        self.assertEqual(rx.incomplete_drops, 0)
