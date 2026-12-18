@@ -66,12 +66,18 @@ def _node(work, network, secret, address, rpc, args):
         "--stun-servers", "--stun-servers-v6", "--disable-ipv6", "--disable-upnp",
         "--disable-udp-hole-punching", "--disable-tcp-hole-punching", "--disable-sym-hole-punching",
         # Only the manually specified UDP peer is allowed. --need-p2p requests extra probes.
-        "--disable-p2p", "--private-mode", *args,
+        "--disable-p2p", "--private-mode", "true", *args,
     ]
-    proc = subprocess.Popen(cmd, cwd=work, env={**_environment(work), "ET_NETWORK_SECRET": secret},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with (work / "errors.txt").open("wb") as errors:
+        proc = subprocess.Popen(cmd, cwd=work, env={**_environment(work), "ET_NETWORK_SECRET": secret},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
     try:
         yield proc
+    except Exception:
+        if proc.poll() == 2:
+            diagnostic = (work / "errors.txt").read_text("utf-8", errors="replace")
+            print(diagnostic.replace(secret, "[redacted]")[:400])
+        raise
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -96,6 +102,7 @@ def _peers(work, rpc):
 
 
 def _verify(host, client, work, rpc, service, probe, forward):
+    probe.connect((LOCAL, forward))
     deadline = time.monotonic() + 25
     found = direct = received = False
     while time.monotonic() < deadline:
@@ -112,7 +119,7 @@ def _verify(host, client, work, rpc, service, probe, forward):
         # The probe talks only to the client forwarder. The service replies
         # only to the host's local smoltcp socket, never directly to the probe.
         try:
-            probe.sendto(HELLO, (LOCAL, forward))
+            probe.send(HELLO)
             request, sender = service.recvfrom(64)
             if request != HELLO or sender[0] != LOCAL or sender == probe.getsockname():
                 raise RuntimeError("Unexpected datagram at local HELLO service")
