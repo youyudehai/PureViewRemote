@@ -26,6 +26,7 @@ if _sdl2_bundled.is_dir():
 import av
 import sdl2
 from PIL import Image, ImageDraw, ImageFont
+from sdl2.surface import SDL_YUV_CONVERSION_BT709
 
 from monitors import enable_dpi_awareness
 from udp_proto import (
@@ -63,6 +64,8 @@ from udp_proto import (
 )
 
 log = logging.getLogger("pureview.native_viewer")
+
+_HDR_MODES = ("off", "sdr", "software")
 
 
 # Canonical SYS_CURSOR_* IDs (0..11) -> SDL2 native system cursor enums
@@ -106,6 +109,14 @@ class DecodedFrameSlot:
     pix_kind: str  # "nv12" | "iyuv" | "bgra"
     frame: av.VideoFrame  # Held alive for true zero-copy GPU texture upload via plane.buffer_ptr!
     codec_label: str = "H.264"
+
+    def yuv_mode(self, default: int) -> int:
+        # A mapped stream is limited-range SDR. Use the decoded matrix tag
+        # (AVCOL_SPC_BT709=1), never the requested mode or the frame size.
+        if (self.pix_kind in ("nv12", "iyuv") and self.frame.colorspace == 1
+                and self.frame.color_range != 2 and self.frame.format.name != "yuvj420p"):
+            return SDL_YUV_CONVERSION_BT709
+        return default
 
 
 def _apply_dark_titlebar_hwnd(hwnd: int) -> None:
@@ -223,6 +234,8 @@ class NativeRemoteViewer:
         self._last_congestion_step_ts = 0.0
         self._last_decoded_ts = 0.0
         self._congestion_notice = ""
+        self._hdr_status = ""
+        self._hdr_pending_until = 0.0
         self._settings_notice = ""
 
         # Audio state (SDL2 native low-latency playback)
@@ -531,6 +544,12 @@ class NativeRemoteViewer:
                         continue
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
+                        self._hdr_pending_until = 0.0
+                    runtime = meta.get("runtime") or {}
+                    self._hdr_status = {
+                        "hdr_gpu": " [HDR→SDR]",
+                        "hdr_software": " [HDR→SDR 软转换]",
+                    }.get(runtime.get("backend"), " [HDR 校正不可用]" if runtime.get("hdr_fallback") else "")
                     self._ensure_video_decoder(cid, gen)
                 except Exception:
                     pass
@@ -573,6 +592,7 @@ class NativeRemoteViewer:
                     msg = json.loads(body.decode("utf-8"))
                     if msg.get("type") == "config_updated" and msg.get("video_config"):
                         self.video_config.update(msg["video_config"])
+                        self._hdr_pending_until = 0.0
                         self._settings_notice = ""
                     elif msg.get("type") == "notice" and msg.get("level") == "warn":
                         self._settings_notice = " [设置未保存，请检查参数和文件权限]"
@@ -642,6 +662,19 @@ class NativeRemoteViewer:
         self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
+    def _toggle_hdr(self, *, compatibility: bool = False) -> None:
+        # This is an independent, session-only change. Keep relay adaptation and
+        # unsaved edits in the dialog untouched until the normal Apply button.
+        mode = self.video_config.get("hdr_mode")
+        if mode not in _HDR_MODES or time.monotonic() < self._hdr_pending_until:
+            return
+        if compatibility:
+            target = "sdr" if mode == "software" else "software"
+        else:
+            target = "sdr" if mode == "off" else "off"
+        self._hdr_pending_until = time.monotonic() + 4.0
+        self.send_ctrl_reliable({"type": "set_video", "hdr_mode": target, "persist": False})
+
     def _apply_video_choice(self, payload: dict, original: dict, *, preset: bool = False) -> None:
         # Never turn an automatic relay cap into a saved default on an unrelated change.
         if not preset:
@@ -667,19 +700,54 @@ class NativeRemoteViewer:
             win = tk.Tk()
             win.title("PureView 画质与快捷控制（免重连热切换）")
             win.configure(bg=BG)
-            win.geometry("430x600")
-            win.resizable(False, False)
+            win.withdraw()
             win.attributes("-topmost", True)
             win.update_idletasks()
             if os.name == "nt":
                 _apply_dark_titlebar_hwnd(ctypes.windll.user32.GetParent(win.winfo_id()))
 
-            pad = tk.Frame(win, bg=BG)
-            pad.pack(fill="both", expand=True, padx=18, pady=14)
+            canvas = tk.Canvas(win, bg=BG, highlightthickness=0)
+            pad = tk.Frame(canvas, bg=BG, padx=18, pady=14)
+            content = canvas.create_window(0, 0, anchor="nw", window=pad)
 
             tk.Label(pad, text="⚡ 画质与参数热切换（不会断开连接）", bg=BG, fg=ACCENT, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(0, 10))
 
             vc = dict(self.video_config)
+
+            hdr_row = tk.Frame(pad, bg=BG)
+            hdr_row.pack(fill="x")
+            hdr_row.columnconfigure((0, 1), weight=1, uniform="hdr")
+            hdr_hint = tk.Label(pad, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left")
+            hdr_hint.pack(anchor="w", pady=(4, 8))
+
+            def _toggle(compatibility=False):
+                self._toggle_hdr(compatibility=compatibility)
+                _sync_hdr()
+
+            hdr_button = tk.Button(hdr_row, name="hdr", command=_toggle, bg=PRIMARY, fg=TEXT,
+                                   relief="flat", font=("Microsoft YaHei UI", 9, "bold"), pady=6)
+            hdr_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            cpu_button = tk.Button(hdr_row, name="hdr_cpu", command=lambda: _toggle(True), bg=CARD, fg=TEXT,
+                                   relief="flat", font=("Microsoft YaHei UI", 9), pady=6)
+            cpu_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+            def _sync_hdr():
+                mode = self.video_config.get("hdr_mode")
+                supported = mode in _HDR_MODES
+                pending = time.monotonic() < self._hdr_pending_until
+                state = "normal" if supported and not pending else "disabled"
+                action = "关闭" if mode in ("sdr", "software") else "开启"
+                hdr_button.configure(text="正在切换…" if pending else action + " HDR → SDR", state=state)
+                cpu_button.configure(text="改用 GPU 转换" if mode == "software" else "CPU 兼容转换", state=state)
+                hdr_hint.configure(text="画面发白或偏色时开启，仅本次连接有效。CPU 转换占用较高。"
+                                   if supported else "请升级被控端后使用 HDR 转 SDR。")
+
+            def _poll_hdr():
+                # Reflect remote confirmations and capture fallback without rebuilding the form.
+                _sync_hdr()
+                win.after(250, _poll_hdr)
+
+            _poll_hdr()
 
             def _row(label_txt: str):
                 r = tk.Frame(pad, bg=BG)
@@ -823,6 +891,20 @@ class NativeRemoteViewer:
             tk.Button(srow2, text="📥 拉取远程剪贴板", command=lambda: self.send_ctrl_reliable({"type": "clipboard_get"}), bg=CARD, fg=TEXT, relief="flat", font=("Microsoft YaHei UI", 8), pady=5).grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
             tk.Label(pad, text="常用快捷键：F8 打开本菜单  |  F11 全屏  |  Ctrl+Shift+L 锁定FPS鼠标", bg=BG, fg="#64748b", font=("Microsoft YaHei UI", 8)).pack(side="bottom", pady=(10, 0))
+            # Keep all controls reachable on a short screen or at high Windows DPI.
+            win.update_idletasks()
+            width = min(max(430, pad.winfo_reqwidth()), win.winfo_screenwidth() - 32)
+            height = min(pad.winfo_reqheight(), win.winfo_screenheight() - 110)
+            canvas.configure(width=width, height=height, scrollregion=(0, 0, width, pad.winfo_reqheight()))
+            if height < pad.winfo_reqheight():
+                scroll = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
+                scroll.pack(side="right", fill="y")
+                canvas.configure(yscrollcommand=scroll.set)
+                win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
+            canvas.pack(fill="both", expand=True)
+            win.resizable(False, False)
+            win.deiconify()
             win.mainloop()
         finally:
             self._settings_open = False
@@ -858,6 +940,7 @@ class NativeRemoteViewer:
         renderer = None
         texture = None
         tex_w, tex_h, tex_kind = 0, 0, ""
+        default_yuv = current_yuv = sdl2.SDL_GetYUVConversionMode()
 
         try:
             init_title = f"PureView Remote 原画 | 正在连接 {self.link_label or self.host} ...  [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
@@ -1078,9 +1161,16 @@ class NativeRemoteViewer:
 
                 if slot is not None:
                     has_video = True
-                    if texture is None or slot.width != tex_w or slot.height != tex_h or slot.pix_kind != tex_kind:
+                    mode = slot.yuv_mode(default_yuv)
+                    if (texture is None or slot.width != tex_w or slot.height != tex_h
+                            or slot.pix_kind != tex_kind or mode != current_yuv):
                         if texture is not None:
                             sdl2.SDL_DestroyTexture(texture)
+                        if mode != current_yuv:
+                            # SDL's setting is global. Keep it active through
+                            # texture upload, RenderCopy and all subsequent redraws.
+                            sdl2.SDL_SetYUVConversionMode(mode)
+                            current_yuv = mode
                         if slot.pix_kind == "nv12":
                             pix_fmt = sdl2.SDL_PIXELFORMAT_NV12
                         elif slot.pix_kind == "iyuv":
@@ -1153,7 +1243,7 @@ class NativeRemoteViewer:
                         title = (
                             f"PureView 原画{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
                             f"网络 RTT {self.rtt_ms}ms · {self.cur_mbps} Mbps · {self.codec_label}"
-                            f"{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
+                            f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
                         title = f"PureView 原画 | {self.auth_status}"
@@ -1181,6 +1271,8 @@ class NativeRemoteViewer:
                 sdl2.SDL_DestroyRenderer(renderer)
             if window is not None:
                 sdl2.SDL_DestroyWindow(window)
+            if current_yuv != default_yuv:
+                sdl2.SDL_SetYUVConversionMode(default_yuv)
             sdl2.SDL_Quit()
             if timer_raised:
                 try:

@@ -1,5 +1,6 @@
 """Exercise the real SDL event queue offline without opening a network connection."""
 import ctypes
+import json
 import os
 import unittest
 from unittest.mock import Mock, patch
@@ -119,10 +120,92 @@ class RelayAndSettingsTests(unittest.TestCase):
         v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "fps": 30})
         self.assertTrue(v._user_manual_config)
 
+    def test_hdr_is_session_only_and_preserves_relay_limits_and_manual_edits(self):
+        v = self.v
+        v._toggle_hdr()
+        v.send_ctrl_reliable.assert_not_called()  # Legacy host.
+        v.is_relay = True
+        v.video_config.update(hdr_mode="off", bitrate_mbps=5)
+        v._high_rtt_streak = 2
+        original = dict(v.video_config)
+        v._toggle_hdr()
+        v._toggle_hdr()  # Ignore double clicks until confirmed.
+        v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "hdr_mode": "sdr", "persist": False})
+        self.assertEqual(v.video_config, original)
+        self.assertFalse(v._user_manual_config)
+        self.assertEqual(v._high_rtt_streak, 2)
+        # A failed GPU conversion reset by the host must still allow a CPU retry.
+        for confirmed, cpu, expected in (
+            ("off", True, "software"), ("software", True, "sdr"),
+            ("sdr", False, "off"), ("software", False, "off"),
+        ):
+            message = json.dumps({"type": "config_updated", "video_config": {"hdr_mode": confirmed}})
+            packet = viewer.MAGIC + bytes([viewer.S_CTRL_JSON]) + message.encode()
+            self._run_auth([0, 1], [(packet, v.target), OSError()])
+            v.send_ctrl_reliable.reset_mock()
+            v._toggle_hdr(compatibility=cpu)
+            v.send_ctrl_reliable.assert_called_once_with({
+                "type": "set_video", "hdr_mode": expected, "persist": False,
+            })
+        v.send_ctrl_reliable.reset_mock()
+        v._apply_video_choice({"type": "set_video", "fps": original["fps"]}, original)
+        v.send_ctrl_reliable.assert_not_called()
+        v._apply_video_choice({"type": "set_video", "fps": 30}, original)
+        v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "fps": 30})
+        preset = {"type": "set_video", "bitrate_mbps": 30}
+        v._apply_video_choice(preset, original, preset=True)
+        v.send_ctrl_reliable.assert_called_with(preset)
+
+    def test_yuv_conversion_follows_frame_metadata_through_presentation(self):
+        from sdl2.surface import SDL_YUV_CONVERSION_BT601 as standard, SDL_YUV_CONVERSION_BT709 as hd
+
+        def slot(matrix, color_range=1, fmt="yuv420p"):
+            frame = viewer.av.VideoFrame(64, 48, fmt)
+            frame.colorspace = matrix
+            frame.color_range = color_range
+            kind = "nv12" if fmt == "nv12" else "iyuv"
+            return viewer.DecodedFrameSlot(64, 48, kind, frame)
+
+        self.assertEqual(slot(1, fmt="nv12").yuv_mode(standard), hd)
+        self.assertEqual(slot(1, color_range=2).yuv_mode(standard), standard)
+        # Untagged -> limited BT.709 -> untagged -> BT.709, all at identical size.
+        source = iter([slot(2), slot(1), slot(2), slot(1)])
+        presented = []
+        copy = sdl2.SDL_RenderCopy
+
+        def next_frame(event, _timeout):
+            current = next(source, None)
+            if current is None:
+                ctypes.cast(event, ctypes.POINTER(sdl2.SDL_Event)).contents.type = sdl2.SDL_QUIT
+                return 1
+            self.v._latest_frame = current
+            self.v._frame_dirty = True
+            return 0
+
+        def render(*args):
+            presented.append(sdl2.SDL_GetYUVConversionMode())
+            return copy(*args)
+
+        self.addCleanup(sdl2.SDL_SetYUVConversionMode, sdl2.SDL_GetYUVConversionMode())
+        sdl2.SDL_SetYUVConversionMode(standard)
+        self.v._init_audio = self.v._rx_loop = lambda: None
+        with (
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+            patch.object(viewer, "enable_dpi_awareness"),
+            patch.object(sdl2, "SDL_WaitEventTimeout", next_frame),
+            patch.object(sdl2, "SDL_RenderCopy", render),
+            patch.object(sdl2, "SDL_CreateTexture", wraps=sdl2.SDL_CreateTexture) as create,
+        ):
+            self.assertEqual(self.v.run(), 0)
+        self.assertEqual(presented[:4], [standard, hd, standard, hd])
+        self.assertEqual(create.call_count, 4)
+        self.assertEqual(sdl2.SDL_GetYUVConversionMode(), standard)
+
     @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
     def test_apply_and_reopen_tk_dialog(self):
         tk = viewer.tk
         original_mainloop = tk.Tk.mainloop
+        states = []
 
         def test_mainloop(win):
 
@@ -133,7 +216,12 @@ class RelayAndSettingsTests(unittest.TestCase):
 
             def submit():
                 controls = list(widgets(win))
-                next(w for w in controls if isinstance(w, tk.Scale)).set(12)
+                hdr = next(w for w in controls if w.winfo_name() == "hdr")
+                states.append(str(hdr["state"]))
+                if count == 1:
+                    next(w for w in controls if isinstance(w, tk.Scale)).set(12)
+                else:
+                    hdr.invoke()
                 next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置").invoke()
 
             win.after(100, submit)
@@ -141,11 +229,15 @@ class RelayAndSettingsTests(unittest.TestCase):
             return original_mainloop(win)
 
         for count in (1, 2):
+            if count == 2:
+                self.v.video_config.update(hdr_mode="off")
             with patch.object(tk.Tk, "mainloop", test_mainloop):
                 self.v._run_settings_tk()
             self.assertFalse(self.v._settings_open)
             self.assertEqual(self.v.send_ctrl_reliable.call_count, count)
-            self.assertEqual(self.v.send_ctrl_reliable.call_args.args[0], {"type": "set_video", "bitrate_mbps": 12})
+            expected = {"bitrate_mbps": 12} if count == 1 else {"hdr_mode": "sdr", "persist": False}
+            self.assertEqual(self.v.send_ctrl_reliable.call_args.args[0], {"type": "set_video", **expected})
+        self.assertEqual(states, ["disabled", "normal"])
 
     def test_direct_link_never_downshifts(self):
         v = self.v

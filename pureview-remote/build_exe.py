@@ -9,6 +9,8 @@ from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from build_hdr import build_hdr
+
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
 DIST_DIR = ROOT / "dist"
@@ -49,6 +51,7 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
     if (et_dir / "Packet.dll").is_file():
         add(et_dir / "Packet.dll", "bin/easytier", binary=True)
     add(stage / "ffmpeg.exe", "bin/ffmpeg", binary=True)
+    add(stage / "hdr_capture.exe", "bin/hdr", binary=True)
     add(sdl2_dll, "bin/sdl2", binary=True)
     cmd.append(str(ROOT / "gui_app.py"))
     return cmd
@@ -79,6 +82,7 @@ def build_single_exe() -> Path:
     exe_path = DIST_DIR / "PureViewRemote.exe"
     with TemporaryDirectory(dir=BUILD_DIR) as tmp:
         stage = Path(tmp)
+        build_hdr(stage)
         shutil.copyfile(ffmpeg_src, stage / "ffmpeg.exe")
         subprocess.run(_build_command(stage, sdl2_dll), cwd=ROOT, check=True)
         (stage / exe_path.name).replace(exe_path)

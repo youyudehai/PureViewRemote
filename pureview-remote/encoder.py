@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import subprocess
 import time
 from typing import Awaitable, Callable
 
 from config import VideoConfig
+from display_hdr import HdrInfo, get_hdr_info
+from hdr_software import software_hdr_args
 from monitors import MonitorInfo, detect_gpu_info, list_monitors
 from mp4_parser import MediaSample, StreamInitInfo, parse_init_segment, parse_moof_mdat, read_mp4_box
-from paths import get_ffmpeg_exe
+from paths import get_ffmpeg_exe, get_hdr_helper
 
 log = logging.getLogger("pureview.encoder")
 
@@ -37,6 +40,8 @@ class VideoEncoderPipeline:
 
         self._ffmpeg = get_ffmpeg_exe()
         self._proc: asyncio.subprocess.Process | None = None
+        self._capture_proc: asyncio.subprocess.Process | None = None
+        self._hdr_info = HdrInfo()
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._running = False
@@ -78,13 +83,32 @@ class VideoEncoderPipeline:
             return "h264_nvenc", "H.264 NVENC (RTX 硬编)"
         return "libx264", "H.264 x264 (CPU 软编)"
 
+    def _dimensions(self, mon: MonitorInfo) -> tuple[int, int]:
+        w, h = self.config.width or mon.width, self.config.height or mon.height
+        return max(320, w - w % 2), max(240, h - h % 2)
+
+    def _backends(self) -> list[str]:
+        if self.config.capture_backend == "testsrc":
+            return ["testsrc"]
+        choices = ["gdigrab"] if self.config.capture_backend == "gdigrab" else ["ddagrab", "gdigrab"]
+        # Only a viewer action starts conversion. Never silently enable the CPU path.
+        if self.config.hdr_mode == "sdr" and get_hdr_helper().is_file():
+            choices.insert(0, "hdr_gpu")
+        elif self.config.hdr_mode == "software":
+            choices.insert(0, "hdr_software")
+        return choices
+
+    def _capture_command(self, enc_name: str, mon: MonitorInfo) -> list[str]:
+        w, h = self._dimensions(mon)
+        chroma = "420" if enc_name == "av1_nvenc" else self.config.chroma
+        return [
+            str(get_hdr_helper()), "--capture", mon.device, str(w), str(h), str(self.config.fps),
+            chroma, f"{self._hdr_info.sdr_white_nits:.3f}", "1" if self.config.draw_mouse else "0",
+        ]
+
     def _build_command(self, backend: str, enc_name: str, mon: MonitorInfo) -> list[str]:
         cfg = self.config
-        target_w = cfg.width if cfg.width > 0 else mon.width
-        target_h = cfg.height if cfg.height > 0 else mon.height
-        # Keep even dimensions required by H.264/HEVC/AV1
-        target_w = max(320, target_w - (target_w % 2))
-        target_h = max(240, target_h - (target_h % 2))
+        target_w, target_h = self._dimensions(mon)
         need_scale = (target_w != mon.width) or (target_h != mon.height)
         is_nvenc = enc_name.endswith("_nvenc")
         use_444 = cfg.chroma == "444" and enc_name in ("h264_nvenc", "hevc_nvenc", "libx264")
@@ -98,7 +122,21 @@ class VideoEncoderPipeline:
             "-flags", "+low_delay",
         ]
 
-        if backend == "ddagrab":
+        if backend == "hdr_gpu":
+            cmd += [
+                "-f", "rawvideo", "-pix_fmt", "yuv444p" if use_444 else "yuv420p",
+                "-video_size", f"{target_w}x{target_h}", "-framerate", str(cfg.fps),
+                "-probesize", "32", "-analyzeduration", "0", "-i", "pipe:0",
+                "-vf", "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            ]
+        elif backend == "hdr_software":
+            cmd += ["-init_hw_device", "d3d11va=d3d", "-filter_hw_device", "d3d"]
+            source = (
+                f"ddagrab=output_idx={mon.index}:framerate={cfg.fps}:draw_mouse={dm}:dup_frames=1"
+                ":output_fmt=16bit:allow_fallback=0,hwdownload,format=rgbaf16le"
+            )
+            cmd += software_hdr_args(source, target_w, target_h, use_444, self._hdr_info.sdr_white_nits)
+        elif backend == "ddagrab":
             cmd += ["-init_hw_device", "d3d11va=d3d", "-filter_hw_device", "d3d"]
             fchain = [f"ddagrab=output_idx={mon.index}:framerate={cfg.fps}:draw_mouse={dm}:dup_frames=1"]
             if need_scale:
@@ -151,6 +189,9 @@ class VideoEncoderPipeline:
         bitrate_k = cfg.bitrate_mbps * 1000
         bufsize_k = max(500, bitrate_k // 10)  # 100ms tight VBV buffer for silky even pacing
 
+        if backend in ("hdr_gpu", "hdr_software"):
+            cmd += ["-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-colorspace", "bt709", "-color_range", "tv"]
         cmd += ["-c:v", enc_name]
         if is_nvenc:
             preset_map = {"ull": ("p1", "ull"), "balanced": ("p3", "ull"), "hq": ("p5", "ll")}
@@ -224,9 +265,8 @@ class VideoEncoderPipeline:
         if was_running:
             await self.start()
 
-    async def _kill_proc(self) -> None:
-        proc = self._proc
-        self._proc = None
+    @staticmethod
+    async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
@@ -238,6 +278,36 @@ class VideoEncoderPipeline:
             except ProcessLookupError:
                 pass
 
+    async def _kill_proc(self) -> None:
+        encoder, capture = self._proc, self._capture_proc
+        self._proc = self._capture_proc = None
+        await asyncio.gather(self._terminate(encoder), self._terminate(capture))
+
+    async def _spawn(self, cmd: list[str], capture_cmd: list[str] | None):
+        # A bounded OS pipe keeps full video frames out of Python. Close both
+        # parent descriptors even on startup failure, so FFmpeg sees EOF.
+        read_fd, write_fd = os.pipe() if capture_cmd else (None, None)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            if capture_cmd:
+                self._capture_proc = await asyncio.create_subprocess_exec(
+                    *capture_cmd, stdout=write_fd, stderr=asyncio.subprocess.PIPE, creationflags=flags,
+                )
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=read_fd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                limit=16 * 1024 * 1024, creationflags=flags,
+            )
+            return self._proc
+        finally:
+            for fd in (read_fd, write_fd):
+                if fd is not None:
+                    os.close(fd)
+
+    async def _read_hdr(self, mon: MonitorInfo) -> HdrInfo:
+        if self.config.capture_backend == "testsrc" or self.config.hdr_mode == "off":
+            return HdrInfo()
+        return await asyncio.to_thread(get_hdr_info, mon.device)
+
     async def _run_loop(self) -> None:
         """Runs FFmpeg with automatic ddagrab -> gdigrab fallback and crash recovery."""
         mon = self.get_monitor()
@@ -245,50 +315,36 @@ class VideoEncoderPipeline:
         # A cold capability probe launches several subprocesses. Keep controls responsive.
         enc_name, enc_label = await asyncio.to_thread(self._select_encoder)
 
-        if self.config.capture_backend == "testsrc":
-            backends = ["testsrc"]
-        elif self.config.capture_backend == "gdigrab":
-            backends = ["gdigrab"]
-        elif self.config.capture_backend == "ddagrab":
-            backends = ["ddagrab", "gdigrab"]
-        else:
-            backends = ["ddagrab", "gdigrab"]
-
+        self._hdr_info = await self._read_hdr(mon)
+        backends = self._backends()
         backend_idx = 0
         consecutive_failures = 0
 
         while not self._stop_event.is_set():
             backend = backends[min(backend_idx, len(backends) - 1)]
-            cmd = self._build_command(backend, enc_name, mon)
             self.active_backend = backend
             self.active_encoder = enc_label
             log.info("Starting video pipeline [%s -> %s] %s", backend, enc_name, mon.name)
 
             stderr_lines: list[str] = []
             got_frame = False
+            tasks = []
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    limit=16 * 1024 * 1024,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                self._proc = proc
+                cmd = self._build_command(backend, enc_name, mon)
+                capture_cmd = self._capture_command(enc_name, mon) if backend == "hdr_gpu" else None
+                proc = await self._spawn(cmd, capture_cmd)
 
-                async def _drain_stderr() -> None:
-                    assert proc.stderr is not None
-                    while True:
-                        line = await proc.stderr.readline()
-                        if not line:
-                            break
+                async def drain(stream) -> None:
+                    while line := await stream.readline():
                         text = line.decode(errors="ignore").strip()
                         if text:
                             stderr_lines.append(text)
                             if len(stderr_lines) > 25:
                                 stderr_lines.pop(0)
 
-                stderr_task = asyncio.create_task(_drain_stderr())
+                tasks.append(asyncio.create_task(drain(proc.stderr)))
+                if self._capture_proc:
+                    tasks.append(asyncio.create_task(drain(self._capture_proc.stderr)))
 
                 assert proc.stdout is not None
                 ftyp_raw: bytes | None = None
@@ -310,8 +366,13 @@ class VideoEncoderPipeline:
                             info = parse_init_segment(ftyp_raw, moov_raw)
                             self.init_info = info
                             init_sent = True
+                            fallback = self.config.hdr_mode != "off" and not backend.startswith("hdr_")
+                            if fallback:
+                                # Revert the switch as well as the stream. Don't retry on unrelated changes.
+                                self.config.hdr_mode = "off"
                             runtime_meta = {
                                 "backend": backend,
+                                "hdr_fallback": fallback,
                                 "encoder": enc_label,
                                 "monitor": mon.to_dict(),
                                 "fps_target": self.config.fps,
@@ -340,14 +401,13 @@ class VideoEncoderPipeline:
                         capture_ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
                         await self.on_frame(sample, capture_ts_ms)
 
-                await stderr_task
                 rc = await proc.wait()
-                self._proc = None
+                await self._kill_proc()
 
                 if self._stop_event.is_set():
                     break
 
-                err_summary = " | ".join(stderr_lines[-3:]) if stderr_lines else f"exit code {rc}"
+                err_summary = " | ".join(stderr_lines[-4:]) if stderr_lines else f"exit code {rc}"
                 log.warning("Video pipeline [%s] stopped (got_frame=%s): %s", backend, got_frame, err_summary)
 
                 if not got_frame and backend_idx + 1 < len(backends):
@@ -358,6 +418,7 @@ class VideoEncoderPipeline:
                 # If NVENC failed without frames, try CPU x264 fallback
                 if not got_frame and enc_name != "libx264":
                     enc_name, enc_label = "libx264", "H.264 x264 (CPU 回退)"
+                    backend_idx = 0
                     log.warning("NVENC failed; falling back to libx264")
                     continue
 
@@ -368,6 +429,9 @@ class VideoEncoderPipeline:
                 # Re-enumerate monitors in case resolution or display mode changed (e.g. fullscreen game!)
                 mon = self.get_monitor()
                 self.active_monitor = mon
+                self._hdr_info = await self._read_hdr(mon)
+                backends = self._backends()
+                backend_idx = 0
             except asyncio.CancelledError:
                 await self._kill_proc()
                 raise
@@ -376,4 +440,11 @@ class VideoEncoderPipeline:
                 await self._kill_proc()
                 if self._stop_event.is_set():
                     break
+                if not got_frame and backend_idx + 1 < len(backends):
+                    backend_idx += 1
+                    continue
                 await asyncio.sleep(1.0)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)

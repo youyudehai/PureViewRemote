@@ -33,6 +33,13 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 - 托盘版运行在当前已登录的 Windows 桌面中。请让程序保持运行并避免电脑睡眠。退出程序、注销或重启后需重新打开，无法代替 Windows 登录，也不保证能操作锁屏或 UAC 安全桌面。
 - 原生 UDP 直连本身不提供 TLS。请仅在可信局域网或加密的 EasyTier 通道中使用，不要把原生 UDP 控制端口直接映射到公网。
 
+### HDR 画面发白或过曝
+
+1. **两台电脑均升级至 v1.3 或更新版本。** 在控制端按 F8，点击「开启 HDR → SDR」。网页端也有同名按钮。切换立即生效，无需再点「应用设置」。标题栏显示「HDR→SDR」后，可看亮部文字、云层等细节是否恢复。
+2. 默认关闭，不定时检测，也不启动转换进程。开启后，被控端从当前显示器读取 Windows SDR 白电平，用显卡处理 16 位浮点 scRGB 画面，再编码成普通 SDR。被控端 Windows 的 HDR 开关不会改变，普通显示器也能观看。此功能不传输原生 HDR。
+3. 如果显卡或驱动不支持，程序会恢复普通采集，提示「HDR 校正不可用」。可手动试「CPU 兼容转换」，它仍需驱动能提供浮点画面，负载较高，特别是 4K 原画。优先使用显卡转换。两种方式都不可用时，需检查显卡驱动和 Windows HDR 设置。
+4. 点击「关闭 HDR → SDR」恢复原画。当前连接共享同一个视频流，因此切换会影响正在观看的其他设备。切换时编码器会重启，可能短暂停顿。最后一个观看端断开后自动恢复关闭状态。
+
 ### 画质与延迟
 
 - 标题栏的网络 RTT 是往返时间。画面延迟还包括采集、编码、排队、解码和显示。请在相同分辨率、帧率、网络路径下比较。
@@ -42,7 +49,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 ## 从源码生成 EXE
 
-仅构建电脑需要带 Tcl/Tk 的 **Python 3.12 x64**。请使用 Windows，保留仓库自带的 `bin/easytier` 与 `web`。双击 `3-一键打包发送给其他电脑.bat`，脚本会创建虚拟环境、安装锁定版本的构建依赖并打包。也可以手动运行以下 PowerShell 命令。
+构建电脑需要带 Tcl/Tk 的 **Python 3.12 x64**，以及 Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面开发」工作负载（含 MSVC x64 和 Windows SDK）。成品 EXE 的使用者无须安装构建工具。请使用 Windows，保留仓库自带的 `bin/easytier` 与 `web`。双击 `3-一键打包发送给其他电脑.bat`，脚本会创建虚拟环境、安装锁定版本的构建依赖并打包。也可以手动运行以下 PowerShell 命令。
 
 ```powershell
 py -3.12 -m venv .venv
@@ -52,14 +59,14 @@ py -3.12 -m venv .venv
 
 输出为 `dist\PureViewRemote.exe` 和 `dist\PureView-Remote-双端便携包.zip`。便携包仅包含新构建的 EXE 和中文说明。旧版依赖复制被控端配置的脚本已移除，控制端改用主界面输入设备码和授权码。
 
-开发时可用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。可选的下载与防火墙脚本不属于正常启动步骤。
+开发时先运行 `python build_hdr.py` 构建并自检显卡转换组件，再用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。可选的下载与防火墙脚本不属于正常启动步骤。
 
 ## 离线回归测试
 
-安装构建依赖后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖 SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
+安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖 SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software
 ```
 
 原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。

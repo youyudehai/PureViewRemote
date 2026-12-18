@@ -50,3 +50,11 @@ def get_ffmpeg_exe() -> str:
         return str(bundled)
     import imageio_ffmpeg
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+
+def get_hdr_helper() -> Path:
+    """The source build is optional. The Windows single-file release always includes it."""
+    if is_frozen():
+        return RESOURCE_DIR / "bin" / "hdr" / "hdr_capture.exe"
+    return RESOURCE_DIR / "build" / "hdr_capture.exe"

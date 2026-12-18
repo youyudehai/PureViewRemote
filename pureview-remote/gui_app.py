@@ -1087,7 +1087,7 @@ def _run_self_test() -> int:
     import traceback
 
     from easytier_mgr import find_easytier_binaries
-    from paths import DATA_DIR, RESOURCE_DIR, get_ffmpeg_exe, is_frozen
+    from paths import DATA_DIR, RESOURCE_DIR, get_ffmpeg_exe, get_hdr_helper, is_frozen
 
     try:
         checks = []
@@ -1105,6 +1105,14 @@ def _run_self_test() -> int:
         r_ff = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         assert r_ff.returncode == 0, f"ffmpeg failed: {r_ff.stderr}"
         checks.append(f"ffmpeg_ok={ffmpeg}")
+
+        if is_frozen() or get_hdr_helper().is_file():
+            hdr = subprocess.run(
+                [str(get_hdr_helper()), "--self-test"], capture_output=True, text=True, timeout=40,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert hdr.returncode == 0, f"HDR shader failed: {hdr.stderr}"
+            checks.append("hdr_sdr_ok=True")
 
         core, cli = find_easytier_binaries()
         assert core and core.is_file(), "Missing bundled easytier-core.exe"

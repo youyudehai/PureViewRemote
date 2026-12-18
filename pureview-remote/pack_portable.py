@@ -20,7 +20,9 @@ USAGE = """PureView Remote · Windows 64 位
    「无人值守」并确认，用新生成的 16 位授权码重新配对。仅在可信网络或 EasyTier 内使用。
 6. 便携包不含配对信息。程序会使用每台电脑各自的本地配置。
 
-从源码重新构建时，在带 Tcl/Tk 的 64 位 Windows Python 环境中打开项目目录，
+若远程画面发白，按 F8 点击「开启 HDR → SDR」。默认关闭，最后一个观看端断开后重置。
+
+从源码重新构建时，请准备带 Tcl/Tk 的 64 位 Windows Python 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。
 """
 

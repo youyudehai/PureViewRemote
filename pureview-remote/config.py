@@ -143,6 +143,7 @@ class VideoConfig:
     monitor_index: int = 0
     capture_backend: str = "auto"  # auto | ddagrab | gdigrab | testsrc
     draw_mouse: bool = False     # False = zero-ghosting hardware cursor sync (no double cursor!)
+    hdr_mode: str = "off"        # Session only: off | sdr (GPU) | software
     gop_seconds: int = 1         # 1-second GOP for instant recovery after packet drop
 
     def sanitize(self) -> "VideoConfig":
@@ -167,6 +168,8 @@ class VideoConfig:
         self.monitor_index = max(0, int(self.monitor_index))
         if self.capture_backend not in ("auto", "ddagrab", "gdigrab", "testsrc"):
             self.capture_backend = "auto"
+        if self.hdr_mode not in ("off", "sdr", "software"):
+            self.hdr_mode = "off"
         self.draw_mouse = bool(self.draw_mouse)
         self.gop_seconds = max(1, min(10, int(self.gop_seconds)))
         return self
@@ -295,7 +298,9 @@ class AppConfig:
             if self.device_id and self.pin:
                 self.sync_easytier_from_pairing()
             self.pair_token = self.make_pair_token()
-            data = json.dumps(asdict(self), indent=2, ensure_ascii=False)
+            profile = asdict(self)
+            profile["video"].pop("hdr_mode", None)  # Never turn on conversion for a future viewer.
+            data = json.dumps(profile, indent=2, ensure_ascii=False)
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=path.parent, prefix=".pv-config-", delete=False
@@ -321,7 +326,7 @@ class AppConfig:
         if path.exists():
             try:
                 raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-                video = VideoConfig(**{k: v for k, v in raw.get("video", {}).items() if k in VideoConfig.__dataclass_fields__}).sanitize()
+                video = VideoConfig(**{k: v for k, v in raw.get("video", {}).items() if k in VideoConfig.__dataclass_fields__ and k != "hdr_mode"}).sanitize()
                 audio = AudioConfig(**{k: v for k, v in raw.get("audio", {}).items() if k in AudioConfig.__dataclass_fields__}).sanitize()
                 et_raw = raw.get("easytier", {}) if isinstance(raw.get("easytier"), dict) else {}
                 easytier = EasyTierConfig(**{k: v for k, v in et_raw.items() if k in EasyTierConfig.__dataclass_fields__}).sanitize()

@@ -13,6 +13,8 @@ on:
     paths:
       - '.github/workflows/windows.yml'
       - 'pureview-remote/**.py'
+      - 'pureview-remote/**.cpp'
+      - 'pureview-remote/**.h'
       - 'pureview-remote/requirements*.txt'
       - 'pureview-remote/web/**'
       - 'pureview-remote/bin/**'
@@ -66,13 +68,15 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
+      - name: Test HDR conversion on Windows WARP using synthetic scRGB
+        run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
         run: |
-          python -c "from PyInstaller.archive.readers import CArchiveReader; files = {p.replace(chr(92), '/') for p in CArchiveReader('dist/PureViewRemote.exe').toc}; required = {'bin/easytier/easytier-core.exe', 'bin/easytier/easytier-cli.exe', 'bin/easytier/wintun.dll', 'bin/ffmpeg/ffmpeg.exe', 'bin/sdl2/SDL2.dll', 'web/index.html'}; assert required <= files, required - files; assert not ({'config.json', 'certs/server.key'} & files)"
+          python -c "from PyInstaller.archive.readers import CArchiveReader; files = {p.replace(chr(92), '/') for p in CArchiveReader('dist/PureViewRemote.exe').toc}; required = {'bin/easytier/easytier-core.exe', 'bin/easytier/easytier-cli.exe', 'bin/easytier/wintun.dll', 'bin/ffmpeg/ffmpeg.exe', 'bin/hdr/hdr_capture.exe', 'bin/sdl2/SDL2.dll', 'web/index.html'}; assert required <= files, required - files; assert not ({'config.json', 'certs/server.key'} & files)"
       - name: Run packaged application self-test without starting a remote session
         timeout-minutes: 2
         run: |
@@ -84,7 +88,7 @@ jobs:
           }
           $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
           if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
-          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok)='
+          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok)='
       - name: Record checksum of the tested EXE
         id: checksum
         run: |

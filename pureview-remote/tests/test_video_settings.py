@@ -87,6 +87,27 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.video.config.auto_bitrate)
         self.video.restart.assert_not_awaited()
 
+    async def test_hdr_switch_is_session_only_without_changing_abr_or_bitrate(self):
+        await self.host.apply_video_settings({"auto_bitrate": True})
+        await self.host.apply_video_settings({"bitrate_mbps": 8}, persist=False)
+        await self.send_udp(hdr_mode="sdr", persist=False)
+        self.assertEqual(self.video.config.hdr_mode, "sdr")
+        self.assertTrue(self.video.config.auto_bitrate)
+        self.assertEqual(self.video.config.bitrate_mbps, 8)
+        await self.host.apply_video_settings({"fps": 30})
+        self.assertEqual(self.video.config.hdr_mode, "sdr")
+        self.assertEqual(self.cfg.video.hdr_mode, "off")
+        session = server.ClientSession(ws=AsyncMock(), remote_ip="127.0.0.1")
+        await self.host._handle_json_message(
+            session, json.dumps({"type": "set_video", "hdr_mode": "software", "persist": False}),
+        )
+        self.assertEqual(self.video.config.hdr_mode, "software")
+        self.assertEqual(self.cfg.video.hdr_mode, "off")
+        self.udp.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        self.assertEqual(self.video.config.hdr_mode, "off")
+        self.assertEqual(self.video.config.bitrate_mbps, 30)
+
     async def test_transient_cap_cannot_leak_to_disk_or_next_session(self):
         saved = replace(self.cfg.video)
         await self.send_udp(bitrate_mbps=10, fps=30, persist=False)

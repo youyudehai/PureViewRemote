@@ -19,6 +19,6 @@ if errorlevel 1 goto failed
 explorer /select,"%~dp0dist\PureViewRemote.exe"
 exit /b 0
 :failed
-echo Build failed. Check Python 3.12 x64, Tcl/Tk and the error above.
+echo Build failed. Check Python 3.12 x64, Tcl/Tk, MSVC x64, Windows SDK and the error above.
 pause
 exit /b 1

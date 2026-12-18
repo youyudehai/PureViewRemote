@@ -294,7 +294,7 @@ class PureViewServer:
     async def apply_video_settings(self, updates: dict, *, persist: bool = True) -> VideoConfig:
         """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
         async with self._pipeline_lock:
-            if not persist and not self._has_any_client():
+            if (not persist or "hdr_mode" in updates) and not self._has_any_client():
                 # A delayed congestion report must not affect the next session.
                 return self.video.config
 
@@ -308,7 +308,8 @@ class PureViewServer:
             vc = replace(self.video.config, **changes).sanitize()
             if persist:
                 previous = self.config.video
-                preferred = replace(previous, **changes).sanitize()
+                persistent = {k: v for k, v in changes.items() if k != "hdr_mode"}
+                preferred = replace(previous, **persistent).sanitize()
                 if preferred != previous:
                     self.config.video = preferred
                     if self.config_path is not None:
@@ -447,6 +448,10 @@ class PureViewServer:
 
     async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
         self._last_runtime_meta = runtime_meta
+        if runtime_meta.get("hdr_fallback"):
+            update = {"type": "config_updated", "video_config": asdict(self.video.config)}
+            self.udp.notify_video_settings(update)
+            await self._broadcast_json(update)
         self.udp.on_video_init(info, runtime_meta)
         msg = {
             "type": "video_init",
@@ -824,7 +829,7 @@ class PureViewServer:
             sess.audio_enabled = bool(msg.get("enabled", True))
         elif mtype == "set_video":
             try:
-                await self.apply_video_settings(msg)
+                await self.apply_video_settings(msg, persist=msg.get("persist") is not False)
             except (TypeError, ValueError, OverflowError, OSError):
                 log.exception("Unable to apply WebSocket video settings")
                 await self._send_json(out_ws, {"type": "notice", "level": "warn", "message": "画质配置未能保存，请检查参数和文件权限"})

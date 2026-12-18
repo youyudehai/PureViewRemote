@@ -61,6 +61,9 @@
     valBitrate: $("val-bitrate"),
     chkAbr: $("chk-abr"),
     selChroma: $("sel-chroma"),
+    btnHdr: $("btn-hdr"),
+    btnHdrCpu: $("btn-hdr-cpu"),
+    hdrHint: $("hdr-hint"),
     selPreset: $("sel-preset"),
     selFit: $("sel-fit"),
     selAudioCodec: $("sel-audio-codec"),
@@ -101,6 +104,8 @@
     videoHeight: 1080,
     videoCodecLabel: "-",
     videoFormSnapshot: null,
+    hdrMode: null,
+    hdrTimer: null,
     decoder: null,
     waitingKey: true,
     ctx2d: null,
@@ -642,6 +647,7 @@
         state.ctrlWs = null;
       }
       clearInterval(state.pingTimer);
+      syncHdr(null);
       els.connDot.className = "dot err";
       els.miniStats.textContent = "已断开";
       if (!state.authenticated) {
@@ -691,13 +697,24 @@
         } else {
           configureMseVideo(msg.stream);
         }
+        if (msg.runtime?.backend === "hdr_gpu") state.videoCodecLabel += " · HDR→SDR";
+        else if (msg.runtime?.backend === "hdr_software") state.videoCodecLabel += " · HDR→SDR 软转换";
+        else if (msg.runtime?.hdr_fallback) showToast("当前显示器无法采集 HDR，已回退普通画面", 4000);
         break;
       case "audio_meta":
         state.audioMeta = msg.audio || state.audioMeta;
         if (state.audioWanted) await setupAudioDecoderIfNeeded();
         break;
       case "config_updated":
-        if (msg.video_config) syncVideoConfigUI(msg.video_config);
+        if (msg.video_config) {
+          // HDR is independent of the main form. Its acknowledgement or capture
+          // fallback must not reset edits the user hasn't applied yet.
+          if (state.hdrTimer || state.hdrMode !== (msg.video_config.hdr_mode ?? null)) {
+            syncHdr(msg.video_config.hdr_mode);
+            break;
+          }
+          syncVideoConfigUI(msg.video_config);
+        }
         if (msg.audio_config) syncAudioConfigUI(msg.audio_config);
         showToast("画质/音频配置已热更新");
         break;
@@ -770,6 +787,7 @@
     els.valBitrate.textContent = `${vc.bitrate_mbps || 12} Mbps`;
     els.chkAbr.checked = vc.auto_bitrate !== false;
     els.selChroma.value = vc.chroma || "420";
+    syncHdr(vc.hdr_mode);
     els.selPreset.value = vc.preset || "ull";
     state.videoFormSnapshot = readVideoForm();
   }
@@ -1370,6 +1388,35 @@
       showToast("已开启蓝牙/USB 手柄键鼠映射");
     }
   });
+
+  function syncHdr(mode) {
+    clearTimeout(state.hdrTimer);
+    state.hdrTimer = null;
+    state.hdrMode = ["off", "sdr", "software"].includes(mode) ? mode : null;
+    els.btnHdr.disabled = els.btnHdrCpu.disabled = !state.hdrMode;
+    els.btnHdr.textContent = mode === "sdr" || mode === "software" ? "关闭 HDR → SDR" : "开启 HDR → SDR";
+    els.btnHdrCpu.textContent = mode === "software" ? "改用 GPU 转换" : "CPU 兼容转换";
+    els.hdrHint.textContent = state.hdrMode
+      ? "立即切换，仅本次连接有效。CPU 兼容转换占用较高。"
+      : "请升级被控端后使用 HDR 转 SDR。";
+  }
+
+  function toggleHdr(compatibility) {
+    if (!state.authenticated || !state.hdrMode || state.hdrTimer) return;
+    const target = compatibility
+      ? (state.hdrMode === "software" ? "sdr" : "software")
+      : (state.hdrMode === "off" ? "sdr" : "off");
+    els.btnHdr.disabled = els.btnHdrCpu.disabled = true;
+    els.hdrHint.textContent = "正在切换…";
+    state.hdrTimer = setTimeout(() => {
+      syncHdr(state.hdrMode);
+      showToast("未收到被控端确认，请重试");
+    }, 4000);
+    sendJson({ type: "set_video", hdr_mode: target, persist: false });
+  }
+
+  els.btnHdr.addEventListener("click", () => toggleHdr(false));
+  els.btnHdrCpu.addEventListener("click", () => toggleHdr(true));
 
   function readVideoForm() {
     const [w, h] = (els.selRes.value || "0x0").split("x").map(Number);

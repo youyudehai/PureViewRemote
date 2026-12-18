@@ -591,7 +591,8 @@ class PureViewUdpServer:
         mtype = msg.get("type")
         if mtype == "set_video":
             # Native viewers handle congestion separately from browser ABR.
-            msg["auto_bitrate"] = False
+            if "hdr_mode" not in msg:
+                msg["auto_bitrate"] = False
             try:
                 await self.parent.apply_video_settings(msg, persist=bool(msg.get("persist", True)))
             except (TypeError, ValueError, OverflowError, OSError):
