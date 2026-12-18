@@ -414,7 +414,9 @@ class NativeRemoteViewer:
 
     # ---------------- Background UDP Receive & Decode Thread ----------------
     def _rx_loop(self) -> None:
-        last_auth_send = 0.0
+        next_auth_send = time.monotonic()
+        auth_deadline = next_auth_send + 45.0
+        approval_pending = False
         last_ping_send = 0.0
         auth_pkt = MAGIC + bytes([C_AUTH]) + json.dumps(
             {"pin": self.pin, "client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True},
@@ -424,10 +426,13 @@ class NativeRemoteViewer:
         while not self._stop_evt.is_set():
             now = time.monotonic()
 
-            # Retry AUTH until accepted/rejected
-            if not self.authenticated and not self.auth_error and (now - last_auth_send) >= 0.45:
-                self._send(auth_pkt)
-                last_auth_send = now
+            if not self.authenticated:
+                if now >= auth_deadline:
+                    self.auth_error = "等待远端确认超时，请重新连接。" if approval_pending else "连接超时，请检查网络和远端服务。"
+                    return
+                if now >= next_auth_send:
+                    self._send(auth_pkt)
+                    next_auth_send = now + (2.0 if approval_pending else 0.45)
 
             # Heartbeat + RTT ping every 350ms + Selective Keyframe Chunk NACK (1-RTT recovery!)
             if self.authenticated:
@@ -545,7 +550,12 @@ class NativeRemoteViewer:
                 if self.is_relay and not self._relay_capped_once and not self._user_manual_config:
                     self._relay_capped_once = True
                     self._limit_relay_startup(10, 60)
-            elif ptype == S_AUTH_PENDING:
+            elif ptype == S_AUTH_PENDING and not self.authenticated:
+                if not approval_pending:
+                    # Allow the host's 35-second prompt once, even if UDP replies are duplicated.
+                    approval_pending = True
+                    auth_deadline = now + 40.0
+                    next_auth_send = now + 2.0
                 try:
                     msg = json.loads(body.decode("utf-8"))
                     self.auth_status = msg.get("message") or "等待远端电脑弹窗点击允许..."
@@ -557,6 +567,7 @@ class NativeRemoteViewer:
                     self.auth_error = msg.get("reason") or "授权验证失败"
                 except Exception:
                     self.auth_error = "授权验证失败"
+                return
             elif ptype == S_CTRL_JSON:
                 try:
                     msg = json.loads(body.decode("utf-8"))

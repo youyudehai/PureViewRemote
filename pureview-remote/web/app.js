@@ -83,8 +83,6 @@
     netUrls: $("net-urls"),
     qrImg: $("qr-img"),
     qrCaption: $("qr-caption"),
-    newPinInput: $("new-pin-input"),
-    btnUpdatePin: $("btn-update-pin"),
     btnLockPc: $("btn-lock-pc"),
     btnDisconnect: $("btn-disconnect"),
     toast: $("toast"),
@@ -589,12 +587,11 @@
   }
 
   function connect(pin = "", token = "", clientName = "") {
+    // A pending local approval belongs to the existing connection.
+    if (state.ws && state.ws.readyState !== WebSocket.CLOSED) return;
     if (state.ctrlWs) {
       try { state.ctrlWs.close(); } catch (_) {}
       state.ctrlWs = null;
-    }
-    if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/ws`;
@@ -603,6 +600,7 @@
     const ws = new WebSocket(wsUrl);
     ws.binaryType = "arraybuffer";
     state.ws = ws;
+    els.connectBtn.disabled = true;
 
     ws.onopen = () => {
       state.connected = true;
@@ -636,6 +634,8 @@
     };
 
     ws.onclose = (ev) => {
+      if (ws !== state.ws) return;
+      els.connectBtn.disabled = false;
       state.connected = false;
       if (state.ctrlWs) {
         try { state.ctrlWs.close(); } catch (_) {}
@@ -725,12 +725,6 @@
         break;
       case "clipboard_ack":
         showToast(msg.ok ? "已将本机剪贴板同步到电脑（可按 Ctrl+V 粘贴）" : "剪贴板写入失败");
-        break;
-      case "pin_updated":
-        state.pairToken = msg.pair_token || state.pairToken;
-        if (msg.network) renderNetworkInfo(msg.network);
-        els.newPinInput.value = "";
-        showToast("连接码已更新，二维码已同步刷新！");
         break;
       case "notice":
         showToast(msg.message, 3200);
@@ -1437,31 +1431,14 @@
   });
 
   els.btnEtSave.addEventListener("click", () => {
-    const name = els.etName.value.trim();
-    const secret = els.etSecret.value.trim();
-    if (!name || !secret) {
-      showToast("请填写 EasyTier 网络名称和密钥");
-      return;
-    }
     sendJson({
       type: "set_easytier",
       enabled: true,
       auto_start: true,
-      network_name: name,
-      network_secret: secret,
       peers: els.etPeers.value.trim(),
       enable_kcp: els.etKcp.checked,
     });
     showToast("正在重载 EasyTier 组网...");
-  });
-
-  els.btnUpdatePin.addEventListener("click", () => {
-    const np = els.newPinInput.value.trim();
-    if (np.length < 4) {
-      showToast("连接码至少需要 4 位字符");
-      return;
-    }
-    sendJson({ type: "action", action: "pin_update", pin: np });
   });
 
   els.btnLockPc.addEventListener("click", () => {

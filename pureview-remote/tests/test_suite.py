@@ -292,7 +292,9 @@ async def test_live_https_and_wss_end_to_end() -> None:
             host="127.0.0.1",
             port=0,
             use_tls=True,
-            pin="246810",
+            pin="TestOnlyCode246810",
+            unattended_enabled=True,
+            require_approval=False,
             token_secret="a" * 64,
             video=VideoConfig(
                 codec="h264",
@@ -350,7 +352,7 @@ async def test_live_https_and_wss_end_to_end() -> None:
 
             # 3. Full authenticated session: receive video_init, keyframes, Opus audio, dual /ws/ctrl + Frame-ACK, hot switch to HEVC
             async with websockets.connect(f"wss://127.0.0.1:{port}/ws", ssl=client_ssl, proxy=None, max_size=8 * 1024 * 1024) as ws:
-                await ws.send(json.dumps({"type": "auth", "pin": "246810", "mode": "webcodecs", "audio": True}))
+                await ws.send(json.dumps({"type": "auth", "pin": cfg.pin, "mode": "webcodecs", "audio": True}))
                 auth_ok = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
                 assert auth_ok["type"] == "auth_ok"
                 assert auth_ok["monitors"]
@@ -467,7 +469,9 @@ async def test_easytier_zero_admin_tunnel_e2e() -> None:
             host="127.0.0.1",
             port=0,
             use_tls=True,
-            pin="135790",
+            pin="TestOnlyCode135790",
+            unattended_enabled=True,
+            require_approval=False,
             token_secret="b" * 64,
             video=VideoConfig(
                 codec="h264",
@@ -567,7 +571,7 @@ async def test_easytier_zero_admin_tunnel_e2e() -> None:
 
             # 1) Denied by host -> receives auth_pending then auth_fail
             async with websockets.connect(f"wss://127.0.0.1:{fwd_port}/ws", ssl=client_ssl, proxy=None) as ws_deny:
-                await ws_deny.send(json.dumps({"type": "auth", "pin": "135790", "client_name": "OfficePC"}))
+                await ws_deny.send(json.dumps({"type": "auth", "pin": cfg.pin, "client_name": "OfficePC"}))
                 m1 = json.loads(await asyncio.wait_for(ws_deny.recv(), timeout=5))
                 m2 = json.loads(await asyncio.wait_for(ws_deny.recv(), timeout=5))
                 assert m1["type"] == "auth_pending" and m2["type"] == "auth_fail"
@@ -575,7 +579,7 @@ async def test_easytier_zero_admin_tunnel_e2e() -> None:
             # 2) Approved by host -> receives auth_pending then auth_ok
             approval_decision["allow"] = True
             async with websockets.connect(f"wss://127.0.0.1:{fwd_port}/ws", ssl=client_ssl, proxy=None) as ws_ok:
-                await ws_ok.send(json.dumps({"type": "auth", "pin": "135790", "client_name": "OfficePC"}))
+                await ws_ok.send(json.dumps({"type": "auth", "pin": cfg.pin, "client_name": "OfficePC"}))
                 m1 = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=5))
                 m2 = json.loads(await asyncio.wait_for(ws_ok.recv(), timeout=5))
                 assert m1["type"] == "auth_pending" and m2["type"] == "auth_ok"
@@ -630,7 +634,9 @@ async def test_native_udp_easytier_pyav_hotswap_e2e() -> None:
             host="127.0.0.1",
             port=21843,
             use_tls=True,
-            pin="778899",
+            pin="TestOnlyCode778899",
+            unattended_enabled=True,
+            require_approval=False,
             token_secret="c" * 64,
             video=VideoConfig(
                 codec="h264",
@@ -697,7 +703,7 @@ async def test_native_udp_easytier_pyav_hotswap_e2e() -> None:
             # 2. Authenticate + receive H.264 frames + Opus audio + RTT ping -> hot-switch to HEVC zero-reconnect!
             def _run_udp_client():
                 target = ("127.0.0.1", fwd_udp)
-                auth_pkt = MAGIC + bytes([C_AUTH]) + json.dumps({"pin": "778899", "client_name": "NativeTest", "audio": True}).encode("utf-8")
+                auth_pkt = MAGIC + bytes([C_AUTH]) + json.dumps({"pin": cfg.pin, "client_name": "NativeTest", "audio": True}).encode("utf-8")
                 reasm = FrameReassembler()
                 vdec = None
                 vdec_key = None

@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import signal
+import sys
 
 from config import AppConfig
 from easytier_mgr import download_easytier
@@ -27,6 +28,27 @@ def _enable_windows_ansi() -> None:
                 k32.SetConsoleMode(handle, mode.value | 0x0004)
         except Exception:
             pass
+
+
+_console_prompt = asyncio.Lock()
+
+
+async def _approve_in_console(client_name: str, remote_ip: str) -> bool:
+    """Poll the Windows console without blocking streaming or leaving a stale input thread."""
+    if os.name != "nt" or not sys.stdin or not sys.stdin.isatty() or _console_prompt.locked():
+        return False
+    import msvcrt
+
+    async with _console_prompt:
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        print(f"设备 {client_name!r}（{remote_ip}）请求控制本机。按 Y 允许，其他键拒绝。", flush=True)
+        try:
+            while not msvcrt.kbhit():
+                await asyncio.sleep(0.05)
+            return msvcrt.getwch() in ("y", "Y")
+        finally:
+            print("本次授权确认结束。", flush=True)
 
 
 def _print_banner(server: PureViewServer) -> None:
@@ -51,6 +73,7 @@ def _print_banner(server: PureViewServer) -> None:
     print(f"  默认画质 : 原生分辨率 · {cfg.video.fps} FPS · {cfg.video.bitrate_mbps} Mbps · {cfg.video.codec.upper()} ({cfg.video.chroma})")
     print(f"  传输加密 : {'HTTPS + WSS (TLS)' if cfg.use_tls else 'HTTP + WS (纯内网调试)'}")
     print("-" * 68)
+    print("  访问方式  " + ("无人值守（仍需凭据）" if cfg.unattended_active else "凭据校验后需在本机按 Y 确认"))
     print(f"  本机设备码 {cfg.device_id}    连接码 (PIN) {cfg.pin}")
     print("-" * 68)
 
@@ -86,7 +109,7 @@ def _print_banner(server: PureViewServer) -> None:
         qr_target = urls["local"][0]
 
     try:
-        print(f"  手机扫码免密直连 ({qr_target['label']}):")
+        print(f"  手机扫码配对 ({qr_target['label']}):")
         print(qr_to_ascii(qr_target["pair_url"]))
     except Exception:
         pass
@@ -110,6 +133,11 @@ async def _run_server(args: argparse.Namespace) -> None:
         cfg.use_tls = False
     elif args.https:
         cfg.use_tls = True
+    if args.reset_pin or args.pin:
+        # Changing the host identity requires a new local opt-in from the GUI.
+        cfg.require_approval = True
+        cfg.unattended_enabled = False
+        cfg.token_secret = secrets.token_hex(32)
     if args.reset_pin:
         cfg.pin = f"{secrets.randbelow(900000) + 100000}"
     elif args.pin:
@@ -130,7 +158,9 @@ async def _run_server(args: argparse.Namespace) -> None:
         cfg.easytier.peers = [p.strip() for p in args.et_peer if p.strip()]
     cfg.save()
 
-    server = PureViewServer(cfg, manage_easytier=not args.no_easytier)
+    server = PureViewServer(
+        cfg, manage_easytier=not args.no_easytier, approval_callback=_approve_in_console,
+    )
     await server.start()
     _print_banner(server)
 

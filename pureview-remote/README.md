@@ -4,6 +4,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 ## 升级前检查
 
+- 从 v1.1 或更早版本升级时，请在被控电脑旁操作。原先未勾选确认的配置会恢复为逐次确认，升级后需在本机主动开启无人值守。
 - 请先退出两端程序。若设备配置或私钥曾被分享，请在能现场操作设备时更换身份。先确保有其他方式访问被控电脑，避免失去连接。
 - 单文件版通常把配置保存在 `%APPDATA%\PureViewRemote`。若该目录不可写，依次检查 EXE 同级的 `PureViewRemote_Data` 和 `%USERPROFILE%\PureViewRemote`。源码版使用本目录。
 - 如需更换身份，请先把旧的 `config.json` 和 `certs` 文件夹移到安全的离线备份位置。重新启动后程序会生成新设备码、授权码、配对令牌、组网密钥和 TLS 证书。**直接替换 EXE 会沿用本机已有配置。** 请重新配对，不要恢复旧凭据。已在其他地方复用的授权码也应一并更换。
@@ -12,7 +13,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 ## 使用成品
 
 1. 在两台 Windows x64 电脑上分别打开 `PureViewRemote.exe`。EXE 包含 EasyTier、FFmpeg、SDL2 和 Python 运行环境，无需单独安装。硬件加速需要兼容的显卡和驱动。
-2. 两台电脑默认都会启动被控服务。建议勾选「新连接需本机弹窗同意」。只用来控制其他电脑的一端可以点击「暂停服务」。
+2. 两台电脑默认都会启动被控服务。默认情况下，被控端会在凭据校验通过后显示确认窗口。拒绝或等待超时都会阻止本次连接。只用来控制其他电脑的一端可以点击「暂停服务」。
 3. 在控制端右侧输入对方设备码和授权码。请通过私密渠道传递凭据。局域网直连请使用可信网络，避免直接把控制端口暴露在公网。
 4. 手机或平板可通过主界面的二维码打开网页。独立的移动设备如需跨网加入 EasyTier 网络，仍需配置它自己的网络连接。
 
@@ -22,6 +23,15 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 | F11 或 Alt+Enter | 切换全屏 |
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
+
+### 托盘和无人值守
+
+- 点击**主窗口**右上角的 × 会收起到 Windows 通知区域。双击托盘图标可恢复主窗口，右键可查看访问模式、暂停或启动被控服务、退出程序。图标可能位于任务栏的「显示隐藏的图标」菜单中。托盘不可用时窗口会最小化。独立远程画面窗口的 × 仍用于结束本次查看。
+- 默认每次连接都需要确认。收进托盘后，当收到通过凭据校验的请求时，程序会重新显示窗口。只批准你认识且正在等待的连接。
+- **开启无人值守**时请先断开所有远程连接。在被控端左侧勾选「无人值守」并确认，等服务重新就绪后，点击「显示」或「复制完整连接令牌」。新的 16 位随机码区分大小写，原授权码、二维码和组网密钥会失效。用新凭据在控制端重新连接，验证成功后再离开。保存在本机的设置会在下次打开程序时继续生效。
+- **关闭无人值守**会断开现有连接，生成新的普通授权码，恢复逐次确认。「刷新」会更换凭据并保留当前模式。更改失败时请留在电脑旁检查服务状态，修复配置目录权限并重试。勾选「在本机保存对方授权码」会把对方授权码保存在本地配置文件里，仅在私人电脑上使用。
+- 托盘版运行在当前已登录的 Windows 桌面中。请让程序保持运行并避免电脑睡眠。退出程序、注销或重启后需重新打开，无法代替 Windows 登录，也不保证能操作锁屏或 UAC 安全桌面。
+- 原生 UDP 直连本身不提供 TLS。请仅在可信局域网或加密的 EasyTier 通道中使用，不要把原生 UDP 控制端口直接映射到公网。
 
 ### 画质与延迟
 
@@ -49,7 +59,7 @@ py -3.12 -m venv .venv
 安装构建依赖后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖 SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon
 ```
 
 原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。

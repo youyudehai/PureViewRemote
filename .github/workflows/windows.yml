@@ -1,9 +1,15 @@
-name: Windows build
+name: Windows build and release
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: '留空仅测试打包，填写新版本号（如 v1.2 或 v1.2.1）从 main 发布正式版'
+        type: string
+        required: false
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+']
     paths:
       - '.github/workflows/windows.yml'
       - 'pureview-remote/**.py'
@@ -16,6 +22,11 @@ permissions:
 
 jobs:
   windows:
+    if: github.event.deleted != true
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
     runs-on: windows-2022
     timeout-minutes: 15
     defaults:
@@ -27,6 +38,27 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Resolve version and checked-out commit
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version=""
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$INPUT_VERSION" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Release from main only"; exit 1; }
+            version="$INPUT_VERSION"
+          fi
+          if [[ -n "$version" && ! "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "Expected vMAJOR.MINOR or vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -35,7 +67,7 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -53,9 +85,88 @@ jobs:
           $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
           if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
           Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok)='
+      - name: Record checksum of the tested EXE
+        id: checksum
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path .\dist\PureViewRemote.exe).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6
         with:
           name: PureViewRemote-Windows-x64
           path: pureview-remote/dist/PureViewRemote.exe
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+
+  release:
+    needs: windows
+    if: needs.windows.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ needs.windows.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # This job never checks out or runs project code with write permissions.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: PureViewRemote-Windows-x64
+      - name: Verify the tested EXE and publish a new release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.windows.outputs.version }}
+          COMMIT: ${{ needs.windows.outputs.commit }}
+          SHA256: ${{ needs.windows.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$SHA256  PureViewRemote.exe" | sha256sum -c -
+          repo="repos/$GH_REPO"
+          releases() {
+            gh api --paginate "$repo/releases?per_page=100" | jq -s 'add'
+          }
+          all=$(releases)
+          if jq -e --arg tag "$TAG" 'any(.[]; .tag_name == $tag)' <<< "$all" >/dev/null; then
+            echo "Release or draft $TAG already exists. Nothing was overwritten."
+            exit 1
+          fi
+          refs=$(gh api "$repo/git/matching-refs/tags/$TAG")
+          if ! jq -e --arg ref "refs/tags/$TAG" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || { echo "Tag was removed"; exit 1; }
+            gh api --method POST "$repo/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$COMMIT" --silent
+          fi
+          verify_tag() {
+            local target
+            target=$(gh api "$repo/commits/refs/tags/$TAG" --jq .sha)
+            [[ "$target" == "$COMMIT" ]] || { echo "Tag does not match tested commit"; exit 1; }
+          }
+          verify_tag
+          cat > notes.md <<NOTES
+          下载 **PureViewRemote.exe** 即可使用，适用于 Windows x64，已内置 EasyTier、FFmpeg 和 SDL2。
+
+          建议两端同时更新。请先在被控电脑旁检查本机确认和无人值守设置，确认能重新连接后再离开。详见[使用及升级说明](https://github.com/$GH_REPO/blob/$TAG/pureview-remote/README.md)。
+
+          SHA-256  \`$SHA256\`
+          NOTES
+          gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
+            --draft --title "PureViewRemote $TAG" --notes-file notes.md
+          all=$(releases)
+          id=$(jq -er --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id' <<< "$all")
+          gh api "$repo/releases/$id" | jq -e --arg tag "$TAG" --arg digest "sha256:$SHA256" '
+            .draft and .tag_name == $tag and (.assets | length) == 1 and
+            .assets[0].name == "PureViewRemote.exe" and .assets[0].state == "uploaded" and
+            .assets[0].digest == $digest'
+          # A maintenance release on an older line must not replace the newest download.
+          latest=$(jq -r --arg tag "$TAG" '
+            def version: ltrimstr("v") | split(".") | map(tonumber) | .[2] //= 0;
+            all(.[] | select(.draft == false and .prerelease == false) | .tag_name |
+              select(test("^v[0-9]+[.][0-9]+([.][0-9]+)?$")); version <= ($tag | version))' <<< "$all")
+          verify_tag
+          gh api --method PATCH "$repo/releases/$id" -F draft=false -F prerelease=false \
+            -f "make_latest=$latest" --jq .html_url

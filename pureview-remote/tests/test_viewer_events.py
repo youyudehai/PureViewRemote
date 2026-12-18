@@ -69,6 +69,46 @@ class RelayAndSettingsTests(unittest.TestCase):
             self.v = viewer.NativeRemoteViewer("localhost", 0, "")
         self.v.send_ctrl_reliable = Mock()
 
+    def _run_auth(self, times, replies):
+        # Simulate UDP packets / receive timeouts without sleeping or starting SDL.
+        self.v.sock.recvfrom.side_effect = [
+            (viewer.MAGIC + bytes([reply]) + b"{}", self.v.target)
+            if isinstance(reply, int) else reply
+            for reply in replies
+        ]
+        with patch.object(viewer, "time") as clock:
+            clock.monotonic.side_effect = [0.0, *times]
+            clock.perf_counter.return_value = 60.0
+            self.v._rx_loop()
+        return [call.args[0][2] for call in self.v.sock.sendto.call_args_list]
+
+    def test_unreachable_host_stops_auth_after_45_seconds(self):
+        sent = self._run_auth([0, 0.5, 45], [TimeoutError(), TimeoutError()])
+        self.assertEqual(sent, [viewer.C_AUTH, viewer.C_AUTH])
+        self.assertIn("连接超时", self.v.auth_error)
+
+    def test_pending_slows_retries_and_duplicates_do_not_extend_deadline(self):
+        sent = self._run_auth(
+            [0, 0.5, 2, 39, 40],
+            [viewer.S_AUTH_PENDING, TimeoutError(), TimeoutError(), viewer.S_AUTH_PENDING],
+        )
+        self.assertEqual(sent, [viewer.C_AUTH] * 3)
+        self.assertIn("确认超时", self.v.auth_error)
+
+    def test_late_approval_gets_full_prompt_time_and_stops_auth_retries(self):
+        sent = self._run_auth(
+            [0, 20, 55, 61],
+            [TimeoutError(), viewer.S_AUTH_PENDING, viewer.S_AUTH_OK, OSError()],
+        )
+        self.assertTrue(self.v.authenticated)
+        self.assertFalse(self.v.auth_error)
+        self.assertEqual(sent, [viewer.C_AUTH] * 3 + [viewer.C_PING])
+
+    def test_denial_stops_auth_immediately(self):
+        sent = self._run_auth([0], [viewer.S_AUTH_FAIL])
+        self.assertEqual(sent, [viewer.C_AUTH])
+        self.assertTrue(self.v.auth_error)
+
     def test_audio_only_and_partial_changes(self):
         v = self.v
         original = dict(v.video_config, bitrate_mbps=10)

@@ -237,6 +237,7 @@ class PureViewUdpServer:
         self._cursor_tracker = WindowsCursorTracker()
         self.clients: dict[tuple[str, int], UdpClient] = {}
         self._pending_auth: set[tuple[str, int]] = set()
+        self._denied_until: dict[tuple[str, int], float] = {}
 
         self._stream_gen: int = 0
         self._frame_id: int = 0
@@ -290,6 +291,7 @@ class PureViewUdpServer:
         self._pacer.stop()
         self.clients.clear()
         self._pending_auth.clear()
+        self._denied_until.clear()
         if self._transport is not None:
             self._transport.close()
             self._transport = None
@@ -333,6 +335,7 @@ class PureViewUdpServer:
             while True:
                 await asyncio.sleep(3.0)
                 now = time.monotonic()
+                self._denied_until = {addr: until for addr, until in self._denied_until.items() if now < until}
                 stale = [addr for addr, c in self.clients.items() if (now - c.last_seen) > 12.0]
                 for addr in stale:
                     c = self.clients.pop(addr, None)
@@ -513,14 +516,8 @@ class PureViewUdpServer:
             asyncio.create_task(self._handle_ctrl_json(client, body[4:]))
 
     async def _handle_auth(self, addr: tuple[str, int], body: bytes) -> None:
-        # Already authenticated (e.g. client retried AUTH before receiving AUTH_OK)
-        if addr in self.clients:
-            self.clients[addr].last_seen = time.monotonic()
-            self._send_auth_state(addr)
+        if self.parent._stopping:
             return
-        if addr in self._pending_auth:
-            return
-
         ip = addr[0]
         if not self.parent._check_rate_limit(ip):
             self._send_json(addr, S_AUTH_FAIL, {"reason": "尝试次数过多，请 1 分钟后再试"})
@@ -532,27 +529,47 @@ class PureViewUdpServer:
             self._send_json(addr, S_AUTH_FAIL, {"reason": "无效的认证消息"})
             return
 
-        pin = str(msg.get("pin", ""))
-        token = str(msg.get("token", ""))
+        if not isinstance(msg, dict):
+            self._send_json(addr, S_AUTH_FAIL, {"reason": "无效的认证消息"})
+            return
+        pin = msg.get("pin", "")
+        token = msg.get("token", "")
         if not self.parent.config.verify_pin_or_token(pin=pin, token=token):
             self.parent._record_auth_fail(ip)
             self._send_json(addr, S_AUTH_FAIL, {"reason": "连接授权码错误"})
             return
 
-        client_name = str(msg.get("client_name") or "").strip()[:48] or ip
+        # Native clients retry AUTH every 450 ms. Validate each retry, never
+        # display another prompt while waiting or after a recently denied request.
+        if addr in self.clients:
+            self.clients[addr].last_seen = time.monotonic()
+            self._send_auth_state(addr)
+            return
+        if self._denied_until.get(addr, 0) > time.monotonic():
+            self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求"})
+            return
+        pending = {"message": "授权码已通过，正在等待被控电脑确认"}
+        if addr in self._pending_auth:
+            self._send_json(addr, S_AUTH_PENDING, pending)
+            return
 
-        if self.parent.config.require_approval and self.parent.approval_callback is not None:
+        client_name = "".join(c for c in str(msg.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
+        unattended = self.parent.config.unattended_active
+        if not unattended:
             self._pending_auth.add(addr)
-            self._send_json(addr, S_AUTH_PENDING, {"message": "授权码已通过，正在等待远端电脑弹窗点击「允许」..."})
             try:
-                approved = await asyncio.wait_for(self.parent.approval_callback(client_name, ip), timeout=35.0)
-            except Exception:
-                approved = False
+                self._send_json(addr, S_AUTH_PENDING, pending)
+                approved = await self.parent._request_approval(client_name, ip)
             finally:
                 self._pending_auth.discard(addr)
             if not approved:
-                self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
+                if not self.parent._stopping:
+                    self._denied_until[addr] = time.monotonic() + 2.0
+                    self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
                 return
+        if not self.parent._auth_still_valid(pin, token, unattended):
+            self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
+            return
 
         self.clients[addr] = UdpClient(addr=addr, client_name=client_name, audio_enabled=bool(msg.get("audio", True)))
         log.info("Native UDP client authenticated: %s (%s)", client_name, addr)

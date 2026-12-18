@@ -30,11 +30,11 @@
         <span class="pill">FPS 鼠标锁定</span>
       </div>
       <label class="field-label" for="pin-input">输入电脑端显示的连接码 (PIN)</label>
-      <input id="pin-input" class="pin-input" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" />
+      <input id="pin-input" class="pin-input" type="password" inputmode="text" autocapitalize="none" autocorrect="off" autocomplete="one-time-code" placeholder="••••••" />
       <button id="connect-btn" class="btn-primary">立即连接电脑</button>
       <div id="login-status" class="login-status"></div>
       <div class="login-tip">
-        提示：手机可直接扫描电脑端二维码免密直连；外网使用时，在手机和外出电脑打开开源 <b>EasyTier</b>（免注册账号），填入相同的网络名与密钥即可低延迟 P2P 原画直连。
+        提示：手机可直接扫描电脑端二维码配对；外网使用时，在手机和外出电脑打开开源 <b>EasyTier</b>（免注册账号），填入相同的网络名与密钥即可低延迟 P2P 原画直连。
       </div>
     </div>
   </div>
@@ -238,11 +238,11 @@
         <div id="net-et-peers" style="margin-bottom:8px;font-size:11px;color:#94a3b8;"></div>
         <div class="ctrl-row" style="margin-bottom:8px">
           <label for="et-name">网络名称</label>
-          <input id="et-name" type="text" placeholder="pv-xxxxxx" />
+          <input id="et-name" type="text" readonly />
         </div>
         <div class="ctrl-row" style="margin-bottom:8px">
           <label for="et-secret">网络密钥</label>
-          <input id="et-secret" type="text" placeholder="自定义密码" />
+          <input id="et-secret" type="text" readonly />
         </div>
         <div class="ctrl-row" style="margin-bottom:8px">
           <label for="et-peers">公共节点</label>
@@ -259,17 +259,12 @@
         <div id="net-urls"></div>
         <div class="qr-box" id="qr-box">
           <img id="qr-img" alt="扫码连接" />
-          <div id="qr-caption" style="font-size:11px;color:#94a3b8;text-align:center;">手机扫码即可免密直连</div>
+          <div id="qr-caption" style="font-size:11px;color:#94a3b8;text-align:center;">手机扫码配对</div>
         </div>
       </div>
 
       <div class="sec-title">安全与系统快捷操作</div>
-      <div class="ctrl-row">
-        <label for="new-pin-input">修改连接码</label>
-        <input id="new-pin-input" type="text" placeholder="新 PIN (4~32位)" />
-      </div>
       <div class="btn-row">
-        <button class="btn-sm" id="btn-update-pin">更新 PIN</button>
         <button class="btn-sm" id="btn-lock-pc">🔒 锁屏电脑</button>
         <button class="btn-sm danger" id="btn-disconnect">🔌 断开连接</button>
       </div>

@@ -101,6 +101,8 @@ class PureViewServer:
         self.config_path = config_path
         self.manage_easytier = manage_easytier
         self.approval_callback = approval_callback
+        self._pending_approvals: set[asyncio.Future] = set()
+        self._stopping = False
         self.on_event = on_event
         self.input_ctrl = WindowsInputController(dry_run=dry_run_input)
         self.easytier = EasyTierManager(self.config.easytier)
@@ -157,6 +159,42 @@ class PureViewServer:
 
     def _record_auth_fail(self, ip: str) -> None:
         self._failed_auth.setdefault(ip, []).append(time.monotonic())
+
+    async def _request_approval(self, name: str, ip: str, ws: ServerConnection | None = None) -> bool:
+        """Only a positive local decision grants access in attended mode."""
+        if self._stopping or self.approval_callback is None:
+            return False
+        try:
+            decision = asyncio.ensure_future(self.approval_callback(name, ip))
+            self._pending_approvals.add(decision)
+            waiters = {decision}
+            try:
+                # A closed browser tab should release the local dialog immediately.
+                closed = None
+                if ws is not None:
+                    closed = asyncio.create_task(ws.wait_closed())
+                    waiters.add(closed)
+                done, _ = await asyncio.wait(waiters, timeout=35.0, return_when=asyncio.FIRST_COMPLETED)
+                return decision in done and closed not in done and decision.result() is True
+            finally:
+                self._pending_approvals.discard(decision)
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+        except asyncio.CancelledError:
+            if not self._stopping:
+                raise
+            return False
+        except Exception:
+            return False
+
+    def _auth_still_valid(self, pin: str, token: str, unattended: bool) -> bool:
+        # A prompt or status probe may outlive a credential change or host pause.
+        return (
+            not self._stopping
+            and (not unattended or self.config.unattended_active)
+            and self.config.verify_pin_or_token(pin=pin, token=token)
+        )
 
     def _build_http_response(self, status: int, reason: str, content_type: str, body: bytes) -> Response:
         hdrs = Headers([
@@ -594,7 +632,7 @@ class PureViewServer:
             await ws.close(4001, "Invalid JSON")
             return
 
-        if auth.get("type") != "auth":
+        if not isinstance(auth, dict) or auth.get("type") != "auth":
             await ws.close(4001, "Auth required")
             return
 
@@ -603,8 +641,8 @@ class PureViewServer:
             await ws.close(4003, "Rate limited")
             return
 
-        pin = str(auth.get("pin", ""))
-        token = str(auth.get("token", ""))
+        pin = auth.get("pin", "")
+        token = auth.get("token", "")
         if not self.config.verify_pin_or_token(pin=pin, token=token):
             self._record_auth_fail(ip)
             await self._send_json(ws, {"type": "auth_fail", "reason": "连接码 (PIN) 错误"})
@@ -616,23 +654,16 @@ class PureViewServer:
             await ws.close(4008, "Max clients")
             return
 
-        client_name = str(auth.get("client_name") or "").strip()[:48] or ip
-
-        # Optional interactive host approval (e.g. "require remote user click Allow")
-        if self.config.require_approval and self.approval_callback is not None:
+        client_name = "".join(c for c in str(auth.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
+        unattended = self.config.unattended_active
+        if not unattended:
             await self._send_json(ws, {
                 "type": "auth_pending",
-                "message": "授权码已通过，正在等待远端电脑弹窗点击「允许控制」...",
+                "message": "授权码已通过，正在等待被控电脑确认",
             })
             if self.on_event:
                 self.on_event(f"收到连接请求：{client_name} ({ip})，等待本机确认授权")
-            try:
-                approved = await asyncio.wait_for(self.approval_callback(client_name, ip), timeout=35.0)
-            except asyncio.TimeoutError:
-                approved = False
-            except Exception:
-                approved = False
-            if not approved:
+            if not await self._request_approval(client_name, ip, ws):
                 await self._send_json(ws, {"type": "auth_fail", "reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
                 await ws.close(4004, "Denied by host")
                 if self.on_event:
@@ -641,6 +672,10 @@ class PureViewServer:
 
         # Finish the slow probe before registering this socket for broadcasts.
         state = await self._get_state_payload()
+        if not self._auth_still_valid(pin, token, unattended):
+            await self._send_json(ws, {"type": "auth_fail", "reason": "授权已失效，请重新连接"})
+            await ws.close(4003, "Authorization expired")
+            return
         if len(self.clients) >= self.config.max_clients:
             await ws.close(4008, "Max clients")
             return
@@ -723,8 +758,7 @@ class PureViewServer:
                 current,
                 enabled=bool(msg.get("enabled", current.enabled)),
                 auto_start=bool(msg.get("auto_start", current.auto_start)),
-                network_name=str(msg.get("network_name", current.network_name)),
-                network_secret=str(msg.get("network_secret", current.network_secret)),
+                # Pairing credentials are managed on the host, never by a remote viewer.
                 ipv4=str(msg.get("ipv4", current.ipv4)),
                 peers=peers_list,
                 enable_kcp=bool(msg.get("enable_kcp", current.enable_kcp)),
@@ -830,25 +864,13 @@ class PureViewServer:
             elif act == "refresh_network":
                 await self._send_json(sess.ws, {"type": "state", **await self._get_state_payload()})
             elif act == "pin_update":
-                new_pin = str(msg.get("pin", "")).strip()
-                if 4 <= len(new_pin) <= 32:
-                    async with self._easytier_lock:
-                        if self.config.pin != new_pin:
-                            self.config.pin = new_pin
-                            self.config.sync_easytier_from_pairing()
-                            if self.config_path is not None:
-                                await asyncio.to_thread(self.config.save, self.config_path)
-                            if self.manage_easytier:
-                                await self.easytier.restart(self.config.easytier)
-                    state = await self._get_state_payload()
-                    await self._send_json(sess.ws, {
-                        "type": "pin_updated",
-                        "pair_token": self.config.make_pair_token(),
-                        "network": state["network"],
-                    })
+                await self._send_json(out_ws, {
+                    "type": "notice", "level": "warn", "message": "只能在被控电脑上修改授权码",
+                })
 
     async def start(self) -> int:
         """Start EasyTier (if enabled) and the HTTPS/WSS server, returning the bound TCP port."""
+        self._stopping = False
         if self.manage_easytier and self.config.easytier.enabled and self.config.easytier.auto_start:
             await self.easytier.start()
 
@@ -902,6 +924,9 @@ class PureViewServer:
         return bound_port
 
     async def stop(self) -> None:
+        self._stopping = True
+        for decision in list(self._pending_approvals):
+            decision.cancel()
         if self._lan_responder is not None:
             self._lan_responder.stop()
             self._lan_responder = None

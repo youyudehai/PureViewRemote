@@ -193,7 +193,8 @@ class AppConfig:
     use_tls: bool = True
     device_id: str = ""
     pin: str = ""
-    require_approval: bool = False   # True = Host GUI pops up Allow/Deny dialog on incoming connection
+    require_approval: bool = True
+    unattended_enabled: bool = False  # Legacy require_approval=False was never explicit consent.
     token_secret: str = ""
     pair_token: str = ""             # Synced automatically for QR & mobile auto-login
     cert_spki_pin: str = ""          # Host TLS SPKI SHA-256 fingerprint for Chromium cert pinning
@@ -202,6 +203,27 @@ class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     easytier: EasyTierConfig = field(default_factory=EasyTierConfig)
     recent_devices: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def unattended_active(self) -> bool:
+        """Only a local opt-in with a newly issued long code can skip the prompt."""
+        return (
+            self.unattended_enabled is True
+            and self.require_approval is False
+            and isinstance(self.pin, str)
+            and len(self.pin) >= 16
+            and self.pin.isascii() and self.pin.isalnum()
+            and isinstance(self.token_secret, str)
+            and len(self.token_secret.strip()) >= 32
+        )
+
+    def _normalize_approval(self) -> bool:
+        if self.unattended_active:
+            return False
+        changed = self.require_approval is not True or self.unattended_enabled is not False
+        self.require_approval = True
+        self.unattended_enabled = False
+        return changed
 
     def sync_easytier_from_pairing(self) -> None:
         net_name, net_secret = derive_easytier_credentials(self.device_id, self.pin)
@@ -212,7 +234,8 @@ class AppConfig:
         return make_connect_token(self.device_id, self.pin)
 
     def ensure_secrets(self) -> bool:
-        changed = False
+        # Repairing a missing secret must never activate an old opt-in.
+        changed = self._normalize_approval()
         if not self.device_id:
             self.device_id = generate_device_id()
             changed = True
@@ -247,16 +270,25 @@ class AppConfig:
         return mac[:24]
 
     def verify_pin_or_token(self, pin: str = "", token: str = "") -> bool:
-        if pin and hmac.compare_digest(str(pin).strip(), str(self.pin)):
-            return True
-        if token and hmac.compare_digest(str(token).strip(), self.make_pair_token()):
-            return True
-        return False
+        if not self.pin or not self.pin.strip():
+            return False
+        if isinstance(pin, str) and pin.strip():
+            try:
+                if hmac.compare_digest(pin.strip().encode("utf-8"), self.pin.encode("utf-8")):
+                    return True
+            except UnicodeEncodeError:
+                return False
+        return bool(
+            isinstance(token, str) and token.isascii() and token.strip()
+            and len(self.token_secret.strip()) >= 32
+            and hmac.compare_digest(token.strip(), self.make_pair_token())
+        )
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         # GUI, WebSocket and UDP settings can be saved from different threads.
         # A failed or interrupted write must leave the previous file intact.
         with _SAVE_LOCK:
+            self._normalize_approval()
             self.video.sanitize()
             self.audio.sanitize()
             self.easytier.sanitize()
@@ -300,9 +332,10 @@ class AppConfig:
                     port=int(raw.get("port", 8443)),
                     use_tls=bool(raw.get("use_tls", True)),
                     device_id=str(raw.get("device_id", "")),
-                    pin=str(raw.get("pin", "")),
-                    require_approval=bool(raw.get("require_approval", False)),
-                    token_secret=str(raw.get("token_secret", "")),
+                    pin=raw["pin"] if isinstance(raw.get("pin"), str) else "",
+                    require_approval=raw.get("require_approval") is not False,
+                    unattended_enabled=raw.get("unattended_enabled") is True,
+                    token_secret=raw["token_secret"] if isinstance(raw.get("token_secret"), str) else "",
                     pair_token=str(raw.get("pair_token", "")),
                     cert_spki_pin=str(raw.get("cert_spki_pin", "")),
                     max_clients=max(1, min(16, int(raw.get("max_clients", 4)))),
@@ -312,6 +345,9 @@ class AppConfig:
                     recent_devices=recent,
                 )
                 need_save = cfg.ensure_secrets()
+                if (raw.get("require_approval") is not cfg.require_approval
+                        or raw.get("unattended_enabled") is not cfg.unattended_enabled):
+                    need_save = True
                 expected_tok = cfg.make_pair_token()
                 if cfg.pair_token != expected_tok:
                     cfg.pair_token = expected_tok
