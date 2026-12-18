@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from config import AppConfig
 from pairing import parse_connect_token
+from tests import destroy_tk_root
 
 with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
     import gui_app
@@ -117,7 +118,7 @@ class WindowTests(unittest.TestCase):
                 self.assertEqual(app.root.state(), "normal")
                 asyncio.run(check_request())
             finally:
-                app.root.destroy()
+                destroy_tk_root(app.root)
 
 
 class AccessChangeTests(unittest.IsolatedAsyncioTestCase):

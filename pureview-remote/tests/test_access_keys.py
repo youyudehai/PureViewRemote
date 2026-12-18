@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from access_keys import (load_controller_key, password_key, password_pin, public_key_hex,
                          sign_challenge, valid_public_key, verify_signature)
 from config import AppConfig
+from tests import destroy_tk_root
 
 with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
     import gui_app
@@ -31,7 +32,7 @@ class KeyTests(unittest.TestCase):
         with (patch.object(AppConfig, "load", return_value=cfg), patch.object(gui_app, "TrayIcon"),
               patch.object(gui_app, "_HostEngine"), patch.object(gui_app.PureViewGUI, "_probe_hardware_bg")):
             app = gui_app.PureViewGUI()
-            self.addCleanup(app.root.destroy)
+            self.addCleanup(destroy_tk_root, app.root)
             app.host.server = None
             app.host.running = True
             app.host._trust_device_async = AsyncMock(return_value=True)
