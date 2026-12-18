@@ -1,9 +1,11 @@
 """Windows-only smoke test: python -m tests.mesh_loopback from pureview-remote.
 
-Private endpoints connect directly, then via a separate loopback-only shared node.
+Private endpoints connect directly, via one shared node, then via competing relays.
 No PureView server, user config, desktop, device ID or login is involved.
 """
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -13,6 +15,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from uuid import uuid4
 
@@ -20,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from link_route import UNKNOWN_ROUTE, inspect_peers
+from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK
 
 BIN = ROOT / "bin" / "easytier"
@@ -88,10 +91,11 @@ def _node(work, network, secret, address, rpc, args, *, private=True):
                 proc.wait(timeout=4)
 
 
-def _peers(work, rpc):
+def _snapshot(work, rpc, command, *, verbose=False):
+    options = ["-v"] if verbose else []
     try:
         result = subprocess.run(
-            [str(CLI), "-p", f"{LOCAL}:{rpc}", "-o", "json", "peer"],
+            [str(CLI), "-p", f"{LOCAL}:{rpc}", *options, "-o", "json", command],
             cwd=work, env=_environment(work), capture_output=True, timeout=2,
         )
         if result.returncode == 0:
@@ -129,7 +133,7 @@ def _verify(nodes, work, rpc, service, probe, forward):
         for role, proc in nodes.items():
             if proc.poll() is not None:
                 raise RuntimeError(f"EasyTier {role} exited with code {proc.returncode}")
-        ready = _route_ready(_peers(work, rpc), relayed)
+        ready = _route_ready(_snapshot(work, rpc, "peer"), relayed)
         if not ready:
             time.sleep(0.35)
             continue
@@ -181,6 +185,152 @@ def _round_trip(work, *, relayed):
         _verify(nodes, work, client_rpc, service, probe, forward)
 
 
+def _bridge(sock, relay_port, delay, counts, stopped):
+    """A client-to-relay loopback link with independent, fixed one-way delay."""
+    relay = (LOCAL, relay_port)
+    client = None
+    pending = deque()
+    while not stopped.is_set():
+        try:
+            # A queue avoids serializing bursts or blocking the reverse direction.
+            while pending and pending[0][0] <= time.monotonic():
+                _, payload, destination = pending.popleft()
+                sock.sendto(payload, destination)
+            wait = pending[0][0] - time.monotonic() if pending else 0.05
+            sock.settimeout(max(0.001, wait))
+            payload, sender = sock.recvfrom(65535)
+        except (TimeoutError, ConnectionResetError, ConnectionRefusedError):
+            continue  # A stopped relay can trigger local UDP connection resets.
+        if sender[0] != LOCAL:
+            raise RuntimeError("Non-loopback datagram at relay bridge")
+        if sender != relay:
+            client = sender
+        if client is None:
+            continue
+        if len(payload) >= 900:
+            counts[int(sender == relay)] += 1
+        pending.append((time.monotonic() + delay, payload, client if sender == relay else relay))
+
+
+def _route_to(routes, target_ip):
+    return next((row for row in routes if row["ipv4"].split("/")[0] == target_ip), {})
+
+
+def _check_payloads(service, probe, counts):
+    """Verify the selected bridge actually carried data in both directions."""
+    sent, returned = counts
+    complete = 0
+    for _ in range(8):
+        # Random bytes make each request unique and larger than a normal keepalive.
+        request = HELLO + secrets.token_bytes(900)
+        try:
+            probe.send(request)
+            packet, sender = service.recvfrom(2048)
+            if packet != request or sender[0] != LOCAL or sender == probe.getsockname():
+                raise RuntimeError("Invalid UDP payload at private host")
+            service.sendto(HELLO_OK + packet[len(HELLO):], sender)
+            if probe.recv(2048) != HELLO_OK + request[len(HELLO):]:
+                raise RuntimeError("Invalid UDP response through selected relay")
+        except (TimeoutError, ConnectionResetError):
+            continue  # Allow first-packet loss while smoltcp sets up its socket.
+        complete += 1
+        if complete == 4:
+            break
+    if complete != 4 or counts[0] - sent < 4 or counts[1] - returned < 4:
+        raise RuntimeError("The selected relay did not carry both directions of the UDP burst")
+
+
+def _wait_for_choice(work, nodes, jobs, client_rpc, host_rpc, client_ip, expected):
+    # Peer-center checks for changes every 5s, refreshes stable peers after
+    # 60s and polls the global map every 15s. Initial costs may be 1 or 500.
+    deadline = time.monotonic() + (105 if expected == "fast" else 50)
+    stable = 0
+    edges = []
+    while time.monotonic() < deadline:
+        for job in jobs:
+            if job.done():
+                job.result()
+                raise RuntimeError("Relay bridge stopped unexpectedly")
+        for name, proc in nodes.items():
+            if proc.poll() is not None:
+                raise RuntimeError(f"EasyTier {name} exited with code {proc.returncode}")
+        client = _snapshot(work, client_rpc, "route") or []
+        host = _snapshot(work, host_rpc, "route") or []
+        paths = (_route_to(client, HOST_IP), _route_to(host, client_ip))
+        # Default LeastHop uses edge costs to break equal-hop ties. The CLI's
+        # *_lat_first fields describe a different policy and must not be used.
+        chosen = all(row.get("path_len") == 2 and row.get("next_hop_hostname") == f"PublicServer_pv-{expected}"
+                     for row in paths)
+        if expected == "fast":
+            # Confirm both relays have direct links to BOTH private endpoints.
+            edges = [{row["hostname"]: row["path_latency"] for row in rows if row["path_len"] == 1}
+                     for rows in (client, host)]
+            names = {"PublicServer_pv-fast", "PublicServer_pv-slow"}
+            slow = edges[0].get("PublicServer_pv-slow", 0)
+            chosen = (chosen and all(names <= edge.keys() for edge in edges) and 60 <= slow < 500
+                      and all(0 < row["path_latency"] < slow for row in paths))
+        stable = stable + 1 if chosen else 0
+        if stable >= 3:
+            return
+        time.sleep(0.75)
+    last = [(row.get("next_hop_hostname"), row.get("path_latency")) for row in paths]
+    raise RuntimeError(f"Expected two-hop routes via {expected}, last next hops and costs: {last}, edges: {edges}")
+
+
+def _competing_relays(work):
+    work.mkdir()
+    with ExitStack() as stack:
+        service, probe = (stack.enter_context(_local_socket()) for _ in range(2))
+        bridges = {name: stack.enter_context(_local_socket()) for name in ("slow", "fast")}
+        host_rpc, client_rpc, *relay_rpcs = _ports(socket.SOCK_STREAM, 4)
+        forward, *listeners = _ports(socket.SOCK_DGRAM, 3)
+        network, secret = "pv-test-" + secrets.token_hex(8), secrets.token_hex(32)
+        client_ip = f"10.126.126.{2 + secrets.randbelow(253)}"
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+        stopped = Event()
+        stack.callback(stopped.set)
+        nodes, counts, jobs = {}, {}, []
+        for index, (name, sock) in enumerate(bridges.items()):
+            port = listeners[index]
+            nodes[name] = stack.enter_context(_node(
+                work / f"pv-{name}", "pv-shared-" + secrets.token_hex(8), secrets.token_hex(32),
+                f"10.127.{index}.1", relay_rpcs[index],
+                ["-l", f"udp://{LOCAL}:{port}", "--relay-network-whitelist", network], private=False,
+            ))
+            counts[name] = [0, 0]
+            jobs.append(pool.submit(_bridge, sock, port, 0.045 if name == "slow" else 0, counts[name], stopped))
+
+        # List the slower peer first. Both end-to-end paths are two hops.
+        # Only one client link needs extra delay to distinguish them.
+        connectors = {name: f"udp://{LOCAL}:{sock.getsockname()[1]}" for name, sock in bridges.items()}
+        nodes["host"] = stack.enter_context(_node(
+            work / "pv-host", network, secret, HOST_IP, host_rpc,
+            ["--no-listener", "--peers", *(f"udp://{LOCAL}:{p}" for p in listeners)],
+        ))
+        nodes["client"] = stack.enter_context(_node(
+            work / "pv-client", network, secret, client_ip, client_rpc,
+            ["--no-listener", "--peers", *connectors.values(),
+             "--port-forward", f"udp://{LOCAL}:{forward}/{HOST_IP}:{service.getsockname()[1]}"],
+        ))
+        probe.connect((LOCAL, forward))
+        for expected in ("fast", "slow"):
+            if expected == "slow":
+                fast = nodes.pop("fast")
+                fast.terminate()
+                fast.wait(timeout=4)
+            _wait_for_choice(work, nodes, jobs, client_rpc, host_rpc, client_ip, expected)
+            for _ in range(3):
+                pairs = _snapshot(work, client_rpc, "peer", verbose=True)
+                label = active_relay_label(pairs, HOST_IP, list(connectors.values()))
+                if label == connectors[expected].removeprefix("udp://"):
+                    break
+                time.sleep(0.35)
+            else:
+                raise RuntimeError(f"Verbose peer data did not identify the {expected} relay")
+            _check_payloads(service, probe, counts[expected])
+            print(f"EasyTier loopback: two-hop route and bidirectional UDP verified via {expected} relay")
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("This integration test requires the bundled Windows binaries")
@@ -197,6 +347,7 @@ def main():
         print("EasyTier v2.6.4 loopback: private direct peer and forwarded UDP HELLO verified")
         _round_trip(work / "relay", relayed=True)
         print("EasyTier v2.6.4 loopback: private endpoints, shared relay(2) and forwarded UDP HELLO verified")
+        _competing_relays(work / "competing")
 
 
 if __name__ == "__main__":
