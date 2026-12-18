@@ -882,7 +882,8 @@ class PureViewServer:
             if ack_seq > sess.last_acked_seq:
                 sess.last_acked_seq = ack_seq
 
-    async def _apply_easytier_settings(self, msg: dict, *, local_dual_stack: bool | None = None) -> bool:
+    async def _apply_easytier_settings(self, msg: dict, *, local_dual_stack: bool | None = None,
+                                       local_shanghai: bool | None = None) -> bool:
         async with self._easytier_lock:
             current = self.config.easytier
             peers_in = msg.get("peers", current.peers)
@@ -901,6 +902,7 @@ class PureViewServer:
                 peers=peers_list,
                 # Only a local action can change which interfaces accept mesh traffic.
                 dual_stack=current.dual_stack if local_dual_stack is None else local_dual_stack,
+                shanghai_relay=current.shanghai_relay if local_shanghai is None else local_shanghai,
                 enable_kcp=bool(msg.get("enable_kcp", current.enable_kcp)),
             ).sanitize()
             ec.ensure_secrets()

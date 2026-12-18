@@ -20,3 +20,6 @@ test_certs/
 self_test_*.txt
 PureViewRemote_Data/
 .pv-config-*
+
+# Local launcher / F8 theme
+appearance.txt

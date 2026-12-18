@@ -97,13 +97,13 @@ class KeyTests(unittest.TestCase):
         self.assertIsNone(load_controller_key(path))
         self.assertEqual(path.read_bytes(), b"damaged")
 
-    def test_password_is_never_saved_in_recent_devices(self):
+    def test_unchecked_password_is_not_retained_for_a_pending_connection(self):
         gui = gui_app.PureViewGUI.__new__(gui_app.PureViewGUI)
-        gui.client_tunnel = None
+        gui.client_tunnel = gui._saved_selection = None
         gui.config = AppConfig()
-        gui.config.remember_device(DEVICE, "old-code")
-        gui.host, gui.btn_connect = Mock(), Mock()
-        gui._style_btn, gui._refresh_recent_list = Mock(), Mock()
+        gui.config.remember_device(DEVICE)
+        gui.host, gui.btn_connect, gui.var_remember = Mock(), Mock(), Mock()
+        gui.var_remember.get.return_value = False
         gui.var_target_id, gui.var_target_pin, gui.var_method = Mock(), Mock(), Mock()
         gui.var_target_id.get.return_value = DEVICE
         gui.var_method.get.return_value = "password"
@@ -113,8 +113,9 @@ class KeyTests(unittest.TestCase):
             self.assertTrue(tunnel.call_args.kwargs["password_mode"])
             tunnel.return_value.start.assert_called_once()
         gui.var_target_pin.set.assert_called_with("")
-        self.assertEqual(gui.config.recent_devices[0]["auth_code"], "")
-        self.assertEqual(gui.config.recent_devices[0]["method"], "password")
+        self.assertEqual(gui._pending_history, (DEVICE, "password", ""))
+        gui.host.update_history.assert_not_called()
+        self.assertEqual(gui.config.recent_devices[0]["method"], "code")
         self.assertNotIn(PASSWORD, str(gui.config.recent_devices))
 
 

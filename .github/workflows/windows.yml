@@ -74,7 +74,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -92,6 +92,9 @@ jobs:
           $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
           if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
           Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok|auth_signing_ok)='
+      - name: Test packaged viewer login and disconnect on loopback
+        timeout-minutes: 2
+        run: python -m tests.packaged_viewer
       - name: Record checksum of the tested EXE
         id: checksum
         run: |
@@ -192,6 +195,18 @@ jobs:
           - 桌面端 H.264 和 HEVC 优先逐帧发送，减少封装等待和发送线程的 CPU 占用。保留现有画质参数和拥堵保护。浏览器、AV1 和兼容回退仍使用原封装。
           - 修复快速移动鼠标后最后一个位置可能丢失的问题。按 F8 查看最近 10 秒的 RTT 中位数、波动和本机解码耗时。中继时主窗口显示可识别的两端 NAT 类型。
           - 两端从托盘退出旧版，再替换 EXE。沿用 v1.4 的连接密码与长期授权。若仍走同一条中继，往返延迟可能接近原值。
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.5" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本版更新
+
+          - 重绘主界面。右上角可随时切换浅色和暗黑模式，F8 面板跟随本机主题。
+          - 用设备码连接时，在私人电脑上可勾选记住密码或授权码。成功登录后以当前 Windows 用户的 DPAPI 加密保存。下次在最近连接里点「连接」即可重连，点垃圾桶可删除。旧版从未保存过的密码需要先输入一次。
+          - 关闭远控画面自动断开并重置主界面。关闭主窗口仍收至系统托盘。
+          - 保留 P2P 优先。同跳数中继按 EasyTier 测得的累计延迟选路。两端可在「节点设置」勾选上海电信试用节点，或添加相同的可信中继。该公共节点没有带宽保证，默认不启用。持续传输平稳时尝试分档恢复画质。
+          - 两端请从托盘退出旧版后再替换。保留连接密码设置和长期授权。
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

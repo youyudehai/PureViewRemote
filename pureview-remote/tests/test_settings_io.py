@@ -70,8 +70,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         server = self.host.server
         server._apply_easytier_settings = AsyncMock()
         with patch.object(self.config, "save") as save:
-            await self.host._save_settings_async(True, peers, False)
-        server._apply_easytier_settings.assert_awaited_once_with({"peers": peers}, local_dual_stack=False)
+            await self.host._save_settings_async(True, peers, False, True)
+        server._apply_easytier_settings.assert_awaited_once_with({"peers": peers}, local_dual_stack=False,
+                                                               local_shanghai=True)
         save.assert_not_called()
         server.easytier.restart.assert_not_called()
 

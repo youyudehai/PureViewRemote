@@ -10,7 +10,6 @@ import os
 import re
 import socket
 import struct
-import sys
 import threading
 import time
 import tkinter as tk
@@ -36,7 +35,6 @@ from sdl2.surface import SDL_YUV_CONVERSION_BT709
 from monitors import enable_dpi_awareness
 from udp_proto import (
     C_AUTH,
-    C_CHUNK_NACK,
     C_CTRL,
     C_DISCONNECT,
     C_KEY_SCAN,
@@ -243,6 +241,8 @@ class NativeRemoteViewer:
         self.link_label = link_label
         self.is_relay = bool(is_relay)
         self._read_route: Callable[[], str] | None = None
+        self._session_pipe = None
+        self._auth_sent = False
         self._route = "relay" if self.is_relay else ("direct" if link_label.endswith("·P2P直连") else "")
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -302,6 +302,7 @@ class NativeRemoteViewer:
         self._last_congestion_step_ts = 0.0
         self._last_decoded_ts = 0.0
         self._congestion_notice = ""
+        self._reset_relay_recovery()
         self._hdr_status = ""
         self._hdr_detail = "等待被控端报告实际转换状态"
         self._hdr_seen: set[int] = set()
@@ -339,6 +340,14 @@ class NativeRemoteViewer:
         self._pending_move: tuple[float, float] | None = None
 
     # ---------------- UDP Send Helpers ----------------
+    def _launcher_requested_stop(self) -> bool:
+        if self._session_pipe is None:
+            return False
+        try:
+            return self._session_pipe.poll() and self._session_pipe.recv_bytes(1) == b"X"
+        except (EOFError, OSError):
+            return True  # The launcher exited.
+
     def _send(self, payload: bytes) -> None:
         try:
             self.sock.sendto(payload, self.target)
@@ -510,6 +519,7 @@ class NativeRemoteViewer:
                 self._rtt_samples.clear()
             self._congestion_notice = ""
             self._last_congestion_step_ts = now
+            self._reset_relay_recovery()
             self._startup_downshift_stage = 0
             self._relay_capped_once = False
             with self._ctrl_lock:
@@ -531,8 +541,8 @@ class NativeRemoteViewer:
             restore = {}
             for key, history in self._relay_overrides.items():
                 current = self.video_config.get(key)
-                if current in history[1:]:
-                    # A further downshift is in flight. Wait for its confirmation
+                if current != history[0] and current in history[1:]:
+                    # A further change is in flight. Wait for its confirmation
                     # before sending one restore, even if other keys already match.
                     if current != history[-1] and now < self._restore_until:
                         return
@@ -550,7 +560,100 @@ class NativeRemoteViewer:
         if current <= bitrate and vc["chroma"] == "420" and int(vc["fps"]) <= fps:
             return
         self._send_relay_cap(bitrate_mbps=min(current, bitrate), fps=min(int(vc["fps"]), fps),
-                             codec="hevc", chroma="420", preset="ull", gop_seconds=1)
+                             chroma="420", gop_seconds=1)
+
+    def _reset_relay_recovery(self) -> None:
+        self._relay_clean_since = 0.0
+        self._relay_last_stat = 0.0
+        self._relay_last_drops = self._reassembler.incomplete_drops
+        self._relay_next_raise = 0.0
+        self._relay_ceiling = 120
+        self._relay_trial_rate = 0
+        self._relay_trial_until = 0.0
+
+    def _recover_relay_quality(self, now: float) -> None:
+        """Try one small step after 12 seconds of sustained, healthy traffic."""
+        if not self._relay_overrides:
+            return
+        if (self._waiting_key or self._reassembler.waiting_keyframe
+                or now - self._last_decoded_ts > 0.35 or self._high_rtt_streak):
+            self._relay_clean_since = 0.0
+            return
+
+        # The receiver checks every 10 ms. Count each independent throughput
+        # and decoded-FPS window only once, even if the renderer stops updating.
+        stamp = self._last_stat_ts
+        if stamp == self._relay_last_stat:
+            return
+        interval = stamp - self._relay_last_stat
+        self._relay_last_stat = stamp
+        drops = self._reassembler.incomplete_drops
+        lost = drops != self._relay_last_drops
+        self._relay_last_drops = drops
+        vc = self.video_config
+        current = int(vc["bitrate_mbps"])
+        # Only recover our own confirmed limits. An ACK alone doesn't confirm
+        # the encoder change. Never override another viewer's new settings.
+        limits = self._relay_overrides.copy()
+        if (lost or not 0.5 <= interval <= 1.5 or self.cur_mbps < current * 0.85
+                or self.render_fps < int(vc["fps"]) * 0.7
+                or any(vc.get(key) != history[-1] for key, history in limits.items())):
+            self._relay_clean_since = 0.0
+            return
+        if not self._relay_clean_since:
+            self._relay_clean_since = stamp
+        if stamp - self._relay_clean_since < 12.0 or now < self._relay_next_raise:
+            return
+
+        # PONGs and title-bar telemetry use perf_counter; never subtract their
+        # timestamps from monotonic() on Windows. No extra network probes.
+        pongs = [(ts, ms) for ts, ms in self._rtt_samples if ts >= stamp - 12.0]
+        self._relay_clean_since = 0.0
+        if (len(pongs) < 24 or pongs[-1][0] - pongs[0][0] < 11
+                or not 0 <= time.perf_counter() - pongs[-1][0] <= 0.9
+                or any(b[0] - a[0] > 1.0 for a, b in zip(pongs, pongs[1:]))):
+            return
+        rtts = [ms for _, ms in pongs]
+        if (min(rtts) <= 0 or max(rtts) > 140 or max(rtts) - min(rtts) > 30
+                or (self._rtt_baseline_ms and max(rtts) > self._rtt_baseline_ms + 60)):
+            return
+
+        original = int(limits.get("bitrate_mbps", (current,))[0])
+        target = min(original, self._relay_ceiling, current + max(1, min(4, current // 5)))
+        change = {}
+        if target > current:
+            change["bitrate_mbps"] = target
+        if target == original:
+            for key in ("fps", "chroma", "gop_seconds"):
+                if key in limits and limits[key][0] != vc[key]:
+                    change[key] = limits[key][0]
+        elif target >= 8 and "fps" in limits:
+            fps = min(60, int(limits["fps"][0]))
+            if fps > vc["fps"]:
+                change["fps"] = fps
+        if not change:
+            return
+        # Changing bitrate restarts the encoder. Space successive increases
+        # well apart, but leave rapid rollback available during each trial.
+        self._relay_next_raise = now + 30.0
+        self._relay_trial_rate = current
+        self._relay_trial_until = now + 15.0
+        log.info("Healthy relay: trying %d -> %d Mbps", current, target)
+        self._send_relay_cap(**change)
+
+    def _relay_trial_failed(self) -> bool:
+        """Roll back an increase before queues reach the emergency threshold."""
+        rates = self._relay_overrides.get("bitrate_mbps")
+        if not rates or rates[-1] != self.video_config["bitrate_mbps"] or rates[-1] <= self._relay_trial_rate:
+            return False
+        if self._reassembler.incomplete_drops - self._relay_last_drops >= 3:
+            return True
+        if self.rtt_ms < 180 or len(self._rtt_samples) < 4:
+            return False
+        recent = list(self._rtt_samples)[-4:]
+        return (0.8 <= recent[-1][0] - recent[0][0] <= 2.0
+                and 0 <= time.perf_counter() - recent[-1][0] <= 0.9
+                and all(ms >= 180 for _, ms in recent))
 
     def _check_relay_quality(self, now: float) -> None:
         if not self.is_relay or self._user_manual_config:
@@ -561,18 +664,35 @@ class NativeRemoteViewer:
                     self._startup_downshift_stage = 1
                     self._limit_relay_startup(5, 30)
             return
-        if now - self._last_congestion_step_ts < 5.0:
-            return
         stalled = self._last_decoded_ts > 0 and now - self._last_decoded_ts >= 3.0
-        if self._high_rtt_streak < 3 and not (stalled and self.rtt_ms >= 260):
+        if now >= self._relay_trial_until:
+            self._relay_trial_rate = 0
+        # A stale RTT during a disconnect must not trigger another downshift
+        # every five seconds while there is no feedback from the host.
+        emergency = self._high_rtt_streak >= 3 or (
+            stalled and self.rtt_ms >= 260 and self._rtt_samples
+            and 0 <= time.perf_counter() - self._rtt_samples[-1][0] <= 1.5
+        )
+        if not emergency and not (self._relay_trial_rate and self._relay_trial_failed()):
+            self._recover_relay_quality(now)
+            return
+        if now - self._last_congestion_step_ts < 5.0:
             return
 
         vc = self.video_config
         current = int(vc["bitrate_mbps"])
         fps = int(vc["fps"])
         estimated = int(self.cur_mbps * 0.85) if self.cur_mbps >= 1.5 else current // 2
-        target = max(2, min(current - 2, estimated))
-        target_fps = min(30, fps) if target <= 5 else fps
+        target = max(2, min(current - 2, estimated)) if emergency else self._relay_trial_rate
+        # Reduce bandwidth first. Keep animation smooth unless even a low rate
+        # is congested, or the decoder is already stalled.
+        target_fps = min(30, fps) if target <= 5 and (stalled or current <= 5) else fps
+        self._relay_clean_since = 0.0
+        self._relay_next_raise = now + 30.0
+        if self._relay_trial_rate:
+            # Do not keep trying a rate that failed on this relay route.
+            self._relay_ceiling = min(self._relay_ceiling, self._relay_trial_rate, current - 1)
+            self._relay_trial_rate = 0
         if target == current and target_fps == fps and vc["chroma"] == "420":
             if self.rtt_ms >= 1000:
                 self._congestion_notice = " [中继拥堵]"
@@ -619,6 +739,7 @@ class NativeRemoteViewer:
                     self.auth_error = "等待远端确认超时，请重新连接。" if approval_pending else "连接超时，请检查网络和远端服务。"
                     return
                 if now >= next_auth_send:
+                    self._auth_sent = True
                     self._send(auth_pkt)
                     next_auth_send = now + (2.0 if approval_pending else 0.45)
 
@@ -743,14 +864,23 @@ class NativeRemoteViewer:
                     return
                 try:
                     st = json.loads(body.decode("utf-8"))
-                    self.monitors = st.get("monitors") or self.monitors
-                    if st.get("video_config"):
-                        self.video_config.update(st["video_config"])
-                except Exception:
-                    pass
+                except (ValueError, RecursionError):
+                    continue
+                if (not isinstance(st, dict) or not isinstance(st.get("monitors", []), list)
+                        or not isinstance(st.get("video_config", {}), dict) or self._stop_evt.is_set()):
+                    continue
+                self.monitors = st.get("monitors") or self.monitors
+                if st.get("video_config"):
+                    self.video_config.update(st["video_config"])
                 if not self.authenticated:
                     self._authed_ts = now
-                self.authenticated = True
+                    self.authenticated = True
+                    if self._session_pipe is not None:
+                        try:
+                            # Only the first accepted AUTH_OK can authorize saving a login.
+                            self._session_pipe.send_bytes(b"A")
+                        except OSError:
+                            pass
                 if not self._ever_decoded:
                     self.auth_status = "已授权，正在接收原画首帧..."
                 if self.is_relay and not self._relay_capped_once and not self._user_manual_config:
@@ -981,18 +1111,23 @@ class NativeRemoteViewer:
         threading.Thread(target=self._run_settings_tk, name="viewer-settings", daemon=True).start()
 
     def _run_settings_tk(self) -> None:
+        # Match the launcher's theme tokens without loading its artwork in the viewer.
         BG, CARD, BORDER, INPUT_BG, TEXT, MUTED, ACCENT, PRIMARY = (
-            "#090d18", "#111829", "#24324d", "#0a101f", "#f1f5f9", "#94a3b8", "#38bdf8", "#4f46e5"
+            "#0b101c", "#1e2a41", "#293751", "#0d1525", "#f1f5ff", "#9daec8", "#96b7ff", "#5363e8"
         )
         try:
+            from appearance import read_theme, apply_theme
+
             win = tk.Tk()
             win.title("PureView 画质与快捷控制（免重连热切换）")
             win.configure(bg=BG)
             win.withdraw()
             win.attributes("-topmost", True)
-            win.update_idletasks()
-            if os.name == "nt":
-                _apply_dark_titlebar_hwnd(ctypes.windll.user32.GetParent(win.winfo_id()))
+            for control in ("Button", "Checkbutton", "Menubutton", "Menu"):
+                win.option_add(f"*{control}.activeForeground", TEXT)
+                win.option_add(f"*{control}.activeBackground", CARD)
+            win.option_add("*Menu.foreground", TEXT)
+            win.option_add("*Menu.background", INPUT_BG)
 
             canvas = tk.Canvas(win, bg=BG, highlightthickness=0)
             pad = tk.Frame(canvas, bg=BG, padx=18, pady=14)
@@ -1018,7 +1153,8 @@ class NativeRemoteViewer:
                 self._toggle_hdr(compatibility=compatibility)
                 _sync_hdr()
 
-            hdr_button = tk.Button(hdr_row, name="hdr", command=_toggle, bg=PRIMARY, fg=TEXT,
+            hdr_button = tk.Button(hdr_row, name="hdr", command=_toggle, bg=PRIMARY, fg="white",
+                                   activebackground=PRIMARY, activeforeground="white",
                                    relief="flat", font=("Microsoft YaHei UI", 9, "bold"), pady=6)
             hdr_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
             cpu_button = tk.Button(hdr_row, name="hdr_cpu", command=lambda: _toggle(True), bg=CARD, fg=TEXT,
@@ -1038,11 +1174,21 @@ class NativeRemoteViewer:
 
             status_timer = None
 
-            def _poll_status():
-                nonlocal status_timer
+            def _sync_status():
                 # Reflect remote confirmations and capture fallback without rebuilding the form.
                 _sync_hdr()
                 latency.configure(text=self._latency_text(time.perf_counter()))
+
+            def _poll_status():
+                nonlocal status_timer, theme, next_theme_check
+                now = time.monotonic()
+                if now >= next_theme_check:
+                    next_theme_check = now + 1.0
+                    selected = read_theme()
+                    if selected != theme:
+                        apply_theme(win, selected)
+                        theme = selected
+                _sync_status()
                 status_timer = win.after(250, _poll_status)
 
             def _cancel_status_timer(event):
@@ -1051,7 +1197,7 @@ class NativeRemoteViewer:
                     win.after_cancel(status_timer)
 
             win.bind("<Destroy>", _cancel_status_timer, add="+")
-            _poll_status()
+            _sync_status()
 
             def _row(label_txt: str):
                 r = tk.Frame(pad, bg=BG)
@@ -1159,7 +1305,8 @@ class NativeRemoteViewer:
 
             tk.Button(
                 pad, text="应用设置", command=_apply,
-                bg=PRIMARY, fg=TEXT, relief="flat", font=("Microsoft YaHei UI", 10, "bold"), pady=8, cursor="hand2",
+                bg=PRIMARY, fg="white", activebackground=PRIMARY, activeforeground="white",
+                relief="flat", font=("Microsoft YaHei UI", 10, "bold"), pady=8, cursor="hand2",
             ).pack(fill="x", pady=(4, 10))
 
             # Quick presets
@@ -1210,6 +1357,10 @@ class NativeRemoteViewer:
             pad.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
             canvas.pack(fill="both", expand=True)
             win.resizable(False, False)
+            theme = read_theme()
+            apply_theme(win, theme)
+            next_theme_check = time.monotonic() + 1.0
+            status_timer = win.after(250, _poll_status)
             win.deiconify()
             win.mainloop()
         finally:
@@ -1244,6 +1395,7 @@ class NativeRemoteViewer:
 
         window = None
         renderer = None
+        rx_thread = None
         texture = None
         hdr_texture = None
         hdr_rect = hdr_shown = hdr_press = None
@@ -1277,6 +1429,8 @@ class NativeRemoteViewer:
 
             self._init_audio()
 
+            if self._launcher_requested_stop():
+                return 0
             rx_thread = threading.Thread(target=self._rx_loop, name="udp-rx-decode", daemon=True)
             rx_thread.start()
 
@@ -1284,6 +1438,7 @@ class NativeRemoteViewer:
             local_keys: set[int] = set()
             dst_rect = sdl2.SDL_Rect(0, 0, 1440, 860)
             last_title_ts = 0.0
+            next_launcher_check = 0.0
             last_present_ts = 0.0
             has_video = False
             last_splash_status = None
@@ -1583,6 +1738,10 @@ class NativeRemoteViewer:
 
                 # Refresh live title bar telemetry every 0.8s
                 now_t = time.perf_counter()
+                if self._session_pipe is not None and now_t >= next_launcher_check:
+                    next_launcher_check = now_t + 0.1
+                    if self._launcher_requested_stop():
+                        break
                 if (now_t - last_title_ts) >= 0.8:
                     dt = now_t - self._last_stat_ts
                     if dt >= 0.8:
@@ -1608,12 +1767,15 @@ class NativeRemoteViewer:
             return 0
         finally:
             self._stop_evt.set()
-            if self.authenticated:
+            if self.authenticated or self._auth_sent:
+                # Also cancel a pending host-side approval when the viewer closes.
                 self._send(MAGIC + bytes([C_DISCONNECT]))
             try:
                 self.sock.close()
             except Exception:
                 pass
+            if rx_thread is not None and rx_thread.is_alive():
+                rx_thread.join(timeout=0.15)
             if self._audio_dev:
                 sdl2.SDL_CloseAudioDevice(self._audio_dev)
             if custom_cursor is not None:
@@ -1657,6 +1819,17 @@ def _read_viewer_auth(handle: int) -> tuple[str, bool, str]:
     return auth["auth_code"], auth["password_mode"], auth["device_id"]
 
 
+def _open_session_pipe(handle: int):
+    # Only one-byte lifecycle messages. Never use Connection.recv() / pickle.
+    if os.name == "nt":
+        from multiprocessing.connection import PipeConnection
+        os.set_handle_inheritable(handle, False)
+        return PipeConnection(handle)
+    from multiprocessing.connection import Connection
+    os.set_inheritable(handle, False)
+    return Connection(handle)
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1673,6 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--session-pipe", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     code, password_mode, device_id = args.pin, False, ""
     if args.auth_pipe is not None:
@@ -1696,6 +1870,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.route_channel:
         from route_channel import open_reader
         viewer._read_route = open_reader(args.route_channel)
+    if args.session_pipe is not None:
+        with _open_session_pipe(args.session_pipe) as pipe:
+            viewer._session_pipe = pipe
+            return viewer.run()
     return viewer.run()
 
 

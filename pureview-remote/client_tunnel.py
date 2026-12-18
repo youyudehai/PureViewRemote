@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
+from multiprocessing.connection import Pipe
 from pathlib import Path
 from typing import Callable
 
@@ -23,7 +24,7 @@ import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
 from easytier_mgr import _inspect_core_flags, find_easytier_binaries, mesh_listener
 from lan_discovery import discover_host_on_lan
-from link_route import UNKNOWN_ROUTE, inspect_peers
+from link_route import UNKNOWN_ROUTE, active_relay_label, has_multiple_relays, inspect_peers
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
 from pairing import derive_easytier_credentials, format_device_id, normalize_device_id
 from paths import RESOURCE_DIR, is_frozen
@@ -45,8 +46,9 @@ def _client_ip(target: str, previous: str = "") -> str:
     return secrets.choice([str(ip) for ip in network.hosts() if ip != remote and str(ip) != previous])
 
 
-def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str) -> subprocess.Popen:
-    """Give only the viewer a read handle. Windowed PyInstaller apps have no sys.stdin."""
+def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str,
+                   session_handle: int | None = None) -> subprocess.Popen:
+    """Pass credentials and the optional lifecycle pipe via explicit inherited handles."""
     payload = json.dumps({
         "auth_code": auth_code, "password_mode": password_mode, "device_id": device_id,
     }, ensure_ascii=False).encode("utf-8")
@@ -57,16 +59,20 @@ def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_i
     with os.fdopen(read_fd, "rb") as reader:
         with os.fdopen(write_fd, "wb") as writer:
             writer.write(payload)
+        handles = [] if session_handle is None else [session_handle]
+        if session_handle is not None:
+            cmd = [*cmd, "--session-pipe", str(session_handle)]
         if os.name == "nt":
             import msvcrt
             handle = msvcrt.get_osfhandle(reader.fileno())
             info = subprocess.STARTUPINFO()
-            info.lpAttributeList = {"handle_list": [handle]}
-            os.set_handle_inheritable(handle, True)
+            info.lpAttributeList = {"handle_list": [handle, *handles]}
+            for item in info.lpAttributeList["handle_list"]:
+                os.set_handle_inheritable(item, True)
             kwargs = {"startupinfo": info}
         else:
             handle = reader.fileno()
-            kwargs = {"pass_fds": (handle,)}
+            kwargs = {"pass_fds": (handle, *handles)}
         return subprocess.Popen(
             [*cmd, "--auth-pipe", str(handle)], close_fds=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs,
@@ -173,6 +179,9 @@ class EasyTierClientTunnel:
         self.dual_stack = dual_stack
         self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
+        self._active_nodes: list[str] = []
+        self._relay_label = ""
+        self._next_label_check = 0.0
         self.remote_ip = remote_ip
         self.remote_port = remote_port
         self.remote_udp_port = remote_port + 1
@@ -181,6 +190,9 @@ class EasyTierClientTunnel:
 
         self._proc: subprocess.Popen | None = None
         self._viewer_proc: subprocess.Popen | None = None
+        self._viewer_lock = threading.Lock()
+        self._session_pipe = None
+        self._auth_reported = False
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -196,13 +208,14 @@ class EasyTierClientTunnel:
         self._channel: RouteChannel | None = None
 
     def _emit(self, state: str, msg: str) -> None:
-        if self.on_status:
+        if self.on_status and not self._stop_evt.is_set():
             self.on_status(state, msg)
 
     def start(self, auto_open_window: bool = True) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop_evt.clear()
+        self._auth_reported = False
         self._thread = threading.Thread(
             target=self._worker,
             args=(auto_open_window,),
@@ -243,21 +256,42 @@ class EasyTierClientTunnel:
             if not self._stop_evt.is_set():
                 self._emit("error", "连接未完成，请检查本机可用端口、节点设置和目标地址后重试。")
         finally:
-            self.connected = False
-            self._terminate(self._viewer_proc)
+            self.cancel()
+            with self._viewer_lock:
+                viewer, self._viewer_proc = self._viewer_proc, None
+                pipe, self._session_pipe = self._session_pipe, None
+            if pipe is not None:
+                with pipe:
+                    if viewer is not None and viewer.poll() is None:
+                        try:
+                            # Let the viewer send C_DISCONNECT before closing the mesh.
+                            pipe.send_bytes(b"X")
+                            viewer.wait(timeout=0.75)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+            self._terminate(viewer)
             self._terminate(self._proc)
-            self._viewer_proc = self._proc = None
+            self._proc = None
             if self._channel is not None:
                 self._channel.close()
                 self._channel = None
 
     def open_window(self) -> bool:
-        """Launch the 100% Native Non-Browser SDL2 Direct3D11 Remote Viewer window."""
-        if not self.local_udp_port or self._stop_evt.is_set():
+        """One viewer per connection. An exited viewer ends this session."""
+        try:
+            with self._viewer_lock:
+                if not self.local_udp_port or self._stop_evt.is_set():
+                    return False
+                if self._viewer_proc is not None:
+                    return self._viewer_proc.poll() is None
+                self._start_viewer()
+                return True
+        except (OSError, ValueError):
+            self._emit("error", "无法启动原生窗口或传递连接凭据，请重新连接。")
+            self.cancel()
             return False
-        if self._viewer_proc is not None and self._viewer_proc.poll() is None:
-            return True
 
+    def _start_viewer(self) -> None:
         base_label = format_device_id(self.device_id) if self.device_id else self.connect_host
         if self.is_direct_lan:
             mode_tag = "局域网直连"
@@ -280,13 +314,44 @@ class EasyTierClientTunnel:
             cmd = [sys.executable, str(RESOURCE_DIR / "native_viewer.py")] + base_args
 
         expected_id = "" if _parse_direct_address(self.raw_target, self.remote_port) else self.device_id
+        parent, child = Pipe()
         try:
-            self._viewer_proc = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id)
-        except (OSError, ValueError):
-            self.cancel()
-            self._emit("error", "无法启动原生窗口或传递连接凭据，请重新连接。")
+            with child:
+                viewer = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id, child.fileno())
+        except Exception:
+            parent.close()
+            raise
+        self._session_pipe = parent
+        self._viewer_proc = viewer
+
+    def _viewer_active(self) -> bool:
+        """Drain a final authentication success even if the user closed immediately."""
+        if self._stop_evt.is_set():
             return False
-        return True
+        proc = self._viewer_proc
+        if proc is None:
+            return True  # Tunnel-only clients may open the viewer later.
+        exited = proc.poll() is not None
+        if not self._auth_reported and self._session_pipe is not None:
+            try:
+                accepted = self._session_pipe.poll() and self._session_pipe.recv_bytes(1) == b"A"
+            except (EOFError, OSError):
+                accepted = False
+            if accepted:
+                self._auth_reported = True
+                self._emit("authenticated", f"已通过远端验证 · {self.link_summary}")
+        if exited:
+            self.connected = False
+            self._emit("stopped", "远控窗口已关闭，连接已断开。")
+            self.cancel()
+            return False
+        return not self._stop_evt.is_set()
+
+    def _hold_direct(self, auto_open: bool) -> None:
+        if auto_open and not self.open_window():
+            return
+        while self._viewer_active():
+            self._stop_evt.wait(0.1)
 
     def open_browser_window(self) -> bool:
         """Optional fallback: open the web client in default browser."""
@@ -298,13 +363,13 @@ class EasyTierClientTunnel:
         webbrowser.open(f"{scheme}://{host_fmt}:{self.local_tcp_port}/#name={host_name}")
         return True
 
-    def _query_cli_json(self, subcmd: str, timeout: float = 1.0):
+    def _query_cli_json(self, subcmd: str, timeout: float = 1.0, *, verbose: bool = False):
         _, cli = find_easytier_binaries()
         if not cli or not self.rpc_port:
             return None
         try:
             r = subprocess.run(
-                [str(cli), "-p", f"127.0.0.1:{self.rpc_port}", "-o", "json", subcmd],
+                [str(cli), "-p", f"127.0.0.1:{self.rpc_port}", *(["-v"] if verbose else []), "-o", "json", subcmd],
                 capture_output=True,
                 encoding="utf-8", errors="replace",
                 timeout=timeout,
@@ -333,10 +398,7 @@ class EasyTierClientTunnel:
                 self.connected = True
                 self.link_summary = f"直接原生 UDP 连接 ({host}:{udp_port})"
                 self._emit("connected", f"直连通道就绪 · {host} · 原生 UDP")
-                if auto_open_window:
-                    self.open_window()
-                while not self._stop_evt.is_set():
-                    self._stop_evt.wait(1.0)
+                self._hold_direct(auto_open_window)
                 return
             self._emit("error", f"无法直连 {host}:{udp_port}（请确认对方运行新版且防火墙放行 UDP {udp_port}）")
             return
@@ -358,10 +420,7 @@ class EasyTierClientTunnel:
                 self.connected = True
                 self.link_summary = f"局域网 UDP 直连 ({lan_ip})"
                 self._emit("connected", f"通道就绪 · {self.link_summary}")
-                if auto_open_window:
-                    self.open_window()
-                while not self._stop_evt.is_set():
-                    self._stop_evt.wait(1.0)
+                self._hold_direct(auto_open_window)
                 return
 
         if self._stop_evt.is_set():
@@ -392,6 +451,22 @@ class EasyTierClientTunnel:
             return self._query_cli_json(command, timeout=min(left, 1.0))
 
         public, found, direct, summary = inspect_peers(query("peer"), self.remote_ip)
+        if direct or not found or summary == UNKNOWN_ROUTE:
+            self._relay_label = ""
+            self._next_label_check = 0.0
+        elif self.connected and not check_connector and has_multiple_relays(self._active_nodes):
+            # The normal peer table's latency-first estimate may be for a
+            # different route. Identify the actual shortest-hop next hop,
+            # only after launch. Never postpone a working initial connection.
+            now = time.monotonic()
+            if now >= self._next_label_check and deadline - now >= 0.1 and not self._stop_evt.is_set():
+                rows = self._query_cli_json("peer", timeout=min(0.6, deadline-now), verbose=True)
+                self._relay_label = active_relay_label(rows, self.remote_ip, self._active_nodes)
+                self._next_label_check = now + 7.0
+            pieces = [p for p in summary.split(" · ") if not p.startswith("预估 ")]
+            if self._relay_label:
+                pieces.insert(1, self._relay_label)
+            summary = " · ".join(pieces)
         if check_connector and not (public or found):
             connectors = query("connector")
             if isinstance(connectors, list):
@@ -401,6 +476,9 @@ class EasyTierClientTunnel:
 
     def _start_mesh(self, core: Path, name: str, secret: str, local_ip: str, phys_ip: str,
                     proxy_tun: bool, peers: list[str], tcp_retry: bool, supported: set[str]) -> None:
+        self._active_nodes = list(peers)
+        self._relay_label = ""
+        self._next_label_check = 0.0
         # The second attempt gets new sockets as well as a different virtual IP.
         shift = 20 if tcp_retry else 0
         self.connect_host = "127.0.0.1"
@@ -409,8 +487,9 @@ class EasyTierClientTunnel:
         self.rpc_port = _find_free_port(15890 + shift)
         listen = _find_free_port(11110 + shift, listener=True)
         bind_ip, private_args = mesh_listener(phys_ip, self.dual_stack, proxy_tun, supported)
-        # EasyTier 2.6.4 uses the shortest path by default. --latency-first
-        # can prefer a relay even after direct connectivity is established.
+        # EasyTier 2.6.4's default LeastHop first retains direct links, then
+        # minimizes cumulative link latency across equal-hop relay paths.
+        # Global --latency-first can prefer a relay over an available P2P link.
         cmd = [
             str(core), "--ipv4", f"{local_ip}/24", "--no-tun", "--use-smoltcp",
             "-l", f"udp://{bind_ip}:{listen}", "-l", f"tcp://{bind_ip}:{listen}",
@@ -526,12 +605,20 @@ class EasyTierClientTunnel:
         if auto_open and not self.open_window():
             return
         pending = ""
-        while not self._stop_evt.wait(2.5):
+        next_route_check = time.monotonic() + 2.5
+        while self._viewer_active():
             if self._proc.poll() is not None:
                 self.connected = False
                 self._emit("stopped", "远程隧道已断开，请重新连接。")
                 return
+            remaining = next_route_check - time.monotonic()
+            if remaining > 0:
+                self._stop_evt.wait(min(0.1, remaining) if self._viewer_proc is not None else remaining)
+                continue
             _, found, direct, summary = self._inspect_easytier_progress(time.monotonic() + 1, check_connector=False)
+            if not self._viewer_active():
+                return
+            next_route_check = time.monotonic() + 2.5
             candidate = self._route_mode(direct, summary) if found else ""
             if not candidate or self._stop_evt.is_set():
                 pending = ""

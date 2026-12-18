@@ -127,8 +127,10 @@ class RouteChangeTests(unittest.TestCase):
         self.confirm()
         self.route("direct", 6.5)
         self.assertEqual(self.controls()[-1], dict(
-            type="set_video", persist=False, bitrate_mbps=40, fps=120, codec="h264", gop_seconds=2,
+            type="set_video", persist=False, bitrate_mbps=40, fps=120, gop_seconds=2,
         ))
+        self.assertTrue(all("codec" not in command for command in self.controls()))
+        self.assertEqual(self.v.video_config["codec"], "h264")
         self.assertEqual(len(self.controls()), 3)
 
     def test_lost_second_downshift_still_restores_first_cap(self):

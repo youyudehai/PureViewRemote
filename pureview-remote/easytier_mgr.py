@@ -264,7 +264,7 @@ class EasyTierManager:
         supported = _inspect_core_flags(core_exe)
         phys_ip = get_physical_lan_ip() or "0.0.0.0"
         proxy_tun = has_proxy_tun_adapter()
-        resolved_peers = rewrite_peer_urls_bypass_fakeip(cfg.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        resolved_peers = rewrite_peer_urls_bypass_fakeip(cfg.active_peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
         self._active_rpc_port = _pick_free_port(cfg.rpc_port, 15888, host="127.0.0.1")
         bind_ip, private_args = mesh_listener(phys_ip, cfg.no_tun and cfg.dual_stack, proxy_tun, supported)
         listen_port = _pick_free_port(11010, 11020, host=bind_ip, udp=True, exclude=self._active_rpc_port)

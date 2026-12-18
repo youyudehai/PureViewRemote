@@ -23,11 +23,21 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
 
+### 最近连接
+
+1. 用设备码登录。在私人电脑上，选择「连接密码 · 无人值守」并勾选「在这台电脑上记住密码」。旧版只记住了登录方式，升级后需要输入一次密码。授权码也有独立的记住选项。直接输入 IP 或域名时不保存凭据。
+2. 登录成功后，设备进入「最近连接」，最多保留 8 台。单击设备码填入信息，点「连接」或双击记录直接重连。未勾选记住时仅记录设备码和登录方式。失败或取消不会覆盖旧密码。
+3. 点记录旁的垃圾桶可移除该条记录与凭据。若只想清除密码，单击记录，取消勾选后成功登录一次。移除本机记录不会撤销被控端的长期授权。
+
+凭据由 Windows DPAPI 加密，与当前 Windows 用户、设备码和登录方式绑定。同一 Windows 账户的使用者可以直接重连。旧版主动保存的授权码会尝试迁移为密文。无法加密时只保留设备信息。更换账户、凭据损坏或密码已变更时，请重新输入。
+
+关闭远控画面会同步断开连接。主窗口右上角可随时切换浅色和暗黑模式，偏好保存在本机数据目录的 `appearance.txt`。F8 设置面板跟随外观，远程画面和 HDR 设置不受影响。
+
 ### 授权码与长期授权
 
 新设备使用授权码或扫码连接时，默认需被控端确认。请核对设备名、来源和设备指纹，只批准自己刚发起的请求。拒绝或超时都会阻止本次连接。
 
-- 选「允许本次连接」，下次仍需确认。只在私人电脑上勾选「在本机保存对方授权码」，它会把授权码写入本地配置。
+- 选「允许本次连接」，下次仍需确认。记住授权码不会改变被控端的确认要求。
 - 先断开其他远程连接，再选「允许并长期授权」。被控端会记住该控制端的公钥，最多 32 台。下次同一设备仍需有效授权码或配对令牌，通过密钥验证后可免确认重连。
 - 在被控端打开「长期授权」，选中设备并点「撤销选中设备」。为立即生效，当前所有连接都会断开，其他设备的授权保留。被撤销的设备若知道连接密码，仍可用密码登录，请按需更改密码。
 
@@ -36,7 +46,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 ### 连接密码与无人值守
 
 1. **断开所有远程连接，在被控电脑本机操作。** 点「设置连接密码」，两次输入同一个独立强密码，再点「保存并开启无人值守」。设置可离线完成。密码须为 12 至 128 个字符，包含字母、数字和符号中的至少两类，至少五种不同字符，首尾不能有空格。
-2. 在控制端选「连接密码」登录。知道设备码和密码的人可免确认控制本机。控制端不保存连接密码。网页端请通过受信任的 HTTPS 地址访问，浏览器需支持 Ed25519。使用授权码的新设备仍需确认。
+2. 在控制端选「连接密码」登录。知道设备码和密码的人可免确认控制本机。桌面控制端默认不保存密码，可在私人电脑上主动勾选记住。网页端请通过受信任的 HTTPS 地址访问，浏览器需支持 Ed25519。使用授权码的新设备仍需确认。
 3. 设置或更改密码会重置授权码、二维码和长期授权。取消勾选「无人值守」会断开连接、作废密码、更新授权码并清除长期授权。普通模式下「刷新」或更改自定义授权码也会重置配对凭据和长期授权。请用新凭据重新配对。
 
 点击主窗口的 × 可收进托盘。双击图标恢复，右键可暂停服务或退出。**无人值守不会启用开机自启。** 请保持 Windows 登录、程序运行并避免睡眠。注销或重启后需重新登录并打开程序，锁屏和 UAC 安全桌面可能无法操作。
@@ -57,6 +67,13 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 - P2P 取决于运营商 NAT、路由器和防火墙，直连不保证一定比中继稳定。不要为强制直连关闭防火墙。
 - **节点设置 → 扩展直连（IPv4 / IPv6）** 默认开启。内置 EasyTier 使用私有模式，在可用网卡上监听组网端口并尝试更多地址，拒绝其他虚拟网络的入站连接。检测到代理 TUN、内核不支持私有模式或关闭选项时，沿用原有物理网卡策略。管理接口和控制端本地转发仍只绑定回环地址，程序不会因此修改防火墙。两端可分别设置，保存后本机组网服务会重启，控制端重新连接后生效。
 - 中继时主窗口会显示 EasyTier 能识别的两端 UDP NAT 类型。对称型 NAT 可能增加跨网直连难度。NAT 类型不能单独判断能否直连。组网路径的预估延迟可能与窗口标题栏的实际 RTT 不同。
+
+### 中继选路
+
+- 在两端「节点设置」填入相同的可信 EasyTier 节点，每行一个。请确保节点允许数据中继并有足够的上行和下行带宽。默认的 TCP 和 UDP 入口共用一个地址。
+- 也可在两端勾选「增加上海电信公共中继（试用）」并保存，重新连接。该选项加入 [运营方公开提供](https://ruixuan.online/) 的 `tcp://225284.xyz:11010`，保留原有节点。它是第三方公共服务，可获知接入地址及流量规模。[公开监测](https://ruixuan.online/uptime/easytier) 显示延迟存在波动，运营方未承诺视频带宽。若效果变差，在两端取消勾选即可。
+- [EasyTier 的默认策略](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_ospf_route.rs#L1450-L1524) 首先保留直连。直连不可用时，在同跳数路径间比较已上报的链路延迟总和，路由更新后可自动切换。刚连接或节点离线后需要时间更新。多节点模式下主窗口显示能与配置核实的当前中继地址。选路不额外发送视频测速流量，也无法保证每一刻的应用 RTT 最低。
+- 中继起步最高 10 Mbps、60 FPS，不强制更换编码格式。持续传输约 12 秒、带宽利用率较高且帧率和往返延迟稳定时，逐步试探恢复到原有码率。后续上调至少间隔 30 秒。遇到拥堵可回退，避免反复试探。调码率时编码器可能短暂重启。手动设置优先。
 
 ### 画质与延迟
 
@@ -86,9 +103,9 @@ py -3.12 -m venv .venv
 安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay
 ```
 
-Windows 上运行 `python -m tests.mesh_loopback` 可使用内置 EasyTier 在本机分别检查双节点直连、三节点中继和 UDP 双向转发，无需接入远端设备。
+Windows 上运行 `python -m tests.mesh_loopback` 可使用内置 EasyTier 在本机分别检查双节点直连、三节点中继、四节点选路和故障切换。打包后运行 `python -m tests.packaged_viewer` 可通过临时回环端口检查 EXE 的登录、进程通知和断开流程，无需接入远端设备。
 
 原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。

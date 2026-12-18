@@ -283,7 +283,8 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         peers = ", ".join(self.cfg.easytier.peers)
         self.cfg.easytier.dual_stack = False
         unchanged = json.dumps({"type": "set_easytier", "peers": "  " + peers, "enable_kcp": True,
-                                "dual_stack": True, "local_dual_stack": True})
+                                "dual_stack": True, "local_dual_stack": True,
+                                "shanghai_relay": True, "local_shanghai": True})
         with (
             patch.object(self.host, "_get_state_payload", return_value={}),
             patch.object(self.cfg, "save", wraps=self.cfg.save) as save,
@@ -298,6 +299,7 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.host.easytier.restart.assert_awaited_once()
             self.assertEqual(self.cfg.easytier.peers, ["udp://example.test:11010"])
             self.assertFalse(self.cfg.easytier.dual_stack)
+            self.assertFalse(self.cfg.easytier.shanghai_relay)
             self.assertTrue(await self.host._apply_easytier_settings({}, local_dual_stack=True))
             self.assertTrue(self.cfg.easytier.dual_stack)
             self.assertEqual(self.host.easytier.restart.await_count, 2)

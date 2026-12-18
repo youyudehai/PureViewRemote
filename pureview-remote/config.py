@@ -8,10 +8,12 @@ import json
 import secrets
 import tempfile
 import threading
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import device_history
 from access_keys import valid_public_key
 from pairing import (
     derive_easytier_credentials,
@@ -34,6 +36,9 @@ DEFAULT_EASYTIER_PEERS = [
     "udp://183.230.36.171:11010",
     "tcp://183.230.36.171:11010",
 ]
+# Operator permits transit but does not promise video throughput. Old installs
+# used this by default. Only a fresh, explicit local selection opts back in.
+SHANGHAI_RELAY = "tcp://225284.xyz:11010"
 
 # China domestic STUN servers: prevents Clash/VPN proxies from corrupting STUN NAT type into unpunchable Symmetric!
 DEFAULT_CHINA_STUN_SERVERS = [
@@ -73,6 +78,12 @@ class EasyTierConfig:
     enable_kcp: bool = False         # Keep False in no_tun+port-forward mode (KCP proxy conflicts with smoltcp port-forward)
     rpc_port: int = 15888
     dual_stack: bool = True         # Expand only the private EasyTier transport listeners.
+    shanghai_relay: bool = False
+
+    @property
+    def active_peers(self) -> list[str]:
+        extra = [SHANGHAI_RELAY] if self.shanghai_relay else []
+        return list(dict.fromkeys([*self.peers, *extra]))
 
     def ensure_secrets(self) -> bool:
         changed = False
@@ -98,6 +109,7 @@ class EasyTierConfig:
         self.auto_start = bool(self.auto_start)
         self.no_tun = bool(self.no_tun)
         self.dual_stack = self.dual_stack is True
+        self.shanghai_relay = self.shanghai_relay is True
         self.network_name = str(self.network_name).strip()[:64]
         self.network_secret = str(self.network_secret).strip()[:64]
         ip = str(self.ipv4).strip().split("/")[0]
@@ -208,7 +220,7 @@ class AppConfig:
     video: VideoConfig = field(default_factory=VideoConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     easytier: EasyTierConfig = field(default_factory=EasyTierConfig)
-    recent_devices: list[dict[str, str]] = field(default_factory=list)
+    recent_devices: list[dict[str, str]] = field(default_factory=list, repr=False)
 
     @property
     def password_active(self) -> bool:
@@ -321,6 +333,9 @@ class AppConfig:
                 self.sync_easytier_from_pairing()
             self.pair_token = self.make_pair_token()
             profile = asdict(self)
+            # Also enforce the allowlist on unrelated settings writes. Old or
+            # manually constructed entries must never reintroduce cleartext.
+            profile["recent_devices"] = device_history.sanitize(self.recent_devices)
             profile["video"].pop("hdr_mode", None)  # Never turn on conversion for a future viewer.
             data = json.dumps(profile, indent=2, ensure_ascii=False)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,25 +347,67 @@ class AppConfig:
                 with tmp:
                     tmp.write(data)
                 temp_path.replace(path)
+                self.recent_devices = profile["recent_devices"]
             finally:
                 temp_path.unlink(missing_ok=True)
 
     def save_trust(self, devices: list[dict[str, str]], path: Path = CONFIG_PATH) -> None:
         # Serialize a prospective grant, exposing it in memory only after atomic replace.
-        from copy import deepcopy
         with _SAVE_LOCK:
             snapshot = deepcopy(self)
             snapshot.trusted_devices = devices
             snapshot.save(path)
             self.trusted_devices = devices
 
-    def remember_device(self, device_id: str, auth_code: str = "", label: str = "") -> None:
-        did = normalize_device_id(device_id)
-        if not did:
-            return
-        entry = {"device_id": did, "auth_code": auth_code.strip(), "label": label.strip() or f"设备 {did[:4]}"}
-        filtered = [d for d in self.recent_devices if normalize_device_id(d.get("device_id", "")) != did]
-        self.recent_devices = [entry] + filtered[:7]
+    def remember_device(self, device_id: str, auth_code: str = "", label: str = "", *,
+                        method: str = "code") -> bool:
+        """Update memory. An empty credential explicitly removes the previous one."""
+        did = device_history.device_id(device_id)
+        if not did or method not in ("code", "password"):
+            return False
+        with _SAVE_LOCK:
+            if not label:
+                label = next((d["label"] for d in self.recent_devices
+                              if d.get("device_id") == did and d.get("label")), "")
+            entry = device_history.entry(did, method, label, auth_code)
+            others = [d for d in self.recent_devices if d.get("device_id") != did]
+            self.recent_devices = [entry, *others[:device_history.MAX_DEVICES - 1]]
+            return auth_code == "" or "protected_credential" in entry
+
+    def recall_device(self, device_id: str, method: str = "code") -> str:
+        return device_history.recall(self.recent_devices, device_id, method)
+
+    def forget_device(self, device_id: str) -> bool:
+        """Remove one device and its saved credential from memory."""
+        did = device_history.device_id(device_id)
+        with _SAVE_LOCK:
+            kept = [d for d in self.recent_devices if d.get("device_id") != did]
+            if not did or len(kept) == len(self.recent_devices):
+                return False
+            self.recent_devices = kept
+            return True
+
+    def save_device(self, device_id: str, auth_code: str = "", *, method: str = "code",
+                    path: Path = CONFIG_PATH) -> bool:
+        """Record a successful login atomically. On DPAPI failure save only the ID."""
+        if not device_history.device_id(device_id) or method not in ("code", "password"):
+            return False
+        with _SAVE_LOCK:
+            snapshot = deepcopy(self)
+            ok = snapshot.remember_device(device_id, auth_code, method=method)
+            snapshot.save(path)
+            self.recent_devices = snapshot.recent_devices
+            return ok
+
+    def delete_device(self, device_id: str, *, path: Path = CONFIG_PATH) -> bool:
+        """Remove persisted history without exposing an in-memory change on I/O failure."""
+        with _SAVE_LOCK:
+            snapshot = deepcopy(self)
+            if not snapshot.forget_device(device_id):
+                return False
+            snapshot.save(path)
+            self.recent_devices = snapshot.recent_devices
+            return True
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "AppConfig":
@@ -361,8 +418,8 @@ class AppConfig:
                 audio = AudioConfig(**{k: v for k, v in raw.get("audio", {}).items() if k in AudioConfig.__dataclass_fields__}).sanitize()
                 et_raw = raw.get("easytier", {}) if isinstance(raw.get("easytier"), dict) else {}
                 easytier = EasyTierConfig(**{k: v for k, v in et_raw.items() if k in EasyTierConfig.__dataclass_fields__}).sanitize()
-                recent_raw = raw.get("recent_devices")
-                recent = [d for d in recent_raw if isinstance(d, dict) and d.get("device_id")][:8] if isinstance(recent_raw, list) else []
+                recent_raw = raw.get("recent_devices", [])
+                recent = device_history.sanitize(recent_raw, migrate=True)
                 trusted = []
                 raw_trust = raw.get("trusted_devices", [])
                 if isinstance(raw_trust, list):
@@ -390,7 +447,7 @@ class AppConfig:
                     easytier=easytier,
                     recent_devices=recent,
                 )
-                need_save = cfg.ensure_secrets()
+                need_save = cfg.ensure_secrets() or recent != recent_raw
                 if (raw.get("require_approval") is not cfg.require_approval
                         or raw.get("unattended_enabled") is not cfg.unattended_enabled):
                     need_save = True
@@ -401,6 +458,10 @@ class AppConfig:
                 if need_save:
                     cfg.save(path)
                 return cfg
+            except OSError:
+                # A failed migration is not a reason to discard the host's
+                # identity and retry the same write with an empty profile.
+                raise
             except Exception:
                 pass
         cfg = cls()

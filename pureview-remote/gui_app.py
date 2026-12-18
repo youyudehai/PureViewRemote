@@ -16,9 +16,14 @@ from tkinter import messagebox, simpledialog
 
 from PIL import Image, ImageTk
 
+import device_history
+from appearance import read_theme, apply_theme, write_theme, color as themed
 from access_keys import fingerprint, password_key, password_pin, public_key_hex, valid_public_key
 from client_tunnel import EasyTierClientTunnel
-from config import CONFIG_PATH, DEFAULT_EASYTIER_PEERS, AppConfig
+from config import CONFIG_PATH, DEFAULT_EASYTIER_PEERS, SHANGHAI_RELAY, AppConfig
+from link_route import has_multiple_relays
+from desktop_widgets import (Action, Surface, icon, scale, HERO, BG, CARD, SOFT as CARD_ALT,
+                             LINE as BORDER, FIELD as INPUT_BG, INK as TEXT, SECONDARY as MUTED, BLUE as ACCENT, PRIMARY)
 from monitors import detect_gpu_info, enable_dpi_awareness, list_monitors
 from network_info import generate_qr_matrix
 from pairing import (
@@ -34,21 +39,11 @@ from tray_icon import TrayIcon
 
 log = logging.getLogger("pureview.gui")
 
-# Modern dark theme palette
-BG = "#090d18"
-CARD = "#111829"
-CARD_ALT = "#162036"
-BORDER = "#24324d"
-INPUT_BG = "#0a101f"
-TEXT = "#f1f5f9"
-MUTED = "#94a3b8"
-ACCENT = "#38bdf8"
-ACCENT_DARK = "#0284c7"
-PRIMARY = "#4f46e5"
-PRIMARY_HOVER = "#6366f1"
-SUCCESS = "#22c55e"
-WARN = "#f59e0b"
-DANGER = "#ef4444"
+ACCENT_DARK = "#3179ce"
+PRIMARY_HOVER = "#6579ff"
+SUCCESS = "#59dcb1"
+WARN = "#eab963"
+DANGER = "#cf4357"
 
 FONT_FAMILY = "Microsoft YaHei UI"
 MONO_FAMILY = "Consolas"
@@ -107,8 +102,16 @@ class _HostEngine:
         return asyncio.run_coroutine_threadsafe(self._stop_async(), self.loop)
 
     def save_settings(self, *, reload_network: bool = False, peers: list[str] | None = None,
-                      dual_stack: bool | None = None) -> None:
-        asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers, dual_stack), self.loop)
+                      dual_stack: bool | None = None, shanghai: bool | None = None) -> None:
+        asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers, dual_stack, shanghai), self.loop)
+
+    def update_history(self, did: str, method: str, secret: str, *, remove=False):
+        async def persist():
+            async with self._settings_lock:
+                if remove:
+                    return await asyncio.to_thread(self.config.delete_device, did, path=CONFIG_PATH)
+                return await asyncio.to_thread(self.config.save_device, did, secret, method=method, path=CONFIG_PATH)
+        return asyncio.run_coroutine_threadsafe(persist(), self.loop)
 
     def change_access(self, unattended: bool, pin: str = "", password: str = ""):
         return asyncio.run_coroutine_threadsafe(self._change_access_async(unattended, pin, password), self.loop)
@@ -239,17 +242,19 @@ class _HostEngine:
                 await self._start_locked()
 
     async def _save_settings_async(self, reload_network: bool, peers: list[str] | None = None,
-                                   dual_stack: bool | None = None) -> None:
+                                   dual_stack: bool | None = None, shanghai: bool | None = None) -> None:
         async with self._settings_lock:
             try:
                 server = self.server
                 if peers is not None and server is not None and self.running:
-                    await server._apply_easytier_settings({"peers": peers}, local_dual_stack=dual_stack)
+                    await server._apply_easytier_settings({"peers": peers}, local_dual_stack=dual_stack,
+                                                          local_shanghai=shanghai)
                 else:
                     previous = self.config.easytier
                     if peers is not None:
                         self.config.easytier = replace(
                             previous, peers=peers, dual_stack=previous.dual_stack if dual_stack is None else dual_stack,
+                            shanghai_relay=previous.shanghai_relay if shanghai is None else shanghai,
                         ).sanitize()
                     try:
                         await asyncio.to_thread(self.config.save, CONFIG_PATH)
@@ -307,14 +312,14 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.4.2 · 2K/4K 原画远控")
+        self.root.title("PureView Remote v1.5")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
-        width = min(int(960 * scale), self.root.winfo_screenwidth() - 40)
-        height = min(int(708 * scale), self.root.winfo_screenheight() - 84)
-        self.root.geometry(f"{max(880, width)}x{max(590, height)}")
-        self.root.minsize(880, 590)
+        width = min(int(1000 * scale), self.root.winfo_screenwidth() - 40)
+        height = min(int(738 * scale), self.root.winfo_screenheight() - 84)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min(int(880 * scale), width), min(590, height))
 
         ico_path = RESOURCE_DIR / "web" / "icon.ico"
         if ico_path.is_file():
@@ -378,6 +383,8 @@ class PureViewGUI:
         pady: int = 6,
     ) -> tk.Button:
         weight = "bold" if bold else "normal"
+        if bg in (PRIMARY, DANGER, ACCENT_DARK):
+            fg = "white"
         btn = tk.Button(
             parent,
             text=text,
@@ -395,216 +402,332 @@ class PureViewGUI:
         )
         btn._base_bg = bg  # type: ignore[attr-defined]
         btn._hover_bg = hover  # type: ignore[attr-defined]
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg))  # type: ignore[attr-defined]
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._base_bg))  # type: ignore[attr-defined]
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=themed(btn,btn._hover_bg)))  # type: ignore[attr-defined]
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=themed(btn,btn._base_bg)))  # type: ignore[attr-defined]
         return btn
 
-    def _style_btn(self, btn: tk.Button, text: str, bg: str, hover: str) -> None:
-        btn._base_bg = bg  # type: ignore[attr-defined]
-        btn._hover_bg = hover  # type: ignore[attr-defined]
-        btn.configure(text=text, bg=bg, activebackground=hover)
+    def _action(self, parent, text, command, **kw) -> Action:
+        return Action(parent, text, command, family=FONT_FAMILY, **kw)
+
+    def _caption(self, parent, text, *, size=9, bold=False, fg=MUTED, **kw) -> tk.Label:
+        return tk.Label(
+            parent,
+            text=text,
+            fg=fg,
+            bg=parent["bg"],
+            bd=0,
+            padx=0,
+            pady=0,
+            font=(FONT_FAMILY, size, "bold" if bold else "normal"),
+            **kw,
+        )
+
+    def _section(self, parent, symbol, title):
+        row = tk.Frame(parent, bg=parent["bg"])
+        row.pack(fill="x")
+        icon(row, symbol, size=21).pack(side="left", padx=(0, self._px(9)))
+        self._caption(row, title, size=13, bold=True, fg=TEXT).pack(side="left")
+        return row
+
+    def _switch_theme(self) -> None:
+        self._theme = "light" if self._theme == "dark" else "dark"
+        self._paint_theme()
+
+        # Serialize writes even when the user toggles rapidly. Keep disk I/O off Tk.
+        async def save():
+            async with self.host._settings_lock:
+                await asyncio.to_thread(write_theme, mode)
+
+        mode = self._theme
+        future = asyncio.run_coroutine_threadsafe(save(), self.host.loop)
+        self._history_jobs.add(future)
+
+        def finish():
+            if not self._exiting:
+                if not future.done():
+                    self.root.after(60, finish)
+                    return
+                self._history_jobs.discard(future)
+                if future.exception():
+                    self._log_from_thread("主题已切换，但无法保存到本机")
+
+        self.root.after(60, finish)
+
+    def _paint_theme(self):
+        apply_theme(self.root, self._theme)
+        dark = self._theme == "dark"
+        self.btn_theme.style(text="浅色模式" if dark else "暗黑模式", symbol="sun" if dark else "moon")
 
     def _build_ui(self) -> None:
-        # Top Header Bar
-        header = tk.Frame(self.root, bg="#0c1222", height=64)
-        header.pack(fill="x", side="top")
-        header.pack_propagate(False)
+        self._theme = read_theme()
+        factor = scale(self.root)
+        self._px = p = lambda n: int(round(n * factor))
+        self._pending_history = None
+        self._saved_selection = None
+        self._history_jobs = set()
+        self._recent_page = 0
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=p(26), pady=(p(18), p(16)))
+        try:
+            with Image.open(RESOURCE_DIR / "web" / "icon.ico") as logo:
+                self._brand = ImageTk.PhotoImage(
+                    logo.convert("RGBA").resize((p(38), p(38)), Image.Resampling.LANCZOS), master=self.root
+                )
+            tk.Label(header, image=self._brand, bg=BG, bd=0).pack(side="left", padx=(0, p(9)))
+        except OSError:
+            icon(header, "screen", size=32).pack(side="left", padx=(0, p(9)))
+        self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
+        self._caption(header, " Remote", size=16, fg="#b4c0de").pack(side="left")
+        self._caption(header, "v1.5", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
+        self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=34).pack(side="right")
+        self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=34)
+        self.btn_theme.pack(side="right", padx=p(9))
+        self.lbl_hw = self._caption(header, "正在读取显示设备…", anchor="e", width=1)
+        self.lbl_hw.pack(side="right", fill="x", expand=True, padx=p(18))
 
-        left_h = tk.Frame(header, bg="#0c1222")
-        left_h.pack(side="left", padx=22, pady=10)
-        tk.Label(left_h, text="PureView Remote", bg="#0c1222", fg=TEXT, font=(FONT_FAMILY, 16, "bold")).pack(side="left")
-        tk.Label(
-            left_h,
-            text="  2K/4K 原画 · 原生独立窗口 · 免浏览器  ",
-            bg="#12263f",
-            fg=ACCENT,
-            font=(FONT_FAMILY, 9, "bold"),
-            padx=6,
-            pady=3,
-        ).pack(side="left", padx=(12, 0))
+        footer = tk.Frame(self.root, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
+        self._action(footer, "退出程序", self._quit, fill=BG, fg=MUTED, pixels=28).pack(side="right")
+        self.lbl_tray = self._caption(footer, "主窗口 × 收至托盘")
+        self.lbl_tray.pack(side="right", padx=p(12))
+        self.lbl_log = self._caption(footer, "就绪", anchor="w", width=1)
+        self.lbl_log.pack(side="left", fill="x", expand=True)
 
-        right_h = tk.Frame(header, bg="#0c1222")
-        right_h.pack(side="right", padx=22)
-        self.lbl_hw = tk.Label(right_h, text="正在检测显卡与显示器...", bg="#0c1222", fg=MUTED, font=(FONT_FAMILY, 9))
-        self.lbl_hw.pack(side="right", padx=(0, 12))
-        self._make_btn(right_h, "⚙️ 节点设置", self._open_node_settings, padx=10, pady=4, font_size=9).pack(side="right", padx=(0, 10))
-
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x")
-
-        # Bottom Status Bar
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", side="bottom")
-        footer = tk.Frame(self.root, bg="#0c1222", height=34)
-        footer.pack(fill="x", side="bottom")
-        footer.pack_propagate(False)
-        self.lbl_log = tk.Label(footer, text="就绪", bg="#0c1222", fg=MUTED, font=(FONT_FAMILY, 9), anchor="w")
-        self._make_btn(footer, "退出程序", self._quit, font_size=9, padx=8, pady=2).pack(side="right", padx=10)
-        self.lbl_tray = tk.Label(footer, text="点 × 收到系统托盘", bg="#0c1222", fg=MUTED, font=(FONT_FAMILY, 9))
-        self.lbl_tray.pack(side="right")
-        self.lbl_log.pack(side="left", fill="x", expand=True, padx=18)
-
-        # Main Two-Column Content Area
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=22, pady=18)
-        body.columnconfigure(0, weight=1, uniform="col")
-        body.columnconfigure(1, weight=1, uniform="col")
-        body.rowconfigure(0, weight=1)
-
-        # ---- LEFT CARD: HOST (被控端) ----
-        left_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        self._build_host_card(left_card)
-
-        # ---- RIGHT CARD: CONTROLLER (控制端) ----
-        right_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        right_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self._build_client_card(right_card)
-
-    def _build_host_card(self, parent: tk.Frame) -> None:
-        pad = tk.Frame(parent, bg=CARD)
-        pad.pack(fill="both", expand=True, padx=22, pady=20)
-
-        top = tk.Frame(pad, bg=CARD)
-        top.pack(fill="x")
-        tk.Label(top, text="🖥️ 允许远程控制本机", bg=CARD, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
-        self.btn_host_toggle = self._make_btn(top, "暂停服务", self._toggle_host, font_size=9, padx=10, pady=4)
-        self.btn_host_toggle.pack(side="right")
-
-        self.lbl_host_status = tk.Label(pad, text="● 正在启动...", bg=CARD, fg=WARN, font=(FONT_FAMILY, 9), anchor="w")
-        self.lbl_host_status.pack(fill="x", pady=(6, 14))
-
-        # Device ID Box
-        id_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
-        id_box.pack(fill="x", pady=(0, 10))
-        tk.Label(id_box, text="本机设备识别码", bg=INPUT_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=14, pady=(10, 0))
-        id_row = tk.Frame(id_box, bg=INPUT_BG)
-        id_row.pack(fill="x", padx=14, pady=(2, 10))
-        self.lbl_device_id = tk.Label(
-            id_row,
-            text=format_device_id(self.config.device_id),
-            bg=INPUT_BG,
-            fg=ACCENT,
-            font=(MONO_FAMILY, 22, "bold"),
+        # Keep controls reachable on work areas smaller than the scaled content.
+        view = tk.Canvas(self.root, bg=BG, bd=0, highlightthickness=0, width=1, height=1)
+        view.pack(fill="both", expand=True, padx=p(24))
+        bar = tk.Scrollbar(
+            self.root, orient="vertical", command=view.yview, width=p(10), bd=0, highlightthickness=0
         )
-        self.lbl_device_id.pack(side="left")
-        self._make_btn(id_row, "复制", self._copy_device_id, font_size=9, padx=10, pady=4).pack(side="right")
+        view.configure(yscrollcommand=bar.set)
+        body = tk.Frame(view, bg=BG)
+        content = view.create_window(0, 0, window=body, anchor="nw")
+        body.columnconfigure(0, weight=1, uniform="panel")
+        body.columnconfigure(1, weight=1, uniform="panel")
+        body.rowconfigure(0, weight=1)
+        left, right = Surface(body), Surface(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, p(9)))
+        right.grid(row=0, column=1, sticky="nsew", padx=(p(9), 0))
+        self._build_host_card(left)
+        self._build_client_card(right)
 
-        # Auth Code Box
-        pin_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
-        pin_box.pack(fill="x", pady=(0, 12))
-        tk.Label(pin_box, text="本机授权码（仅与受信任的设备共享）", bg=INPUT_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=14, pady=(10, 0))
-        pin_row = tk.Frame(pin_box, bg=INPUT_BG)
-        pin_row.pack(fill="x", padx=14, pady=(2, 10))
-        self.btn_custom = self._make_btn(pin_row, "自定义", self._set_custom_pin, font_size=9, padx=6, pady=4)
-        self.btn_custom.pack(side="right", padx=(4, 0))
-        self.btn_refresh = self._make_btn(pin_row, "刷新", self._refresh_pin, font_size=9, padx=6, pady=4)
-        self.btn_refresh.pack(side="right", padx=(4, 0))
-        self.btn_eye = self._make_btn(pin_row, "显示", self._toggle_pin_visibility, font_size=9, padx=6, pady=4)
-        self.btn_eye.pack(side="right")
-        self.lbl_pin = tk.Label(pin_row, bg=INPUT_BG, fg=TEXT)
+        def adjust(event=None):
+            body.rowconfigure(0, minsize=view.winfo_height())
+            view.itemconfigure(content, width=view.winfo_width())
+
+        def resized(event):
+            view.configure(scrollregion=(0, 0, event.width, event.height))
+            if event.height > view.winfo_height():
+                bar.place(in_=view, relx=1, x=p(6), y=0, relheight=1)
+            else:
+                bar.place_forget()
+                view.yview_moveto(0)
+
+        view.bind("<Configure>", adjust)
+        body.bind("<Configure>", resized)
+        self.root.bind("<MouseWheel>", lambda ev: view.yview_scroll(-1 if ev.delta > 0 else 1, "units"))
+        self.root.bind("<Next>", lambda ev: view.yview_scroll(1, "pages"))
+        self.root.bind("<Prior>", lambda ev: view.yview_scroll(-1, "pages"))
+
+        def theme_dialog(event):
+            if isinstance(event.widget, tk.Toplevel) and event.widget.master is self.root:
+                apply_theme(event.widget, self._theme)
+
+        self.root.bind_class("Toplevel", "<Map>", theme_dialog, add="+")
+        self._paint_theme()
+
+    def _build_host_card(self, parent) -> None:
+        p = self._px
+        pad = tk.Frame(parent, bg=CARD)
+        pad.pack(fill="both", expand=True, padx=p(24), pady=p(23))
+        top = self._section(pad, "screen", "本机设备")
+        self.btn_host_toggle = self._action(top, "暂停服务", self._toggle_host, pixels=29, fg="#cedaf1")
+        self.btn_host_toggle.pack(side="right")
+        self.lbl_host_status = self._caption(pad, "●  正在启动…", fg=WARN, anchor="w", width=1)
+        self.lbl_host_status.pack(fill="x", pady=(p(7), p(16)))
+
+        hero = Surface(pad, fill=HERO, radius=12, edge="#354c90", hero=True)
+        hero.pack(fill="x")
+        text = tk.Frame(hero, bg=HERO)
+        text.pack(side="left", padx=p(18), pady=p(14))
+        self._caption(text, "本机设备码", fg="#bacffb").pack(anchor="w")
+        self.lbl_device_id = tk.Label(
+            text,
+            text=format_device_id(self.config.device_id),
+            bg=HERO,
+            fg="white",
+            font=(MONO_FAMILY, 24, "bold"),
+            padx=0,
+            pady=0,
+            bd=0,
+        )
+        self.lbl_device_id.pack(anchor="w", pady=(p(2), p(9)))
+        tools = tk.Frame(text, bg=HERO)
+        tools.pack(anchor="w")
+        self._action(
+            tools,
+            "复制设备码",
+            self._copy_device_id,
+            symbol="copy",
+            fill="#334d89",
+            fg="white",
+            hover="#4462a2",
+            pixels=29,
+            padx=9,
+        ).pack(side="left")
+        self._action(
+            tools,
+            "扫码",
+            self._open_qr_dialog,
+            symbol="qr",
+            fill=HERO,
+            hover="#334d89",
+            fg="#cee1ff",
+            pixels=29,
+            padx=7,
+        ).pack(side="left", padx=(p(4), 0))
+
+        line = tk.Frame(pad, bg=CARD)
+        line.pack(fill="x", pady=(p(15), p(2)))
+        self._caption(line, "本机授权码", fg=TEXT, bold=True, size=10).pack(side="left")
+        self.btn_copy_token = self._action(
+            line, "复制完整令牌", self._copy_full_token, fill=CARD, fg=ACCENT, symbol="copy", pixels=27, padx=4
+        )
+        self.btn_copy_token.pack(side="right")
+        pin_row = tk.Frame(pad, bg=CARD)
+        pin_row.pack(fill="x")
+        for key, title, callback in (
+            ("custom", "自定义", self._set_custom_pin),
+            ("refresh", "刷新", self._refresh_pin),
+            ("eye", "显示", self._toggle_pin_visibility),
+        ):
+            btn = self._action(pin_row, title, callback, fg="#c9d6ea", pixels=28, padx=8)
+            setattr(self, "btn_" + key, btn)
+            btn.pack(side="right", padx=(p(5), 0))
+        self.lbl_pin = tk.Label(pin_row, bg=CARD, fg=TEXT, bd=0, anchor="w", height=1)
         self.lbl_pin.pack(side="left")
         self._render_pin()
-
-        # One-click Copy Token CTA
-        self.btn_copy_token = self._make_btn(
-            pad,
-            "📋 复制完整连接令牌",
-            self._copy_full_token,
-            bg=ACCENT_DARK,
-            hover=ACCENT,
-            font_size=10,
-            bold=True,
-            pady=9,
-        )
-        self.btn_copy_token.pack(fill="x", pady=(0, 12))
-
-        access = tk.Frame(pad, bg=CARD)
-        access.pack(fill="x", pady=(0, 8))
+        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x", pady=(p(17), p(14)))
+        security = tk.Frame(pad, bg=CARD)
+        security.pack(fill="x")
+        icon(security, "shield", size=17).pack(side="left", padx=(0, p(6)))
+        self._caption(security, "访问权限", fg=TEXT, bold=True, size=10).pack(side="left")
         self.var_unattended = tk.BooleanVar(value=False)
         self.chk_unattended = tk.Checkbutton(
-            access, variable=self.var_unattended, command=self._on_unattended_toggle,
-            bg=CARD, fg="#cbd5e1", selectcolor=INPUT_BG, activebackground=CARD,
-            activeforeground=TEXT, font=(FONT_FAMILY, 9), anchor="w",
+            security,
+            variable=self.var_unattended,
+            command=self._on_unattended_toggle,
+            bg=CARD,
+            fg="#c5d4eb",
+            selectcolor=INPUT_BG,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=(FONT_FAMILY, 9),
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
         )
-        self.chk_unattended.pack(side="left")
-        self.btn_trust = self._make_btn(access, "长期授权", self._show_trust_list, font_size=9, padx=7, pady=4)
-        self.btn_trust.pack(side="right")
-        self.btn_password = self._make_btn(access, "设置连接密码", self._set_password, font_size=9, padx=7, pady=4)
-        self.btn_password.pack(side="right", padx=5)
+        self.chk_unattended.pack(side="right")
+        access = tk.Frame(pad, bg=CARD)
+        access.pack(fill="x", pady=(p(11), p(17)))
+        access.columnconfigure((0, 1), weight=1, uniform="access")
+        self.btn_password = self._action(access, "设置连接密码", self._set_password, pixels=34)
+        self.btn_password.grid(row=0, column=0, padx=(0, p(4)), sticky="ew")
+        self.btn_trust = self._action(access, "长期授权", self._show_trust_list, pixels=34)
+        self.btn_trust.grid(row=0, column=1, padx=(p(4), 0), sticky="ew")
         self._sync_access()
-
-        # Default Quality Quick Presets
-        tk.Label(pad, text="默认输出画质（连接后也可在画面内实时无上限调节）", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(2, 6))
+        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
+        quality = tk.Frame(pad, bg=CARD)
+        quality.pack(fill="x", pady=(p(16), p(11)))
+        self._caption(quality, "默认画质", fg=TEXT, bold=True, size=10).pack(side="left")
+        self.lbl_preset = self._caption(quality, "")
+        self.lbl_preset.pack(side="right")
         qrow = tk.Frame(pad, bg=CARD)
-        qrow.pack(fill="x", pady=(0, 12))
-        qrow.columnconfigure((0, 1, 2), weight=1)
-        self._make_btn(qrow, "⚡ 2K电竞\n60fps·18M", lambda: self.host.apply_video_preset("game"), font_size=9, pady=6).grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        self._make_btn(qrow, "💎 原画极清\nHEVC·35M", lambda: self.host.apply_video_preset("ultra"), font_size=9, pady=6).grid(row=0, column=1, sticky="ew", padx=3)
-        self._make_btn(qrow, "📱 外网省流\nHEVC·8M", lambda: self.host.apply_video_preset("wan"), font_size=9, pady=6).grid(row=0, column=2, sticky="ew", padx=(5, 0))
+        qrow.pack(fill="x")
+        qrow.columnconfigure((0, 1, 2), weight=1, uniform="presets")
+        self._presets = {}
+        for i, (name, title) in enumerate(
+            (("game", "流畅游戏\n18 Mbps"), ("ultra", "原画超清\n35 Mbps"), ("wan", "节省流量\n8 Mbps"))
+        ):
+            btn = self._action(
+                qrow, title, lambda key=name: self.host.apply_video_preset(key), pixels=54, padx=3, fg="#cedaf1"
+            )
+            self._presets[name] = btn
+            btn.grid(row=0, column=i, padx=(p(4) if i else 0, p(4) if i < 2 else 0), sticky="ew")
+        self._sync_quality()
 
-        # Mobile QR Button
-        self._make_btn(pad, "📱 查看手机扫码直连二维码 / 局域网地址", self._open_qr_dialog, font_size=9, pady=7).pack(fill="x", side="bottom")
+    def _sync_quality(self) -> None:
+        vc = self.config.video
+        self.lbl_preset.configure(text=f"{vc.codec.upper()}  ·  {vc.fps} FPS  ·  {vc.bitrate_mbps} Mbps")
+        selected = {("h264", 18): "game", ("hevc", 35): "ultra", ("hevc", 8): "wan"}.get(
+            (vc.codec, vc.bitrate_mbps)
+        )
+        for name, btn in self._presets.items():
+            btn.style(
+                fill="#283b70" if name == selected else CARD_ALT, fg=ACCENT if name == selected else "#cedaf1"
+            )
 
-    def _build_client_card(self, parent: tk.Frame) -> None:
+    def _entry(self, parent, var, *, secret=False):
+        p = self._px
+        wrap = Surface(parent, fill=INPUT_BG, radius=8)
+        wrap.pack(fill="x")
+        edit = tk.Entry(
+            wrap,
+            textvariable=var,
+            show="•" if secret else "",
+            bg=INPUT_BG,
+            fg=TEXT,
+            insertbackground=ACCENT,
+            selectbackground=PRIMARY,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(MONO_FAMILY, 14),
+            width=1,
+            exportselection=False,
+        )
+        edit.pack(fill="x", padx=p(14), pady=p(11))
+
+        def focus(on):
+            wrap._edge = PRIMARY_HOVER if on else BORDER
+            wrap._draw()
+
+        edit.bind("<FocusIn>", lambda _: focus(True))
+        edit.bind("<FocusOut>", lambda _: focus(False))
+        wrap.bind("<Button-1>", lambda _: edit.focus_set())
+        return edit
+
+    def _build_client_card(self, parent) -> None:
+        p = self._px
         pad = tk.Frame(parent, bg=CARD)
-        pad.pack(fill="both", expand=True, padx=22, pady=20)
-
-        tk.Label(pad, text="🚀 远程控制其他电脑", bg=CARD, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
-        tk.Label(pad, text="输入对方设备码，选择授权码或无人值守连接密码", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 14))
-
-        # Target Device ID / Token
-        r1 = tk.Frame(pad, bg=CARD)
-        r1.pack(fill="x")
-        tk.Label(r1, text="对方设备码 / 粘贴完整令牌", bg=CARD, fg="#cbd5e1", font=(FONT_FAMILY, 9)).pack(side="left")
-        self._make_btn(r1, "📋 粘贴令牌", self._paste_token, font_size=8, padx=8, pady=2).pack(side="right")
-
+        pad.pack(fill="both", expand=True, padx=p(24), pady=p(23))
+        self._section(pad, "link", "连接远程设备")
+        self._caption(pad, "使用对方的设备码或完整令牌发起连接").pack(anchor="w", pady=(p(9), p(15)))
+        row = tk.Frame(pad, bg=CARD)
+        row.pack(fill="x", pady=(0, p(6)))
+        self._caption(row, "对方设备码", size=10, bold=True, fg=TEXT).pack(side="left")
+        self._action(
+            row, "粘贴令牌", self._paste_token, fill=CARD, fg=ACCENT, symbol="paste", pixels=26, padx=4
+        ).pack(side="right")
         self.var_target_id = tk.StringVar()
-        self.entry_target_id = tk.Entry(
-            pad,
-            textvariable=self.var_target_id,
-            bg=INPUT_BG,
-            fg=TEXT,
-            insertbackground=ACCENT,
-            relief="flat",
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            highlightthickness=1,
-            font=(MONO_FAMILY, 14),
-        )
-        self.entry_target_id.pack(fill="x", ipady=8, pady=(5, 12))
+        self.entry_target_id = self._entry(pad, self.var_target_id)
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
-
-        # Target Auth Code
-        methods = tk.Frame(pad, bg=CARD)
-        methods.pack(fill="x")
+        self.var_target_id.trace_add("write", self._target_changed)
+        methods = Surface(pad, fill=INPUT_BG, radius=9, edge=None)
+        methods.pack(fill="x", pady=(p(16), p(9)))
+        methods.columnconfigure((0, 1), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
-        for method, name in (("code", "授权码"), ("password", "连接密码（无人值守）")):
-            tk.Radiobutton(
-                methods, text=name, variable=self.var_method, value=method,
-                command=self._change_login_method, bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
-                activebackground=CARD, activeforeground=TEXT, font=(FONT_FAMILY, 9), padx=4,
-            ).pack(side="left")
+        self._methods = {}
+        for i, (key, label) in enumerate((("code", "授权码"), ("password", "连接密码 · 无人值守"))):
+            btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=5)
+            btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
+            self._methods[key] = btn
         self.var_target_pin = tk.StringVar()
-        self.entry_target_pin = tk.Entry(
-            pad,
-            textvariable=self.var_target_pin,
-            show="•",
-            bg=INPUT_BG,
-            fg=TEXT,
-            insertbackground=ACCENT,
-            relief="flat",
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            highlightthickness=1,
-            font=(MONO_FAMILY, 14),
-        )
-        self.entry_target_pin.pack(fill="x", ipady=8, pady=(5, 10))
+        self.entry_target_pin = self._entry(pad, self.var_target_pin, secret=True)
         self.entry_target_pin.bind("<Return>", lambda _e: self._on_connect_click())
-
-        # Remember device checkbox
         self.var_remember = tk.BooleanVar(value=False)
         self.chk_remember = tk.Checkbutton(
             pad,
-            text="在本机保存对方授权码（仅限私人电脑）",
             variable=self.var_remember,
             bg=CARD,
             fg=MUTED,
@@ -612,59 +735,44 @@ class PureViewGUI:
             activebackground=CARD,
             activeforeground=TEXT,
             font=(FONT_FAMILY, 9),
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
         )
-        self.chk_remember.pack(anchor="w", pady=(0, 12))
-
-        # Main Connect CTA + Reopen button
-        btn_bar = tk.Frame(pad, bg=CARD)
-        btn_bar.pack(fill="x", pady=(0, 10))
-        self.btn_connect = self._make_btn(
-            btn_bar,
-            "🚀 连接远程电脑（原生窗口 · 2K原画）",
-            self._on_connect_click,
-            bg=PRIMARY,
-            hover=PRIMARY_HOVER,
-            font_size=11,
-            bold=True,
-            pady=10,
-        )
-        self.btn_connect.pack(side="left", fill="x", expand=True)
-        self.btn_reopen = self._make_btn(btn_bar, "🖥️ 打开窗口", self._reopen_client_window, font_size=9, padx=10, pady=10)
-
-        # Live Client Connection Status Box
-        st_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
-        st_box.pack(fill="x", pady=(0, 14))
-        self.lbl_client_status = tk.Label(
-            st_box,
-            text="○ 直连优先 · 局域网或跨网 P2P 不可用时自动尝试中继",
-            bg=INPUT_BG,
-            fg=MUTED,
-            font=(FONT_FAMILY, 9),
-            anchor="w",
-            justify="left",
-            wraplength=370,
-            padx=12,
-            pady=9,
-        )
-        self.lbl_client_status.pack(fill="x")
-
-        # Recent Devices List
-        tk.Label(pad, text="最近连接过的电脑（单击填入，双击直接连接）", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(0, 6))
-        self.lst_recent = tk.Listbox(
+        self.chk_remember.pack(anchor="w", pady=(p(11), p(16)))
+        self._change_login_method()
+        self.btn_connect = self._action(
             pad,
-            bg=INPUT_BG,
-            fg=TEXT,
-            selectbackground="#1e3a5f",
-            selectforeground="#ffffff",
-            relief="flat",
-            highlightbackground=BORDER,
-            highlightthickness=1,
-            font=(FONT_FAMILY, 9),
-            activestyle="none",
+            "连接电脑",
+            self._on_connect_click,
+            fill=PRIMARY,
+            fg="white",
+            hover=PRIMARY_HOVER,
+            size=11,
+            bold=True,
+            pixels=46,
+            symbol="arrow",
         )
-        self.lst_recent.pack(fill="both", expand=True)
-        self.lst_recent.bind("<<ListboxSelect>>", self._on_recent_select)
-        self.lst_recent.bind("<Double-Button-1>", self._on_recent_double_click)
+        self.btn_connect.pack(fill="x")
+        self.lbl_client_status = self._caption(
+            pad, "优先直连  ·  无法直连时自动选择中继", anchor="w", justify="left", wraplength=p(381)
+        )
+        self.lbl_client_status.pack(fill="x", pady=(p(10), p(17)))
+        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
+        history = tk.Frame(pad, bg=CARD)
+        history.pack(fill="x", pady=(p(15), p(9)))
+        icon(history, "history", size=17).pack(side="left", padx=(0, p(6)))
+        self._caption(history, "最近连接", fg=TEXT, bold=True, size=10).pack(side="left")
+        self._prev = self._action(
+            history, "上一页", lambda: self._page(-1), fill=CARD, fg=ACCENT, pixels=25, padx=6
+        )
+        self._next = self._action(
+            history, "下一页", lambda: self._page(1), fill=CARD, fg=ACCENT, pixels=25, padx=6
+        )
+        self._recent_hint = self._caption(history, "双击设备即可重连")
+        self._recent_hint.pack(side="right")
+        self._recent_box = tk.Frame(pad, bg=CARD)
+        self._recent_box.pack(fill="both", expand=True)
         self._refresh_recent_list()
 
     # ---------------- Background / Callback Bridges ----------------
@@ -681,15 +789,17 @@ class PureViewGUI:
 
     def _log_from_thread(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        self.root.after(0, lambda: self.lbl_log.configure(text=f"[{ts}] {msg}"))
+        self.root.after(0, lambda: self.lbl_log.configure(text=f"{ts}    {msg}"))
+        if msg.startswith("默认原画画质"):
+            self.root.after(0, self._sync_quality)
 
     def _host_state_from_thread(self, state: str, msg: str) -> None:
         color_map = {"online": SUCCESS, "starting": WARN, "warn": WARN, "error": DANGER, "offline": MUTED}
         color = color_map.get(state, MUTED)
 
         def _update() -> None:
-            self.lbl_host_status.configure(text=f"● {msg}", fg=color)
-            self.btn_host_toggle.configure(text="暂停服务" if self.host.running else "启动服务")
+            self.lbl_host_status.configure(text=f"● {msg}", fg=themed(self.root, color))
+            self.btn_host_toggle.style(text="暂停服务" if self.host.running else "启动服务")
 
         self.root.after(0, _update)
 
@@ -792,15 +902,15 @@ class PureViewGUI:
     def _copy_full_token(self) -> None:
         tok = make_connect_token(self.config.device_id, self.config.pin)
         self._copy_to_clipboard(tok, "已复制完整连接令牌，请通过私密渠道传递")
-        self.btn_copy_token.configure(text="✅ 已复制连接令牌")
-        self.root.after(2000, lambda: self.btn_copy_token.configure(text="📋 复制完整连接令牌"))
+        self.btn_copy_token.style(text="已复制令牌")
+        self.root.after(2000, lambda: self.btn_copy_token.style(text="复制完整令牌"))
 
     def _render_pin(self) -> None:
         pin = self.config.pin
         size = 19 if len(pin) <= 8 else 13 if len(pin) <= 16 else 10
         self.lbl_pin.configure(text=pin if self.show_pin else "•" * min(8, len(pin)),
                                font=(MONO_FAMILY, size, "bold"))
-        self.btn_eye.configure(text="隐藏" if self.show_pin else "显示")
+        self.btn_eye.style(text="隐藏" if self.show_pin else "显示")
 
     def _toggle_pin_visibility(self) -> None:
         self.show_pin = not self.show_pin
@@ -811,10 +921,10 @@ class PureViewGUI:
         password = self.config.password_active
         self.var_unattended.set(password or legacy)
         self.chk_unattended.configure(text="随机码直连" if legacy else "无人值守")
-        self.btn_password.configure(text="更改连接密码" if password else "设置连接密码")
-        self.btn_trust.configure(text=f"长期授权 ({len(self.config.trusted_devices)})")
+        self.btn_password.style(text="更改连接密码" if password else "设置连接密码")
+        self.btn_trust.style(text=f"长期授权 ({len(self.config.trusted_devices)})")
         for button in (self.btn_refresh, self.btn_custom):
-            button.configure(state="disabled" if password else "normal")
+            button.style(enabled=not password)
 
     def _show_trust_list(self) -> None:
         dlg = tk.Toplevel(self.root, bg=CARD)
@@ -908,10 +1018,10 @@ class PureViewGUI:
         def save():
             first, second = (e.get() for e in inputs)
             if not _strong_password(first):
-                hint.configure(fg=WARN, text="请使用 12 至 128 位、至少两类且五种不同字符，首尾不能有空格。")
+                hint.configure(fg=themed(self.root,WARN), text="请使用 12 至 128 位、至少两类且五种不同字符，首尾不能有空格。")
                 return
             if first != second:
-                hint.configure(fg=WARN, text="两次密码不一致，请重新输入。")
+                hint.configure(fg=themed(self.root,WARN), text="两次密码不一致，请重新输入。")
                 return
             dlg.destroy()
             self._request_access_change(True, password=first)
@@ -946,7 +1056,10 @@ class PureViewGUI:
         controls = (self.chk_unattended, self.btn_custom, self.btn_refresh, self.btn_copy_token,
                     self.btn_eye, self.btn_trust, self.btn_password)
         for control in controls:
-            control.configure(state="disabled")
+            if isinstance(control, Action):
+                control.style(enabled=False)
+            else:
+                control.configure(state="disabled")
         self.show_pin = False
         self._render_pin()
         self._log_from_thread("正在更新本机连接权限…")
@@ -960,7 +1073,10 @@ class PureViewGUI:
                 return
             self._changing_access = False
             for control in controls:
-                control.configure(state="normal")
+                if isinstance(control, Action):
+                    control.style(enabled=True)
+                else:
+                    control.configure(state="normal")
             self._sync_access()
             self._render_pin()
             try:
@@ -980,26 +1096,43 @@ class PureViewGUI:
         self.root.after(80, finish)
 
     # ---------------- Client Actions ----------------
+    def _select_method(self, mode):
+        if mode != self.var_method.get():
+            self.var_method.set(mode)
+            self._change_login_method()
+
     def _change_login_method(self) -> None:
-        use_password = self.var_method.get() == "password"
+        self._saved_selection = None
         self.var_target_pin.set("")
         self.var_remember.set(False)
-        self.chk_remember.configure(
-            state="disabled" if use_password else "normal",
-            text="连接密码不会保存在本机" if use_password else "在本机保存对方授权码（仅限私人电脑）",
-        )
+        for key, btn in self._methods.items():
+            selected = key == self.var_method.get()
+            btn.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
+        self._target_changed()
+
+    def _target_changed(self, *_):
+        raw = self.var_target_id.get().strip()
+        if self._saved_selection and self._saved_selection != (normalize_device_id(raw), self.var_method.get()):
+            # A recalled credential must never follow an edited ID or pasted endpoint.
+            self._saved_selection = None
+            self.var_target_pin.set("")
+            self.var_remember.set(False)
+        if "." in raw or ":" in raw:
+            self.var_remember.set(False)
+            self.chk_remember.configure(state="disabled", text="使用设备码连接时可加密保存凭据")
+        else:
+            what = "密码" if self.var_method.get() == "password" else "授权码"
+            self.chk_remember.configure(state="normal", text=f"在这台电脑上记住{what}（仅限私人电脑）")
 
     def _try_parse_token_into_fields(self, raw: str) -> bool:
         parsed = parse_connect_token(raw)
-        if parsed:
-            did, code = parsed
-            if self.var_method.get() != "code":
-                self.var_method.set("code")
-                self._change_login_method()
-            self.var_target_id.set(format_device_id(did))
-            self.var_target_pin.set(code)
-            return True
-        return False
+        if not parsed:
+            return False
+        did, code = parsed
+        self._select_method("code")
+        self.var_target_id.set(format_device_id(did))
+        self.var_target_pin.set(code)
+        return True
 
     def _on_target_input_change(self, _event=None) -> None:
         val = self.var_target_id.get()
@@ -1009,81 +1142,193 @@ class PureViewGUI:
     def _paste_token(self) -> None:
         try:
             clip = self.root.clipboard_get().strip()
-        except Exception:
+        except tk.TclError:
             self._log_from_thread("剪贴板为空")
             return
         if self._try_parse_token_into_fields(clip):
-            self._log_from_thread("已自动识别并填入对方设备码和授权码！")
+            self._log_from_thread("已填入设备码和授权码")
         else:
             self.var_target_id.set(clip)
 
+    def _page(self, step: int):
+        self._recent_page += step
+        self._refresh_recent_list()
+
     def _refresh_recent_list(self) -> None:
-        self.lst_recent.delete(0, tk.END)
-        for item in self.config.recent_devices:
-            did = format_device_id(item.get("device_id", ""))
-            has_pin = ("使用连接密码" if item.get("method") == "password" else
-                       "已存授权码" if item.get("auth_code") else "需手输授权码")
-            self.lst_recent.insert(tk.END, f"  🖥️  {did}   ({has_pin})")
+        p = self._px
+        for row in self._recent_box.winfo_children():
+            row.destroy()
+        devices = self.config.recent_devices
+        last = max(0, (len(devices) - 1) // 2)
+        self._recent_page = max(0, min(last, self._recent_page))
+        start = self._recent_page * 2
+        if last:
+            self._recent_hint.pack_forget()
+            self._next.pack(side="right")
+            self._prev.pack(side="right")
+            self._prev.style(enabled=start > 0)
+            self._next.style(enabled=self._recent_page < last)
+        else:
+            self._prev.pack_forget()
+            self._next.pack_forget()
+            self._recent_hint.configure(text="双击设备即可重连" if devices else "")
+            self._recent_hint.pack(side="right")
+        if not devices:
+            empty = Surface(self._recent_box, fill=INPUT_BG, radius=9, edge=None)
+            empty.pack(fill="x")
+            self._caption(empty, "连接成功后，设备会显示在这里").pack(pady=p(21))
+        for item in devices[start : start + 2]:
+            row = Surface(self._recent_box, fill="#19253a", radius=9, edge=None)
+            row.pack(fill="x", pady=(0, p(5)))
+            connect = lambda entry=item: self._on_recent_select(entry, connect=True)
+            self._action(
+                row,
+                "",
+                lambda entry=item: self._remove_recent(entry),
+                symbol="trash",
+                fill=row["bg"],
+                fg=MUTED,
+                pixels=30,
+                padx=7,
+            ).pack(side="right", padx=(0, p(7)))
+            self._action(row, "连接", connect, fill=row["bg"], fg=ACCENT, pixels=30, padx=8).pack(side="right")
+            pc = icon(row, "screen", size=17)
+            pc.pack(side="left", padx=(p(13), p(9)), pady=p(13))
+            did, method = item["device_id"], item["method"]
+            label = tk.Label(
+                row,
+                text=format_device_id(did),
+                font=(MONO_FAMILY, 11, "bold"),
+                bg=row["bg"],
+                fg=TEXT,
+                padx=0,
+                bd=0,
+            )
+            label.pack(side="left")
+            kind = "密码" if method == "password" else "授权码"
+            note = self._caption(row, ("已存" if item.get("protected_credential") else "需输入") + kind, size=8)
+            note.pack(side="left", padx=p(11))
+            for part in (row, pc, label, note):
+                part.configure(cursor="hand2")
+                part.bind("<Button-1>", lambda ev, entry=item: self._on_recent_select(entry))
+                part.bind("<Double-Button-1>", lambda ev, callback=connect: callback())
 
-    def _on_recent_select(self, _event=None) -> None:
-        sel = self.lst_recent.curselection()
-        if not sel:
+        if self._theme == "light":
+            apply_theme(self._recent_box, self._theme)
+
+    def _on_recent_select(self, item: dict, *, connect=False) -> None:
+        if self.client_tunnel is not None:
+            self._log_from_thread("请先断开当前连接")
             return
-        item = self.config.recent_devices[sel[0]]
-        self.var_method.set("password" if item.get("method") == "password" else "code")
+        did, method = item["device_id"], item["method"]
+        self.var_method.set(method)
         self._change_login_method()
-        self.var_remember.set(bool(item.get("auth_code")))
-        self.var_target_id.set(format_device_id(item.get("device_id", "")))
-        self.var_target_pin.set(item.get("auth_code", ""))
-
-    def _on_recent_double_click(self, _event=None) -> None:
-        self._on_recent_select()
-        if self.var_target_id.get().strip() and self.var_target_pin.get().strip():
+        self.var_target_id.set(format_device_id(did))
+        credential = self.config.recall_device(did, method)
+        if not credential:
+            kind = "连接密码" if method == "password" else "授权码"
+            self.lbl_client_status.configure(
+                text=f"请重新输入{kind}，勾选记住后可直接重连", fg=themed(self.root, WARN)
+            )
+            self.entry_target_pin.focus_set()
+            return
+        self._saved_selection = (did, method)
+        self.var_target_pin.set(credential)
+        self.var_remember.set(True)
+        self.lbl_client_status.configure(text="已载入本机加密保存的凭据", fg=themed(self.root, SUCCESS))
+        if connect:
             self._on_connect_click()
+
+    def _remove_recent(self, item):
+        did = item["device_id"]
+        if self._pending_history and self._pending_history[0] == did:
+            self._log_from_thread("该设备正在连接，请稍后再移除")
+            return
+        if not messagebox.askyesno(
+            "移除设备",
+            f"移除 {format_device_id(did)} 的连接记录和本机保存的凭据？",
+            parent=self.root,
+            default="no",
+        ):
+            return
+        if normalize_device_id(self.var_target_id.get()) == did:
+            self._saved_selection = None
+            self.var_target_pin.set("")
+            self.var_remember.set(False)
+            self.var_target_id.set("")
+        self._write_history(did, remove=True)
+
+    def _write_history(self, did, method="code", secret="", *, remove=False) -> None:
+        future = self.host.update_history(did, method, secret, remove=remove)
+        self._history_jobs.add(future)
+
+        def finish():
+            if self._exiting:
+                return
+            if not future.done():
+                self.root.after(60, finish)
+                return
+            self._history_jobs.discard(future)
+            try:
+                saved = future.result()
+            except Exception:
+                messagebox.showwarning(
+                    "连接记录未更新", "无法写入本机配置。原有记录和已保存的凭据仍保留。", parent=self.root
+                )
+                return
+            if not remove:
+                self._recent_page = 0
+                if not saved:
+                    self._log_from_thread("Windows 加密不可用，仅记录设备码。下次请重新输入凭据。")
+            else:
+                self._log_from_thread("已移除设备及其保存的凭据")
+            self._refresh_recent_list()
+
+        self.root.after(60, finish)
 
     def _on_connect_click(self) -> None:
         if self.client_tunnel is not None:
             self._disconnect_client()
             return
 
-        raw_id = self.var_target_id.get().strip()
-        self._try_parse_token_into_fields(raw_id)
-        raw_after = self.var_target_id.get().strip()
-        is_direct_addr = ("." in raw_after or ":" in raw_after) and " " not in raw_after
-        did = raw_after if is_direct_addr else normalize_device_id(raw_after)
-        use_password = self.var_method.get() == "password"
+        self._try_parse_token_into_fields(self.var_target_id.get().strip())
+        raw = self.var_target_id.get().strip()
+        is_direct_addr = ("." in raw or ":" in raw) and " " not in raw
+        did = raw if is_direct_addr else normalize_device_id(raw)
+        method = self.var_method.get()
+        use_password = method == "password"
         code = self.var_target_pin.get() if use_password else self.var_target_pin.get().strip()
 
-        if len(did) < 4:
-            messagebox.showwarning("请输入设备码", "请输入有效的对方设备码 / IP地址，或直接粘贴对方完整连接令牌。", parent=self.root)
+        if len(did) < 4 or (not is_direct_addr and not device_history.device_id(raw)):
+            messagebox.showwarning(
+                "请输入设备码", "请输入对方设备码、IP 地址，或粘贴完整连接令牌。", parent=self.root
+            )
             return
         if not is_direct_addr and did == self.config.device_id:
-            messagebox.showwarning("设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root)
+            messagebox.showwarning(
+                "设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root
+            )
             return
         if use_password and not _strong_password(code):
-            messagebox.showwarning("连接密码", "请输入在被控端设置的连接密码，或改选「授权码」。", parent=self.root)
+            messagebox.showwarning(
+                "连接密码", "请输入在被控端设置的连接密码，或改选「授权码」。", parent=self.root
+            )
             return
         if len(code) < 4:
             messagebox.showwarning("请输入授权码", "请输入对方软件显示的连接授权码。", parent=self.root)
             return
+        if self._saved_selection and (is_direct_addr or self._saved_selection != (did, method)):
+            self._change_login_method()
+            return
 
-        if not is_direct_addr:
-            if use_password:
-                self.config.remember_device(did, "")
-                self.config.recent_devices[0]["method"] = "password"
-            elif self.var_remember.get():
-                self.config.remember_device(did, code)
-            else:
-                self.config.remember_device(did, "")
-            self.host.save_settings()
-            self._refresh_recent_list()
-
-        self._style_btn(self.btn_connect, "⏹ 取消 / 断开连接", DANGER, "#dc2626")
+        self._pending_history = (
+            None if is_direct_addr else (did, method, code if self.var_remember.get() else "")
+        )
         client = EasyTierClientTunnel(
             device_id=did,
             auth_code=code,
             password_mode=use_password,
-            peers=self.config.easytier.peers,
+            peers=self.config.easytier.active_peers,
             dual_stack=self.config.easytier.dual_stack,
             remote_ip=self.config.easytier.target_ip,
             remote_port=self.config.port,
@@ -1092,39 +1337,45 @@ class PureViewGUI:
             on_status=lambda state, msg: self._client_status_from_thread(state, msg, client),
         )
         self.client_tunnel = client
-        if use_password:
-            self.var_target_pin.set("")
-        self.client_tunnel.start(auto_open_window=True)
+        self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
+        self.var_target_pin.set("")
+        self._saved_selection = None
+        self.var_remember.set(False)
+        client.start(auto_open_window=True)
+
+    def _reset_client(self) -> None:
+        self._pending_history = None
+        self.client_tunnel = None
+        self.btn_connect.style(text="连接电脑", fill=PRIMARY, hover=PRIMARY_HOVER, symbol="arrow")
 
     def _disconnect_client(self) -> None:
-        client, self.client_tunnel = self.client_tunnel, None
-        if client is not None:
-            client.cancel()
-        self.btn_reopen.pack_forget()
-        self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
-        self.lbl_client_status.configure(text="○ 已断开远程连接", fg=MUTED)
-        self._log_from_thread("已断开远程控制隧道")
-
-    def _reopen_client_window(self) -> None:
-        if self.client_tunnel and self.client_tunnel.connected:
-            self.client_tunnel.open_window()
+        if self.client_tunnel is not None:
+            self.client_tunnel.cancel()
+        self._reset_client()
+        self.lbl_client_status.configure(text="已断开远程连接", fg=themed(self.root, MUTED))
+        self._log_from_thread("已断开远程连接")
 
     def _client_status_from_thread(self, state: str, msg: str, source: EasyTierClientTunnel) -> None:
-        color_map = {"connecting": WARN, "connected": SUCCESS, "error": DANGER, "stopped": MUTED}
-        color = color_map.get(state, MUTED)
+        colors = {
+            "connecting": WARN,
+            "connected": ACCENT,
+            "authenticated": SUCCESS,
+            "error": DANGER,
+            "stopped": MUTED,
+        }
 
         def _update() -> None:
             if self._exiting or self.client_tunnel is not source:
                 return
-            self.lbl_client_status.configure(text=f"● {msg}", fg=color)
+            self.lbl_client_status.configure(text=msg, fg=themed(self.root, colors.get(state, MUTED)))
             self._log_from_thread(msg)
-            if state == "connected":
-                if not self.btn_reopen.winfo_ismapped():
-                    self.btn_reopen.pack(side="right", padx=(8, 0))
+            if state == "authenticated":
+                self.btn_connect.style(text="断开连接", fill=DANGER, hover="#e05868", symbol="stop")
+                pending, self._pending_history = self._pending_history, None
+                if pending:
+                    self._write_history(*pending)
             elif state in ("error", "stopped"):
-                self.btn_reopen.pack_forget()
-                self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
-                self.client_tunnel = None
+                self._reset_client()
 
         self.root.after(0, _update)
 
@@ -1205,48 +1456,150 @@ class PureViewGUI:
         ).pack(fill="x", padx=22, pady=(10, 0))
 
     def _open_node_settings(self) -> None:
-        dlg = tk.Toplevel(self.root)
+        dlg = tk.Toplevel(self.root, bg=BG)
         dlg.transient(self.root)
-        dlg.title("EasyTier 中继/打洞节点设置")
-        dlg.configure(bg=BG)
+        dlg.title("节点设置")
         dlg.resizable(False, False)
-        _apply_windows_dark_titlebar(dlg)
+        current = self.config.easytier
+        p = self._px
+        body = tk.Frame(dlg, bg=BG)
+        body.pack(fill="both", expand=True, padx=p(22), pady=p(20))
+        self._section(body, "tune", "节点与线路")
+        self._caption(
+            body,
+            "两端请设置相同的节点。优先使用局域网或 P2P 直连。",
+        ).pack(anchor="w", pady=(p(8), p(12)))
+        dual_stack = tk.BooleanVar(value=current.dual_stack)
+        shanghai = tk.BooleanVar(value=current.shanghai_relay)
 
-        tk.Label(dlg, text="EasyTier 公网打洞节点（多个节点用逗号分隔，支持填自建节点）", bg=BG, fg=TEXT, font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=20, pady=(18, 6))
-        var_peers = tk.StringVar(value=", ".join(self.config.easytier.peers))
-        tk.Entry(dlg, textvariable=var_peers, bg=INPUT_BG, fg=TEXT, insertbackground=ACCENT, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=(MONO_FAMILY, 10)).pack(fill="x", padx=20, ipady=7)
+        def option(label, variable, key):
+            tk.Checkbutton(
+                body,
+                text=label,
+                name=key,
+                variable=variable,
+                bg=BG,
+                fg=TEXT,
+                selectcolor=INPUT_BG,
+                activebackground=BG,
+                activeforeground=TEXT,
+                font=(FONT_FAMILY, 10, "bold"),
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2",
+            ).pack(anchor="w")
 
-        dual_stack = tk.BooleanVar(value=self.config.easytier.dual_stack)
-        tk.Checkbutton(
-            dlg, text="扩展直连（IPv4 / IPv6）", variable=dual_stack, bg=BG, fg=TEXT,
-            selectcolor=INPUT_BG, activebackground=BG, activeforeground=TEXT, font=(FONT_FAMILY, 10),
-        ).pack(anchor="w", padx=16, pady=(12, 4))
-        tk.Label(
-            dlg, text="开启后，内置 EasyTier 可在多个网卡上尝试私有组网直连。\n"
-            "检测到代理 TUN 时沿用原网卡。直连失败仍可使用中继。\n"
-            "若中继延迟一直偏高，两端可改用同一台就近、可信的高速中继。\n"
-            "更改设置会重启本机组网服务，控制端下次连接时生效。",
-            bg=BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left",
-        ).pack(anchor="w", padx=20, pady=(0, 14))
+        option("扩展直连（IPv4 / IPv6）", dual_stack, "dual_stack")
+        self._caption(body, "允许私有组网在多个网卡上尝试直连。检测到代理 TUN 时沿用原策略。").pack(
+            anchor="w", pady=(p(4), p(14))
+        )
+        header = tk.Frame(body, bg=BG)
+        header.pack(fill="x", pady=(0, p(6)))
+        self._caption(header, "中继与发现节点", fg=TEXT, bold=True, size=10).pack(side="left")
+        self._caption(header, "每行一个地址，也可用逗号分隔").pack(side="right")
+        editor = tk.Text(
+            body,
+            name="peers",
+            width=55,
+            height=4,
+            wrap="none",
+            undo=True,
+            bg=INPUT_BG,
+            fg=TEXT,
+            insertbackground=ACCENT,
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+            highlightthickness=1,
+            bd=0,
+            font=(MONO_FAMILY, 10),
+            padx=p(10),
+            pady=p(8),
+        )
+        editor.pack(fill="x")
+        editor.insert("1.0", "\n".join(current.peers))
+        state = self._caption(body, "", fg=ACCENT)
+        state.pack(anchor="w", pady=(p(7), p(14)))
+        option("增加上海电信公共中继（试用）", shanghai, "shanghai")
+        self._caption(
+            body,
+            f"{SHANGHAI_RELAY}  ·  运营方未公布带宽，延迟可能波动。\n"
+            "勾选后会连接该第三方节点。请在两台电脑上同时启用。",
+            justify="left",
+        ).pack(anchor="w", pady=(p(4), p(15)))
+        self._caption(body, "更改后本机组网服务会重启，控制端下次连接时生效。").pack(anchor="w")
 
-        def _save() -> None:
-            peers = [p.strip() for p in var_peers.get().replace("\n", ",").split(",") if p.strip()]
+        def addresses():
+            return list(
+                dict.fromkeys(
+                    t.strip() for t in editor.get("1.0", "end").replace(",", "\n").splitlines() if t.strip()
+                )
+            )
+
+        def show_count(*_):
+            nodes = addresses() + ([SHANGHAI_RELAY] if shanghai.get() else [])
+            text = (
+                "多节点选路已就绪，同跳数中继优先走总延迟较低的线路"
+                if has_multiple_relays(nodes)
+                else "仅一条候选线路。同一地址的 UDP 和 TCP 共用一个节点。"
+            )
+            state.configure(text=text if nodes else "请至少保留一个可用节点。")
+
+        def save():
+            peers = addresses()
             if not peers:
                 messagebox.showwarning("节点为空", "请填写一个节点，或恢复默认节点。", parent=dlg)
                 return
-            peers = replace(self.config.easytier, peers=peers).sanitize().peers
-            if peers != self.config.easytier.peers or dual_stack.get() != self.config.easytier.dual_stack:
-                self._log_from_thread("正在后台保存并应用节点设置…")
-                self.host.save_settings(reload_network=True, peers=peers, dual_stack=dual_stack.get())
+            chosen = replace(
+                current, peers=peers, dual_stack=dual_stack.get(), shanghai_relay=shanghai.get()
+            ).sanitize()
+            if chosen.peers != peers:
+                messagebox.showwarning(
+                    "节点已停用",
+                    "列表包含旧版停用的节点。请移除旧地址或恢复默认节点。\n"
+                    "如需试用上海电信，请使用下方的独立选项。",
+                    parent=dlg,
+                )
+                return
+            if chosen != self.config.easytier:
+                self._log_from_thread("正在后台应用节点设置…")
+                self.host.save_settings(
+                    reload_network=True,
+                    peers=chosen.peers,
+                    dual_stack=chosen.dual_stack,
+                    shanghai=chosen.shanghai_relay,
+                )
             dlg.destroy()
 
-        def _reset_default() -> None:
-            var_peers.set(", ".join(DEFAULT_EASYTIER_PEERS))
+        def reset():
+            editor.delete("1.0", "end")
+            editor.insert("1.0", "\n".join(DEFAULT_EASYTIER_PEERS))
+            shanghai.set(False)
+            show_count()
 
-        brow = tk.Frame(dlg, bg=BG)
-        brow.pack(fill="x", padx=20, pady=(0, 18))
-        self._make_btn(brow, "🔄 恢复默认节点", _reset_default, font_size=9, pady=8).pack(side="left", padx=(0, 8))
-        self._make_btn(brow, "保存并生效", _save, bg=PRIMARY, hover=PRIMARY_HOVER, bold=True, pady=8).pack(side="right", fill="x", expand=True)
+        def edited(_event):
+            if editor.edit_modified():
+                editor.edit_modified(False)
+                show_count()
+
+        shanghai.trace_add("write", show_count)
+        editor.bind("<<Modified>>", edited)
+        show_count()
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=(p(17), 0))
+        self._action(buttons, "恢复默认节点", reset, pixels=36).pack(side="left")
+        self._action(
+            buttons,
+            "保存并生效",
+            save,
+            fill=PRIMARY,
+            hover=PRIMARY_HOVER,
+            fg="white",
+            bold=True,
+            pixels=36,
+            padx=24,
+        ).pack(side="right")
+        dlg.bind("<Escape>", lambda _ev: dlg.destroy())
+        apply_theme(dlg, self._theme)
 
     def _show_window(self) -> None:
         if self._exiting:
@@ -1292,7 +1645,8 @@ class PureViewGUI:
         deadline = time.monotonic() + 6.0
 
         def finish():
-            waiting = not stop.done() or (client_stop is not None and client_stop.is_alive())
+            waiting = (not stop.done() or (client_stop is not None and client_stop.is_alive())
+                       or any(not future.done() for future in getattr(self, "_history_jobs", ())))
             if waiting and time.monotonic() < deadline:
                 self.root.after(50, finish)
                 return
@@ -1384,11 +1738,20 @@ def _run_self_test() -> int:
                 assert child.wait(timeout=20) == 0, "Viewer could not read inherited pipe"
             checks.append("auth_signing_ok=True")
 
-        # Verify Tkinter & Pillow ImageTk instantiate cleanly
+        # Exercise the frozen Tk/Pillow dashboard without loading any real
+        # profile, starting services, writing preferences or showing a window.
         root = tk.Tk()
         root.withdraw()
-        img = Image.new("RGB", (32, 32), (11, 16, 32))
-        _photo = ImageTk.PhotoImage(img)
+        root.configure(bg=BG)
+        demo = PureViewGUI.__new__(PureViewGUI)
+        demo.root, demo.config = root, AppConfig(device_id="12345678", pin="123456")
+        demo.show_pin = False
+        demo._build_ui()
+        for mode in ("light", "dark"):
+            demo._theme = mode
+            demo._paint_theme()
+            root.update_idletasks()
+        assert demo._brand.width() > 0
         root.destroy()
         checks.append("gui_tk_pil_ok=True")
 

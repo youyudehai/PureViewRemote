@@ -4,11 +4,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.4.2 跨网直连与画面延迟
+## v1.5 最近连接、明暗模式与中继选路
 
-两端从托盘退出旧版再更新，沿用 v1.4 的设备码、连接密码和长期授权。新版默认扩展 EasyTier 的 IPv4 和 IPv6 直连尝试，无法直连时保留中继。可在本机「节点设置」关闭扩展直连。
+两端先从托盘退出旧版再更新。沿用原设备码、连接密码和长期授权。右上角可切换浅色或暗黑模式，F8 面板同步切换。关闭远程画面会断开本次连接，关闭主窗口仍保留托盘服务。
 
-仅桌面客户端观看时，H.264 和 HEVC 优先逐帧发送，减少等待，不改变已保存的画质。按 **F8** 查看最近 10 秒的往返延迟、波动和解码耗时。若静止和拖动时中继 RTT 都偏高，请先检查直连条件和中继位置。[连接与延迟排查](pureview-remote/README.md#画质与延迟)
+**最近连接**支持加密记住密码。首次用设备码登录时勾选「在这台电脑上记住密码」，成功后即可点「连接」或双击记录重连。仅建议在私人电脑使用。[保存和删除凭据](pureview-remote/README.md#最近连接)
+
+**跨网连接**优先 P2P。两端接入多个共同中继时，EasyTier 在同等跳数的可用路径中优先选择累计延迟较低的路径。两端可在「节点设置」添加自建节点或试用上海电信公共中继。该节点未承诺带宽，默认关闭。[中继选路与画质](pureview-remote/README.md#中继选路)
 
 ## 连接与画面设置
 
@@ -24,13 +26,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 ## 发布新版本
 
-在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写未使用的版本号，例如 `v1.5` 或 `v1.5.1`，再点击 **Run workflow**。留空只做构建检查。
+在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写未使用的版本号，例如 `v1.5.1` 或 `v1.6`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.5
-git push origin refs/tags/v1.5
+git tag v1.5.1
+git push origin refs/tags/v1.5.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
