@@ -72,6 +72,7 @@ class EasyTierConfig:
     peers: list[str] = field(default_factory=lambda: list(DEFAULT_EASYTIER_PEERS))
     enable_kcp: bool = False         # Keep False in no_tun+port-forward mode (KCP proxy conflicts with smoltcp port-forward)
     rpc_port: int = 15888
+    dual_stack: bool = True         # Expand only the private EasyTier transport listeners.
 
     def ensure_secrets(self) -> bool:
         changed = False
@@ -96,6 +97,7 @@ class EasyTierConfig:
         self.enabled = bool(self.enabled)
         self.auto_start = bool(self.auto_start)
         self.no_tun = bool(self.no_tun)
+        self.dual_stack = self.dual_stack is True
         self.network_name = str(self.network_name).strip()[:64]
         self.network_secret = str(self.network_secret).strip()[:64]
         ip = str(self.ipv4).strip().split("/")[0]

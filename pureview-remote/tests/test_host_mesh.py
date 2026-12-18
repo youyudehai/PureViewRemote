@@ -50,7 +50,7 @@ class HostMeshTests(unittest.IsolatedAsyncioTestCase):
         self.run_cli = self.enterContext(patch.object(mesh.subprocess, "run", return_value=Mock(
             returncode=0, stderr="", stdout="可用参数 --no-tun --use-smoltcp --hostname --rpc-portal "
                                           "--need-p2p --p2p-only --latency-first --default-protocol "
-                                          "--bind-device --disable-ipv6")))
+                                          "--bind-device --private-mode --disable-ipv6")))
 
     async def test_private_mesh_ignores_foreign_rpc_and_uses_service_ip(self):
         # A previous version may have persisted an unrelated external node IP.
@@ -72,10 +72,12 @@ class HostMeshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cfg.ipv4, "10.12.34.56")
         self.assertEqual(self.cfg.rpc_port, 15888)
         self.assertIn("127.0.0.1:15889", args)
-        self.assertIn(f"tcp://{LAN}:11021", args)
-        self.assertIn(f"udp://{LAN}:11021", args)
-        self.assertIn((socket.SOCK_DGRAM, LAN, 11010), attempts)
-        self.assertIn((socket.SOCK_STREAM, LAN, 11020), attempts)
+        self.assertIn("tcp://0.0.0.0:11021", args)
+        self.assertIn("udp://0.0.0.0:11021", args)
+        self.assertIn((socket.SOCK_DGRAM, "0.0.0.0", 11010), attempts)
+        self.assertIn((socket.SOCK_STREAM, "0.0.0.0", 11020), attempts)
+        self.assertEqual(args[args.index("--private-mode") + 1], "true")
+        self.assertNotIn("--disable-ipv6", args)
         self.assertEqual(args[args.index("--network-name") + 1], self.cfg.network_name)
         self.assertEqual(args[args.index("--network-secret") + 1], self.cfg.network_secret)
         self.assertIn(self.cfg.peers[0], args)
@@ -89,6 +91,15 @@ class HostMeshTests(unittest.IsolatedAsyncioTestCase):
             args = self.manager.build_command(CORE)
         self.assertEqual(args[args.index("--bind-device") + 1], "false")
         self.assertIn("--disable-ipv6", args)
+        self.assertIn(f"udp://{LAN}:11010", args)
+
+    def test_opt_out_or_custom_tun_keeps_physical_listener(self):
+        for option in ("dual_stack", "no_tun"):
+            with self.subTest(option=option), fake_ports(), patch.object(self.cfg, option, False):
+                args = self.manager.build_command(CORE)
+                self.assertIn(f"tcp://{LAN}:11010", args)
+                self.assertIn(f"udp://{LAN}:11010", args)
+                self.assertNotIn("--private-mode", args)
 
     def test_custom_service_address_survives_missing_help_and_rpc_conflict(self):
         self.cfg.service_ip = "10.42.17.45"

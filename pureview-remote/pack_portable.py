@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from build_exe import DIST_DIR, build_single_exe
 
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
-USAGE = """PureView Remote v1.4.1 · Windows 64 位
+USAGE = """PureView Remote v1.4.2 · Windows 64 位
 
 1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
    替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。
@@ -20,6 +20,8 @@ USAGE = """PureView Remote v1.4.1 · Windows 64 位
    v1.2、v1.3 主动开启的随机码直连保持有效，直到关闭或改用密码。
 4. 主窗口点 × 进入托盘，双击图标恢复，右键可暂停服务或退出。重启电脑后需重新打开程序。
 5. HDR 默认只检测并提示。画面发白时点「开启 HDR → SDR」，按 F8 查看实际转换状态。
+6. 两端默认扩展 IPv4 / IPv6 直连尝试，可在「节点设置」关闭。受限时保留中继。
+   按 F8 查看最近 10 秒的 RTT 和解码耗时。持续中继时，两端可选择同一台就近的可信中继。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

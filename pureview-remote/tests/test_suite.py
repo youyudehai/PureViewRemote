@@ -781,7 +781,9 @@ async def test_native_udp_easytier_pyav_hotswap_e2e() -> None:
                                 reasm.waiting_keyframe = False
                             for vf in vdec.decode(av.Packet(frame.data)):
                                 assert vf.width == 1280 and vf.height == 720
-                                lat = (int(time.perf_counter() * 1000) & 0xFFFFFFFF) - frame.capture_ts_ms
+                                # Same-machine test. The encoder tags frames with wall time
+                                # after muxing. Subtract modulo 2**32 across wraparound.
+                                lat = (int(time.time() * 1000) - frame.capture_ts_ms) & 0xFFFFFFFF
                                 if 0 <= lat < 5000:
                                     e2e_latencies.append(lat)
                                 if frame.codec_id == CODEC_H264:
@@ -800,12 +802,13 @@ async def test_native_udp_easytier_pyav_hotswap_e2e() -> None:
             assert n_h264 >= 10, f"Expected >=10 decoded H.264 frames, got {n_h264}"
             assert n_hevc >= 5, f"Expected >=5 hot-switched HEVC frames (zero reconnect!), got {n_hevc}"
             assert n_opus >= 3, f"Expected >=3 decoded Opus frames, got {n_opus}"
-            avg_lat = sum(lats) / max(1, len(lats))
+            assert lats, "No valid post-mux to decode samples"
+            avg_lat = sum(lats) / len(lats)
             assert avg_lat < 120.0, f"Latency too high: {avg_lat:.1f} ms"
             await asyncio.sleep(0.4)
             assert not server.video.is_running, "Pipelines should auto-pause after C_DISCONNECT"
             print(
-                f"  [OK] Native UDP over EasyTier 10.126.126.1: RTT={rtt_ms}ms | E2E avg={avg_lat:.1f}ms | "
+                f"  [OK] Native UDP over EasyTier 10.126.126.1: RTT={rtt_ms}ms | post-mux to decode avg={avg_lat:.1f}ms | "
                 f"H.264({n_h264}f) -> Zero-Reconnect HEVC({n_hevc}f) + Opus({n_opus}f) | drops={drops} fec={fecs}"
             )
         finally:

@@ -21,7 +21,7 @@ from typing import Callable
 
 import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
-from easytier_mgr import find_easytier_binaries
+from easytier_mgr import _inspect_core_flags, find_easytier_binaries, mesh_listener
 from lan_discovery import discover_host_on_lan
 from link_route import UNKNOWN_ROUTE, inspect_peers
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
@@ -165,10 +165,12 @@ class EasyTierClientTunnel:
         enable_kcp: bool = False,
         on_status: Callable[[str, str], None] | None = None,
         password_mode: bool = False,
+        dual_stack: bool = True,
     ) -> None:
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
         self.password_mode = password_mode
+        self.dual_stack = dual_stack
         self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
         self.remote_ip = remote_ip
@@ -398,7 +400,7 @@ class EasyTierClientTunnel:
         return public, found, direct, summary
 
     def _start_mesh(self, core: Path, name: str, secret: str, local_ip: str, phys_ip: str,
-                    proxy_tun: bool, peers: list[str], tcp_retry: bool) -> None:
+                    proxy_tun: bool, peers: list[str], tcp_retry: bool, supported: set[str]) -> None:
         # The second attempt gets new sockets as well as a different virtual IP.
         shift = 20 if tcp_retry else 0
         self.connect_host = "127.0.0.1"
@@ -406,11 +408,13 @@ class EasyTierClientTunnel:
         self.local_udp_port = _find_free_port(18444 + shift, udp=True)
         self.rpc_port = _find_free_port(15890 + shift)
         listen = _find_free_port(11110 + shift, listener=True)
+        bind_ip, private_args = mesh_listener(phys_ip, self.dual_stack, proxy_tun, supported)
         # EasyTier 2.6.4 uses the shortest path by default. --latency-first
         # can prefer a relay even after direct connectivity is established.
         cmd = [
             str(core), "--ipv4", f"{local_ip}/24", "--no-tun", "--use-smoltcp",
-            "-l", f"udp://{phys_ip}:{listen}", "-l", f"tcp://{phys_ip}:{listen}",
+            "-l", f"udp://{bind_ip}:{listen}", "-l", f"tcp://{bind_ip}:{listen}",
+            *private_args,
             "--default-protocol", "tcp" if tcp_retry else "udp", "--need-p2p",
             "--stun-servers", *DEFAULT_CHINA_STUN_SERVERS,
             "--network-name", name, "--network-secret", secret,
@@ -433,6 +437,7 @@ class EasyTierClientTunnel:
         self._emit("connecting", "正在建立跨网连接，优先尝试 P2P 直连…")
         phys_ip = get_physical_lan_ip() or "0.0.0.0"
         proxy = has_proxy_tun_adapter()
+        supported = _inspect_core_flags(core) if self.dual_stack and not proxy else set()
         peers = rewrite_peer_urls_bypass_fakeip(self.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
         # Only retry through TCP connectors explicitly present in the user's
         # node list. EasyTier still carries native UDP over that transport.
@@ -454,7 +459,7 @@ class EasyTierClientTunnel:
             deadline = start + MESH_TIMEOUT * (index + 1) / len(profiles)
             local_ip = _client_ip(self.remote_ip, local_ip)
             try:
-                self._start_mesh(core, name, secret, local_ip, phys_ip, proxy, nodes, bool(index))
+                self._start_mesh(core, name, secret, local_ip, phys_ip, proxy, nodes, bool(index), supported)
             except OSError:
                 self._emit("error", "EasyTier 无法启动，请检查内置组件和本机可用端口。")
                 return

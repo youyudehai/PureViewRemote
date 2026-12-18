@@ -36,6 +36,7 @@ class StartupTests(unittest.TestCase):
         self.enterContext(patch.object(tunnel, "_find_free_port", side_effect=lambda start, **kw: start))
         self.enterContext(patch.object(tunnel, "get_physical_lan_ip", return_value="192.0.2.31"))
         self.enterContext(patch.object(tunnel, "has_proxy_tun_adapter", return_value=False))
+        self.flags = self.enterContext(patch.object(tunnel, "_inspect_core_flags", return_value={"--private-mode"}))
         self.enterContext(patch.object(tunnel, "rewrite_peer_urls_bypass_fakeip", return_value=PEERS))
         self.enterContext(patch.object(tunnel, "find_easytier_binaries", return_value=(Path("core"), Path("cli"))))
         self.enterContext(patch.object(tunnel.subprocess, "Popen", side_effect=self.spawn))
@@ -74,11 +75,25 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("test-only", proc.cmd)
             self.assertNotIn("-d", proc.cmd)
             self.assertIn("--need-p2p", proc.cmd)
+            self.assertIn("udp://0.0.0.0:", " ".join(proc.cmd))
+            self.assertEqual(proc.cmd[proc.cmd.index("--private-mode") + 1], "true")
+            self.assertTrue(proc.cmd[proc.cmd.index("--rpc-portal") + 1].startswith("127.0.0.1:"))
+            forwards = [proc.cmd[n+1] for n, a in enumerate(proc.cmd) if a == "--port-forward"]
+            self.assertEqual(len(forwards), 2)
+            self.assertTrue(all("://127.0.0.1:" in a for a in forwards))
             self.assertNotIn("--p2p-only", proc.cmd)
             self.assertNotIn("--latency-first", proc.cmd)
         addresses = [p.cmd[p.cmd.index("--ipv4") + 1] for p in self.processes]
         self.assertNotIn(TARGET + "/24", addresses)
         self.assertNotEqual(*addresses)
+        self.flags.assert_called_once()
+
+    def test_controller_does_not_expand_on_old_core(self):
+        self.flags.return_value = set()
+        self.client._worker(True)
+        for proc in self.processes:
+            self.assertIn("udp://192.0.2.31:", " ".join(proc.cmd))
+            self.assertNotIn("--private-mode", proc.cmd)
 
     def test_detected_peer_is_insufficient_without_hello(self):
         self.rows = [PUBLIC, DIRECT]

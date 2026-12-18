@@ -70,7 +70,19 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         server = self.host.server
         server._apply_easytier_settings = AsyncMock()
         with patch.object(self.config, "save") as save:
-            await self.host._save_settings_async(True, peers)
-        server._apply_easytier_settings.assert_awaited_once_with({"peers": peers})
+            await self.host._save_settings_async(True, peers, False)
+        server._apply_easytier_settings.assert_awaited_once_with({"peers": peers}, local_dual_stack=False)
         save.assert_not_called()
         server.easytier.restart.assert_not_called()
+
+    async def test_stopped_node_editor_persists_option_and_rolls_back_on_error(self):
+        self.host.running = False
+        peers = ["udp://example.test:11010"]
+        self.assertTrue(self.config.easytier.dual_stack)
+        with patch.object(gui_app, "CONFIG_PATH", self.path):
+            await self.host._save_settings_async(True, peers, False)
+            self.assertFalse(AppConfig.load(self.path).easytier.dual_stack)
+            with patch.object(self.config, "save", side_effect=PermissionError), self.assertLogs(level="ERROR"):
+                await self.host._save_settings_async(True, ["tcp://example.test:11010"], True)
+        self.assertFalse(self.config.easytier.dual_stack)
+        self.assertEqual(self.config.easytier.peers, peers)

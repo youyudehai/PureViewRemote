@@ -55,10 +55,14 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 - **未能确认组网节点在线**时，检查两端「节点设置」和所在网络的出站限制。**未找到被控电脑**时，确认对方已启动被控服务，双方至少有一个共同可用节点，并核对设备码及登录方式。跨网密码参与组网，输错也可能在登录之前超时。
 - **发现对端但 UDP 未响应**时，检查被控服务的端口配置，默认 TCP 8443 对应 UDP 8444。使用已有加密隧道或可信网络，不必将视频端口映射到公网。
 - P2P 取决于运营商 NAT、路由器和防火墙，直连不保证一定比中继稳定。不要为强制直连关闭防火墙。
+- **节点设置 → 扩展直连（IPv4 / IPv6）** 默认开启。内置 EasyTier 使用私有模式，在可用网卡上监听组网端口并尝试更多地址，拒绝其他虚拟网络的入站连接。检测到代理 TUN、内核不支持私有模式或关闭选项时，沿用原有物理网卡策略。管理接口和控制端本地转发仍只绑定回环地址，程序不会因此修改防火墙。两端可分别设置，保存后本机组网服务会重启，控制端重新连接后生效。
+- 中继时主窗口会显示 EasyTier 能识别的两端 UDP NAT 类型。对称型 NAT 可能增加跨网直连难度。NAT 类型不能单独判断能否直连。组网路径的预估延迟可能与窗口标题栏的实际 RTT 不同。
 
 ### 画质与延迟
 
-- 标题栏的网络 RTT 是往返时间。画面延迟还包括采集、编码、排队、解码和显示。请在相同分辨率、帧率、网络路径下比较。
+- 标题栏的 RTT 取最新一次应用层往返测量，包括两端处理时间。画面延迟还包括采集、编码、排队、解码和显示。按 **F8** 查看最近 10 秒的 RTT 中位数、较低值（P10）、波动范围（P90 减 P10）和本机解码中位耗时。切换直连或中继后会重新统计往返时间。
+- **保持原画质做对比**。连接稳定后分别静置和拖动窗口各 10 秒，每次结束时查看 F8。如果中继 RTT 一直偏高且波动很小，优先检查是否能切换到 P2P。也可在两端「节点设置」填入同一个就近、可信、允许视频转发且带宽足够的 EasyTier 节点。只支持发现设备的节点无法转发视频。同一地址的 UDP 和 TCP 入口可能共用同一条远距离线路。
+- 仅桌面端观看 H.264 或 HEVC 时，FFmpeg 优先逐帧交付视频，减少等下一帧的时间。使用原编码参数，网络协议不变。若不兼容，自动恢复 fMP4。AV1 及网页播放沿用 fMP4。网页加入桌面端会话时如需切换封装，画面可能短暂停顿。这项优化能减少画面等待，无法缩短网络距离。
 - 已识别的中继连接会在启动时限制码率，持续拥堵时再下调。临时设置作用于当前共享的视频流，最后一台设备断开后恢复默认值。局域网和 P2P 直连不使用该中继保护。连接中若确认已切换到 P2P，同一窗口将尝试撤销本次自动限速，不覆盖手动调整的画质。
 - 更改编码参数时，切换到新关键帧前可能短暂停顿。单独切换声音、重复应用相同参数不会重启视频编码器。改动 EasyTier 节点会重载网络，可能暂时中断连接。
 - 在同一条线路上，可先试 1080p、60 FPS、4:2:0。如果 RTT 随画面运动显著升高，可逐步降低码率。RTT 平稳但帧率下降时，检查编码器、解码器和显卡负载。
@@ -82,9 +86,9 @@ py -3.12 -m venv .venv
 安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency
 ```
 
-Windows 上运行 `python -m tests.mesh_loopback` 可使用内置的两个 EasyTier 进程检查回环直连和 UDP 转发，无需接入远端设备。
+Windows 上运行 `python -m tests.mesh_loopback` 可使用内置 EasyTier 在本机分别检查双节点直连、三节点中继和 UDP 双向转发，无需接入远端设备。
 
 原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。

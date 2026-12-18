@@ -53,6 +53,20 @@ class LinkRouteTests(unittest.TestCase):
                     self.assertIn("0 ms", text)
                     self.assertIn("TCP", text)
 
+    def test_relay_nat_diagnostics_are_local_and_target_only(self):
+        target = {"ipv4": TARGET, "cost": "relay(2)", "lat_ms": "73.0", "nat_type": "PortRestricted"}
+        local = {"cost": "Local", "nat_type": "SymmetricEasyInc"}
+        peers = [target, local, {**PUBLIC, "nat_type": "FullCone"}]
+        _, _, direct, label = inspect_peers(peers, TARGET)
+        self.assertFalse(direct)
+        self.assertIn("预估 73 ms", label)
+        self.assertIn("NAT 本端对称型 / 对端端口受限", label)
+        target["nat_type"] = "OpenInternet\nP2P"
+        self.assertIn("对端未知", inspect_peers(peers, TARGET)[3])
+        self.assertNotIn("P2P", inspect_peers(peers, TARGET)[3])
+        target["cost"] = "p2p"
+        self.assertNotIn("NAT", inspect_peers(peers, TARGET)[3])
+
     def test_incomplete_or_conflicting_routes_are_not_direct(self):
         for cost in (None, True, "", "p2p via relay", "unknown", -1):
             row = {"ipv4": TARGET, "cost": cost, "lat_ms": "NaN", "tunnel_proto": "P2P\n"}

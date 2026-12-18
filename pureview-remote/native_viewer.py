@@ -15,8 +15,10 @@ import threading
 import time
 import tkinter as tk
 import zlib
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from statistics import median, quantiles
 from tkinter import messagebox
 
 import access_keys
@@ -282,6 +284,7 @@ class NativeRemoteViewer:
         # Decoder state (receiver thread only)
         self._reassembler = FrameReassembler()
         self._vdec: av.CodecContext | None = None
+        self._bgra_converter = None
         self._vdec_codec_id: int = -1
         self._vdec_gen: int = -1
         self._waiting_key = True
@@ -316,6 +319,9 @@ class NativeRemoteViewer:
         self.video_h = 1080
         self.codec_label = "H.264"
         self.rtt_ms = 0
+        # A rolling diagnostics window, separate from the live RTT and relay guard.
+        self._rtt_samples: deque[tuple[float, float]] = deque(maxlen=64)
+        self._decode_samples: deque[tuple[float, float]] = deque(maxlen=1600)
         self.server_fps = 0.0
         self.cur_mbps = 0.0
         self.render_fps = 0
@@ -330,6 +336,7 @@ class NativeRemoteViewer:
         self._settings_open = False
         self._pending_clipboard_text: str | None = None
         self._last_move_ts = 0.0
+        self._pending_move: tuple[float, float] | None = None
 
     # ---------------- UDP Send Helpers ----------------
     def _send(self, payload: bytes) -> None:
@@ -351,6 +358,19 @@ class NativeRemoteViewer:
         x = max(0, min(65535, int(round(nx * 65535.0))))
         y = max(0, min(65535, int(round(ny * 65535.0))))
         self._send(MAGIC + bytes([C_MOUSE_ABS]) + struct.pack(">HH", x, y))
+
+    def _flush_mouse_move(self, *, force: bool = False) -> None:
+        """Keep the last absolute position even when motion stops inside the 5 ms interval."""
+        if self._pending_move is None:
+            return
+        if not self.authenticated or self.pointer_locked:
+            self._pending_move = None
+            return
+        now = time.perf_counter()
+        if force or now - self._last_move_ts >= 0.005:
+            self._send_mouse_abs(*self._pending_move)
+            self._pending_move = None
+            self._last_move_ts = now
 
     def _send_mouse_rel(self, dx: int, dy: int) -> None:
         ix = max(-32767, min(32767, int(round(dx * self.mouse_sens))))
@@ -406,6 +426,9 @@ class NativeRemoteViewer:
             dec.thread_count = min(8, os.cpu_count() or 4)
             dec.flags |= av.codec.context.Flags.low_delay
         self._vdec = dec
+        self._bgra_converter = None
+        with self._frame_lock:
+            self._decode_samples.clear()
         self._vdec_codec_id = codec_id
         self._vdec_gen = stream_gen
         self._waiting_key = True
@@ -483,6 +506,8 @@ class NativeRemoteViewer:
             name = self.link_label.rpartition("·")[0] or self.link_label or self.host
             self.link_label = name + ("·中继" if self.is_relay else "·P2P直连")
             self._rtt_baseline_ms = self._high_rtt_streak = 0
+            with self._frame_lock:
+                self._rtt_samples.clear()
             self._congestion_notice = ""
             self._last_congestion_step_ts = now
             self._startup_downshift_stage = 0
@@ -569,6 +594,7 @@ class NativeRemoteViewer:
             return
         next_auth_send = time.monotonic()
         next_route_check = 0.0
+        next_video_check = next_ctrl_check = 0.0
         auth_deadline = next_auth_send + 45.0
         approval_pending = False
         last_ping_send = 0.0
@@ -596,8 +622,10 @@ class NativeRemoteViewer:
                     self._send(auth_pkt)
                     next_auth_send = now + (2.0 if approval_pending else 0.45)
 
-            # Heartbeat + RTT ping every 350ms + Selective Keyframe Chunk NACK (1-RTT recovery!)
-            if self.authenticated:
+            # A large keyframe can have hundreds of packets. Bound timer checks
+            # and splash updates independently of the packet rate, without sleeping.
+            if self.authenticated and now >= next_video_check:
+                next_video_check = now + 0.010
                 if (now - last_ping_send) >= 0.35:
                     ts_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                     self._send(MAGIC + bytes([C_PING]) + struct.pack(">Q", ts_us))
@@ -618,7 +646,8 @@ class NativeRemoteViewer:
                 self._check_relay_quality(now)
 
             # Resend unacknowledged reliable control commands
-            if self._pending_ctrl:
+            if self._pending_ctrl and now >= next_ctrl_check:
+                next_ctrl_check = now + 0.010
                 with self._ctrl_lock:
                     for rid in list(self._pending_ctrl.keys()):
                         pkt, ts, tries = self._pending_ctrl[rid]
@@ -641,7 +670,6 @@ class NativeRemoteViewer:
 
             self._bytes_recv_win += len(data)
             ptype = data[2]
-            body = data[3:]
 
             if (self._password_mode and not self.authenticated
                     and ptype not in (S_AUTH_PENDING, S_AUTH_OK, S_AUTH_FAIL)):
@@ -661,7 +689,11 @@ class NativeRemoteViewer:
                     except (ValueError, RuntimeError, av.FFmpegError) as exc:
                         log.warning("Could not initialize or convert video frame: %s", exc)
                         self._waiting_key = self._reassembler.waiting_keyframe = True
-            elif ptype == S_AUDIO_PKT:
+                continue
+
+            # The reassembler consumes whole datagrams. Slice only non-video payloads.
+            body = data[3:]
+            if ptype == S_AUDIO_PKT:
                 self._handle_audio_packet(body)
             elif ptype == S_CURSOR_SHAPE and body:
                 with self._cursor_lock:
@@ -669,10 +701,14 @@ class NativeRemoteViewer:
                 self._push_wake_event()
             elif ptype == S_PONG and len(body) >= 12:
                 sent_us, fps_x10, _mbps = struct.unpack_from(">QHH", body, 0)
-                cur_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
+                received_at = time.perf_counter()
+                cur_us = int(received_at * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                 rtt = max(0, int((cur_us - sent_us) / 1000))
                 if rtt < 15000:
                     self.rtt_ms = rtt
+                    if cur_us >= sent_us:
+                        with self._frame_lock:
+                            self._rtt_samples.append((received_at, (cur_us - sent_us) / 1000))
                     if rtt > 0 and (self._rtt_baseline_ms == 0 or rtt < self._rtt_baseline_ms):
                         self._rtt_baseline_ms = rtt
                     thresh = max(420, self._rtt_baseline_ms + 300)
@@ -792,6 +828,7 @@ class NativeRemoteViewer:
             self._reassembler.waiting_keyframe = False
         if self._vdec is None:
             return
+        decode_start = time.perf_counter()
         try:
             decoded_list = self._vdec.decode(av.Packet(frame.data))
         except Exception as exc:
@@ -802,6 +839,7 @@ class NativeRemoteViewer:
 
         if not decoded_list:
             return
+        decoded_at = time.perf_counter()
         # Always render ONLY the newest decoded frame (zero queue buildup!)
         vf = decoded_list[-1]
         self._ever_decoded = True
@@ -829,7 +867,9 @@ class NativeRemoteViewer:
             )
         else:
             # 4:4:4 (yuv444p / gbrp) or 10-bit -> fast SIMD conversion to BGRA for GPU ARGB8888 texture
-            rgb = vf.reformat(format="bgra")
+            if self._bgra_converter is None:
+                self._bgra_converter = av.video.reformatter.VideoReformatter()
+            rgb = self._bgra_converter.reformat(vf, format="bgra")
             slot = DecodedFrameSlot(
                 width=rgb.width,
                 height=rgb.height,
@@ -839,11 +879,38 @@ class NativeRemoteViewer:
             )
 
         with self._frame_lock:
+            self._decode_samples.append((decoded_at, (decoded_at - decode_start) * 1000))
+            wake = not self._frame_dirty
             self._latest_frame = slot
             self._frame_dirty = True
-        self._push_wake_event()
+        if wake:
+            self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
+    def _latency_text(self, now: float) -> str:
+        """Compute diagnostics on the settings thread, never on the receive path."""
+        with self._frame_lock:
+            rtt_samples = list(self._rtt_samples)
+            decode_samples = list(self._decode_samples)
+        recent = [(ts, ms) for ts, ms in rtt_samples if ts >= now - 10]
+        costs = [ms for ts, ms in decode_samples if ts >= now - 10]
+        decode = f"{median(costs):.1f} ms" if costs else "—"
+        fresh = bool(recent and now - recent[-1][0] <= 2)
+        live = f"{recent[-1][1]:.1f} ms" if fresh else "等待回复"
+        summary = f"近 10 秒 · 当前 RTT {live}"
+        spread = "—"
+        tip = "RTT 是往返耗时，完整的操作延迟还包括采集、编码和显示。"
+        if len(recent) >= 5:
+            values = [ms for _, ms in recent]
+            deciles = quantiles(values, n=10, method="inclusive")
+            low, jitter = deciles[0], deciles[-1] - deciles[0]
+            summary += f" · 中位 {median(values):.1f} ms · 基础 P10 {low:.1f} ms"
+            spread = f"{jitter:.1f} ms"
+            if (self.is_relay and fresh and len(recent) >= 12 and recent[-1][0] - recent[0][0] >= 4
+                    and low >= 60 and jitter <= 15):
+                tip = "中继延迟稳定偏高。建议检查 P2P 直连或试用附近的可信中继节点。"
+        return f"{summary}\n波动 P90−P10 {spread} · 本机解码中位 {decode}\n{tip}"
+
     def _update_hdr_runtime(self, runtime: dict) -> None:
         """Use actual capture metadata, never infer conversion from the requested mode."""
         monitor = (runtime.get("monitor") or {}).get("index", self.video_config.get("monitor_index", 0))
@@ -935,6 +1002,11 @@ class NativeRemoteViewer:
 
             vc = dict(self.video_config)
 
+            latency = tk.Label(pad, name="latency", bg=CARD, fg=ACCENT, font=("Microsoft YaHei UI", 8),
+                               justify="left", anchor="w", wraplength=min(370, max(240, win.winfo_screenwidth() - 96)),
+                               padx=8, pady=6)
+            latency.pack(fill="x", pady=(0, 8))
+
             hdr_row = tk.Frame(pad, bg=BG)
             hdr_row.pack(fill="x")
             hdr_row.columnconfigure((0, 1), weight=1, uniform="hdr")
@@ -964,21 +1036,22 @@ class NativeRemoteViewer:
                 hdr_hint.configure(text=(self._hdr_detail + "\n仅本次连接有效。CPU 兼容转换占用较高。")
                                    if supported else "请升级被控端后使用 HDR 转 SDR。")
 
-            hdr_timer = None
+            status_timer = None
 
-            def _poll_hdr():
-                nonlocal hdr_timer
+            def _poll_status():
+                nonlocal status_timer
                 # Reflect remote confirmations and capture fallback without rebuilding the form.
                 _sync_hdr()
-                hdr_timer = win.after(250, _poll_hdr)
+                latency.configure(text=self._latency_text(time.perf_counter()))
+                status_timer = win.after(250, _poll_status)
 
-            def _cancel_hdr_timer(event):
+            def _cancel_status_timer(event):
                 # Tcl retains scheduled callbacks after destroying their Tk commands.
-                if event.widget is win and hdr_timer is not None:
-                    win.after_cancel(hdr_timer)
+                if event.widget is win and status_timer is not None:
+                    win.after_cancel(status_timer)
 
-            win.bind("<Destroy>", _cancel_hdr_timer, add="+")
-            _poll_hdr()
+            win.bind("<Destroy>", _cancel_status_timer, add="+")
+            _poll_status()
 
             def _row(label_txt: str):
                 r = tk.Frame(pad, bg=BG)
@@ -1131,8 +1204,10 @@ class NativeRemoteViewer:
                 scroll = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
                 scroll.pack(side="right", fill="y")
                 canvas.configure(yscrollcommand=scroll.set)
-                win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+            # Live status text can wrap after the window is first measured.
+            win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
             canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
+            pad.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
             canvas.pack(fill="both", expand=True)
             win.resizable(False, False)
             win.deiconify()
@@ -1303,12 +1378,14 @@ class NativeRemoteViewer:
                 # of mouse/keyboard input so the latest frame still gets presented.
                 for index in range(128):
                     if index == 0:
-                        if not sdl2.SDL_WaitEventTimeout(ctypes.byref(ev), 4):
+                        wait_ms = 1 if self._pending_move is not None else 4
+                        if not sdl2.SDL_WaitEventTimeout(ctypes.byref(ev), wait_ms):
                             break
                     elif not sdl2.SDL_PollEvent(ctypes.byref(ev)):
                         break
                     etype = ev.type
                     if etype == sdl2.SDL_QUIT:
+                        self._pending_move = None
                         running = False
                         break
                     elif etype == sdl2.SDL_WINDOWEVENT:
@@ -1317,7 +1394,9 @@ class NativeRemoteViewer:
                             mouse_inside = True
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_LEAVE:
                             mouse_inside = False
+                            self._pending_move = None
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_FOCUS_LOST:
+                            self._pending_move = None
                             hdr_press = None
                             local_keys.clear()  # key-up may go to the settings dialog
                             if self.authenticated:
@@ -1330,6 +1409,7 @@ class NativeRemoteViewer:
                             continue
                         if sc == sdl2.SDL_SCANCODE_F8 or (ctrl_shift and sc == sdl2.SDL_SCANCODE_S):
                             local_keys.add(sc)
+                            self._pending_move = None
                             self._open_settings_popup()
                             continue
                         if sc == sdl2.SDL_SCANCODE_F11 or (bool(mod & sdl2.KMOD_ALT) and sc == sdl2.SDL_SCANCODE_RETURN):
@@ -1339,6 +1419,7 @@ class NativeRemoteViewer:
                             continue
                         if ctrl_shift and sc == sdl2.SDL_SCANCODE_L:
                             local_keys.add(sc)
+                            self._pending_move = None
                             self.pointer_locked = not self.pointer_locked
                             sdl2.SDL_SetRelativeMouseMode(sdl2.SDL_TRUE if self.pointer_locked else sdl2.SDL_FALSE)
                             cursor_shown_state = None
@@ -1349,6 +1430,7 @@ class NativeRemoteViewer:
                             self.send_ctrl_reliable({"type": "set_client_audio", "enabled": self.audio_enabled})
                             continue
                         if self.authenticated and (ev.key.repeat == 0 or sc not in (224, 225, 226, 227, 228, 229, 230, 231)):
+                            self._flush_mouse_move(force=True)
                             self._send_key_sdl(sc, True)
                     elif etype == sdl2.SDL_KEYUP:
                         sc_up = int(ev.key.keysym.scancode)
@@ -1356,23 +1438,22 @@ class NativeRemoteViewer:
                             local_keys.discard(sc_up)
                             continue
                         if self.authenticated:
+                            self._flush_mouse_move(force=True)
                             self._send_key_sdl(sc_up, False)
                     elif etype == sdl2.SDL_MOUSEMOTION:
                         if not self.authenticated:
                             continue
                         over_hdr = bool(not self.pointer_locked and _hdr_hit(hdr_rect, ev.motion.x, ev.motion.y))
                         if hdr_press or (over_hdr and not ev.motion.state):
+                            self._pending_move = None
                             continue
                         if self.pointer_locked:
                             self._send_mouse_rel(int(ev.motion.xrel), int(ev.motion.yrel))
                         else:
-                            now_m = time.perf_counter()
-                            if (now_m - self._last_move_ts) >= 0.005:  # up to 200Hz silky smooth mouse
-                                self._last_move_ts = now_m
-                                nx = (ev.motion.x - wrx) / wrw
-                                ny = (ev.motion.y - wry) / wrh
-                                self._send_mouse_abs(nx, ny)
+                            self._pending_move = ((ev.motion.x - wrx) / wrw, (ev.motion.y - wry) / wrh)
                     elif etype in (sdl2.SDL_MOUSEBUTTONDOWN, sdl2.SDL_MOUSEBUTTONUP):
+                        # A button event already carries the more recent position.
+                        self._pending_move = None
                         if not self.authenticated:
                             continue
                         down = etype == sdl2.SDL_MOUSEBUTTONDOWN
@@ -1403,8 +1484,11 @@ class NativeRemoteViewer:
                             self._send_mouse_btn(b, down)
                     elif etype == sdl2.SDL_MOUSEWHEEL:
                         if self.authenticated:
+                            self._flush_mouse_move(force=True)
                             # SDL wheel y > 0 is scroll up; our server expects positive dy = scroll down
                             self._send_mouse_wheel(int(ev.wheel.x) * 120, -int(ev.wheel.y) * 120)
+
+                self._flush_mouse_move()
 
                 # Upload latest decoded frame directly to GPU Direct3D11 texture (ZERO CPU plane copy!)
                 slot = None

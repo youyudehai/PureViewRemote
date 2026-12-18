@@ -7,10 +7,12 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import AsyncIterator
 from typing import Awaitable, Callable
 
 from config import VideoConfig
 from display_hdr import HdrInfo, get_hdr_info
+from flv_parser import read_flv_samples
 from hdr_software import software_hdr_args
 from monitors import MonitorInfo, detect_gpu_info, list_monitors
 from mp4_parser import MediaSample, StreamInitInfo, parse_init_segment, parse_moof_mdat, read_mp4_box
@@ -18,14 +20,34 @@ from paths import get_ffmpeg_exe, get_hdr_helper
 
 log = logging.getLogger("pureview.encoder")
 _HDR_STARTUP_TIMEOUT = 8.0
+_FLV_TIMEOUT = 8.0
 
 OnInitCallback = Callable[[StreamInitInfo, dict], Awaitable[None]]
 OnFrameCallback = Callable[[MediaSample, int], Awaitable[None]]
 OnErrorCallback = Callable[[str], Awaitable[None]]
 
 
+async def _read_mp4_samples(reader: asyncio.StreamReader) -> AsyncIterator[tuple[StreamInitInfo, MediaSample]]:
+    ftyp_raw = None
+    info = None
+    pending_moof = None
+    while (box := await read_mp4_box(reader)) is not None:
+        btype, raw = box
+        if btype == b"ftyp":
+            ftyp_raw = raw
+        elif btype == b"moov" and ftyp_raw is not None:
+            info = parse_init_segment(ftyp_raw, raw)
+        elif btype == b"moof":
+            pending_moof = raw
+        elif btype == b"mdat" and pending_moof is not None and info is not None:
+            sample = parse_moof_mdat(pending_moof, raw, info.timescale)
+            pending_moof = None
+            if sample.sample_data:
+                yield info, sample
+
+
 class VideoEncoderPipeline:
-    """Captures Windows desktop via DXGI Desktop Duplication (ddagrab) -> NVENC fMP4 stream."""
+    """Capture and encode once for native and web viewers."""
 
     def __init__(
         self,
@@ -47,6 +69,8 @@ class VideoEncoderPipeline:
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._running = False
+        self.native_only = False
+        self._flv_failed = False
 
         self.init_info: StreamInitInfo | None = None
         self.active_backend: str = ""
@@ -108,11 +132,16 @@ class VideoEncoderPipeline:
             chroma, f"{self._hdr_info.sdr_white_nits:.3f}", "1" if self.config.draw_mouse else "0",
         ]
 
+    def _use_flv(self, enc_name: str) -> bool:
+        return (self.native_only and not self._flv_failed and self.config.codec != "av1"
+                and enc_name in ("h264_nvenc", "hevc_nvenc", "libx264", "libx265"))
+
     def _build_command(self, backend: str, enc_name: str, mon: MonitorInfo) -> list[str]:
         cfg = self.config
         target_w, target_h = self._dimensions(mon)
         need_scale = (target_w != mon.width) or (target_h != mon.height)
         is_nvenc = enc_name.endswith("_nvenc")
+        use_flv = self._use_flv(enc_name)
         use_444 = cfg.chroma == "444" and enc_name in ("h264_nvenc", "hevc_nvenc", "libx264")
         dm = "1" if cfg.draw_mouse else "0"
 
@@ -216,7 +245,9 @@ class VideoEncoderPipeline:
             if enc_name == "h264_nvenc":
                 cmd += ["-profile:v", "high444p" if use_444 else "high"]
             elif enc_name == "hevc_nvenc":
-                cmd += ["-profile:v", "rext" if use_444 else "main", "-tag:v", "hvc1"]
+                cmd += ["-profile:v", "rext" if use_444 else "main"]
+                if not use_flv:
+                    cmd += ["-tag:v", "hvc1"]
         else:
             cmd += [
                 "-preset", "ultrafast",
@@ -230,13 +261,14 @@ class VideoEncoderPipeline:
             if use_444:
                 cmd += ["-profile:v", "high444"]
 
-        cmd += [
-            "-an",
-            "-flush_packets", "1",
-            "-f", "mp4",
-            "-movflags", "+empty_moov+default_base_moof+frag_every_frame+skip_trailer",
-            "pipe:1",
-        ]
+        cmd += ["-an", "-flush_packets", "1"]
+        if use_flv:
+            # With fMP4, FFmpeg closes the fragment when the NEXT packet arrives.
+            # FLV can write each complete H.264/HEVC frame immediately.
+            cmd += ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
+        else:
+            cmd += ["-f", "mp4", "-movflags",
+                    "+empty_moov+default_base_moof+frag_every_frame+skip_trailer", "pipe:1"]
         return cmd
 
     async def start(self) -> None:
@@ -249,6 +281,8 @@ class VideoEncoderPipeline:
     async def stop(self) -> None:
         """End the viewing session. A later connection must probe its own display."""
         await self._stop_stream()
+        self.native_only = False
+        self._flv_failed = False
         self._hdr_device = None
         self._hdr_info = HdrInfo()
         self.config.hdr_mode = "off"
@@ -371,7 +405,9 @@ class VideoEncoderPipeline:
             self.init_info = None
             self.active_backend = ""
             self.active_encoder = ""
-            log.info("Starting video pipeline [%s -> %s] %s", backend, enc_name, mon.name)
+            use_flv = self._use_flv(enc_name)
+            log.info("Starting video pipeline [%s -> %s -> %s] %s", backend, enc_name,
+                     "FLV" if use_flv else "fMP4", mon.name)
 
             stderr_lines: list[str] = []
             got_frame = False
@@ -394,52 +430,39 @@ class VideoEncoderPipeline:
                     tasks.append(asyncio.create_task(drain(self._capture_proc.stderr)))
 
                 assert proc.stdout is not None
-                ftyp_raw: bytes | None = None
-                info: StreamInitInfo | None = None
-                pending_moof: bytes | None = None
-                # A stuck driver must not leave the user waiting on a blank screen.
-                hdr_deadline = (asyncio.get_running_loop().time() + _HDR_STARTUP_TIMEOUT
-                                if backend.startswith("hdr_") else None)
+                samples = (read_flv_samples(proc.stdout, *self._dimensions(mon)) if use_flv
+                           else _read_mp4_samples(proc.stdout))
 
                 while not self._stop_event.is_set():
-                    if not got_frame and hdr_deadline is not None:
-                        async with asyncio.timeout_at(hdr_deadline):
-                            box = await read_mp4_box(proc.stdout)
+                    # Bound the time to a complete sample, including init and
+                    # metadata. A hung native muxer must also fall back.
+                    if use_flv or (not got_frame and backend.startswith("hdr_")):
+                        async with asyncio.timeout(_FLV_TIMEOUT if use_flv else _HDR_STARTUP_TIMEOUT):
+                            item = await anext(samples, None)
                     else:
-                        box = await read_mp4_box(proc.stdout)
-                    if box is None:
+                        item = await anext(samples, None)
+                    if item is None:
+                        if use_flv:
+                            raise EOFError("FLV pipe ended")
                         break
-                    btype, raw = box
+                    info, sample = item
+                    # Headers alone do not prove capture succeeded.
+                    if self.init_info is not info:
+                        await self._publish_init(info, backend, enc_label, mon)
+                    got_frame = True
+                    consecutive_failures = 0
+                    self.frame_count += 1
+                    self.bytes_sent += len(sample.sample_data)
 
-                    if btype == b"ftyp":
-                        ftyp_raw = raw
-                    elif btype == b"moov" and ftyp_raw is not None:
-                        info = parse_init_segment(ftyp_raw, raw)
-                    elif btype == b"moof":
-                        pending_moof = raw
-                    elif btype == b"mdat" and pending_moof is not None and info is not None:
-                        sample = parse_moof_mdat(pending_moof, raw, info.timescale)
-                        pending_moof = None
-                        # FFmpeg can write headers even when capture fails. Publish
-                        # only once a real sample can immediately follow the init.
-                        if self.init_info is not info:
-                            if not sample.sample_data:
-                                continue
-                            await self._publish_init(info, backend, enc_label, mon)
-                        got_frame = True
-                        consecutive_failures = 0
-                        self.frame_count += 1
-                        self.bytes_sent += len(sample.sample_data)
+                    now = time.perf_counter()
+                    dt = now - self._last_fps_time
+                    if dt >= 1.0:
+                        self.measured_fps = round((self.frame_count - self._last_fps_frames) / dt, 1)
+                        self._last_fps_time = now
+                        self._last_fps_frames = self.frame_count
 
-                        now = time.perf_counter()
-                        dt = now - self._last_fps_time
-                        if dt >= 1.0:
-                            self.measured_fps = round((self.frame_count - self._last_fps_frames) / dt, 1)
-                            self._last_fps_time = now
-                            self._last_fps_frames = self.frame_count
-
-                        capture_ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
-                        await self.on_frame(sample, capture_ts_ms)
+                    capture_ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
+                    await self.on_frame(sample, capture_ts_ms)
 
                 rc = await proc.wait()
                 await self._kill_proc()
@@ -476,10 +499,17 @@ class VideoEncoderPipeline:
                 await self._kill_proc()
                 raise
             except Exception as exc:
-                log.exception("Unexpected encoder loop error: %s", exc)
                 await self._kill_proc()
                 if self._stop_event.is_set():
                     break
+                if use_flv:
+                    # Try this same capture backend, colors and encoder with
+                    # the original mux before considering any other change.
+                    self._flv_failed = True
+                    log.warning("Native FLV pipe failed (%r); retrying fMP4: %s",
+                                exc, " | ".join(stderr_lines[-3:]))
+                    continue
+                log.exception("Unexpected encoder loop error: %s", exc)
                 if not got_frame and backend_idx + 1 < len(backends):
                     backend_idx += 1
                     continue

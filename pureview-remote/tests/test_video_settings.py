@@ -166,6 +166,43 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.video.config.draw_mouse)
         self.assertTrue(self.cfg.video.draw_mouse)
 
+    async def test_native_fast_path_switches_once_for_mixed_viewers(self):
+        self.video._running = False
+        with patch.object(self.video, "start", new_callable=AsyncMock):
+            await self.host._ensure_pipelines_started()
+        self.assertTrue(self.video.native_only)
+        self.video._running = True
+        self.video.config.hdr_mode = "sdr"
+        await self.host._ensure_pipelines_started()
+        self.video.restart.assert_not_awaited()
+        ws = AsyncMock()
+        self.host.clients[ws] = server.ClientSession(ws=ws, remote_ip="127.0.0.1", mode="mse")
+        native_init = StreamInitInfo("video", "avc1.640033", "", b"", 1280, 720, 1000, b"")
+        with patch.object(self.udp, "on_video_init") as udp_init:
+            await self.host._on_video_init(native_init, {})
+            udp_init.assert_called_once()
+            ws.send.assert_not_called()
+        await self.host._ensure_pipelines_started()
+        self.assertFalse(self.video.native_only)
+        self.assertEqual(self.video.config.hdr_mode, "sdr")
+        await self.host._ensure_pipelines_started()
+        self.host.clients.clear()
+        await self.host._ensure_pipelines_started()
+        self.video.restart.assert_awaited_once()
+        self.assertFalse(self.video.native_only)
+        self.udp.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        self.assertFalse(self.video.native_only)
+
+    async def test_browser_can_join_existing_native_mp4_without_restart(self):
+        self.video.native_only = True
+        self.video.init_info = StreamInitInfo("video", "av01", "", b"", 1280, 720, 90000, b"mp4")
+        ws = AsyncMock()
+        self.host.clients[ws] = server.ClientSession(ws=ws, remote_ip="127.0.0.1", mode="mse")
+        await self.host._ensure_pipelines_started()
+        self.assertFalse(self.video.native_only)
+        self.video.restart.assert_not_awaited()
+
     async def test_reenable_audio_without_restarting_unchanged_stream(self):
         with patch.object(audio, "get_ffmpeg_exe", return_value="unused"):
             capture = audio.AudioStreamer(self.cfg.audio, AsyncMock(), AsyncMock())
@@ -244,7 +281,9 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.host.easytier.restart = AsyncMock()
         session = server.ClientSession(ws=AsyncMock(), remote_ip="127.0.0.1")
         peers = ", ".join(self.cfg.easytier.peers)
-        unchanged = json.dumps({"type": "set_easytier", "peers": "  " + peers, "enable_kcp": True})
+        self.cfg.easytier.dual_stack = False
+        unchanged = json.dumps({"type": "set_easytier", "peers": "  " + peers, "enable_kcp": True,
+                                "dual_stack": True, "local_dual_stack": True})
         with (
             patch.object(self.host, "_get_state_payload", return_value={}),
             patch.object(self.cfg, "save", wraps=self.cfg.save) as save,
@@ -258,6 +297,10 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
             save.assert_called_once()
             self.host.easytier.restart.assert_awaited_once()
             self.assertEqual(self.cfg.easytier.peers, ["udp://example.test:11010"])
+            self.assertFalse(self.cfg.easytier.dual_stack)
+            self.assertTrue(await self.host._apply_easytier_settings({}, local_dual_stack=True))
+            self.assertTrue(self.cfg.easytier.dual_stack)
+            self.assertEqual(self.host.easytier.restart.await_count, 2)
 
     async def test_auth_uses_live_settings_and_no_stale_codec_info(self):
         await self.send_udp(bitrate_mbps=10, persist=False)

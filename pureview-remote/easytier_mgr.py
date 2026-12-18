@@ -85,6 +85,7 @@ def _inspect_core_flags(core_exe: Path) -> set[str]:
             "--proxy-networks",
             "--default-protocol",
             "--need-p2p",
+            "--private-mode",
             "--bind-device",
             "--stun-servers",
             "--disable-ipv6",
@@ -94,6 +95,16 @@ def _inspect_core_flags(core_exe: Path) -> set[str]:
         return flags
     except Exception:
         return set()
+
+
+def mesh_listener(phys_ip: str, dual_stack: bool, proxy_tun: bool, supported: set[str]) -> tuple[str, list[str]]:
+    """Choose only EasyTier's transport binding. Never widen RPC or port forwards."""
+    # In 2.6.4 an unspecified IPv4 listener also advertises public/direct
+    # candidates and creates an optional IPv6 listener. Never expand on a
+    # proxy TUN or a core that cannot reject foreign incoming networks.
+    if dual_stack and not proxy_tun and "--private-mode" in supported:
+        return "0.0.0.0", ["--private-mode", "true"]
+    return phys_ip, []
 
 
 def _http_get(url: str, timeout: int = 30, headers: dict | None = None) -> requests.Response:
@@ -255,7 +266,8 @@ class EasyTierManager:
         proxy_tun = has_proxy_tun_adapter()
         resolved_peers = rewrite_peer_urls_bypass_fakeip(cfg.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
         self._active_rpc_port = _pick_free_port(cfg.rpc_port, 15888, host="127.0.0.1")
-        listen_port = _pick_free_port(11010, 11020, host=phys_ip, udp=True, exclude=self._active_rpc_port)
+        bind_ip, private_args = mesh_listener(phys_ip, cfg.no_tun and cfg.dual_stack, proxy_tun, supported)
+        listen_port = _pick_free_port(11010, 11020, host=bind_ip, udp=True, exclude=self._active_rpc_port)
 
         cmd: list[str] = [
             str(core_exe),
@@ -264,8 +276,9 @@ class EasyTierManager:
             # Older builds sometimes saved the IP of an unrelated GUI node in
             # ipv4. In no-TUN mode bind the service address clients actually use.
             "--ipv4", f"{cfg.target_ip}/24",
-            "-l", f"tcp://{phys_ip}:{listen_port}",
-            "-l", f"udp://{phys_ip}:{listen_port}",
+            "-l", f"tcp://{bind_ip}:{listen_port}",
+            "-l", f"udp://{bind_ip}:{listen_port}",
+            *private_args,
         ]
         # Never silently fall back to creating a TUN adapter if --help failed.
         if cfg.no_tun:

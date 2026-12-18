@@ -78,12 +78,7 @@ class UdpClient:
 
 
 class _UdpPacer:
-    """Dedicated high-precision UDP frame pacer thread with rate ceiling and keyframe protection.
-
-    Never bursts faster than EasyTier smoltcp / residential WAN capacity (hard minimum inter-packet
-    gap >= 240us, ~38 Mbps ceiling; keyframes paced at 300us, ~31 Mbps) so even giant 4K keyframes
-    arrive 100% intact instead of overflowing tail buffers!
-    """
+    """Pace UDP chunks without holding the GIL while waiting for their send deadlines."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -92,11 +87,14 @@ class _UdpPacer:
         self._retx_queue: list[tuple[tuple[str, int], list[bytes]]] = []
         self._sock: socket.socket | None = None
         self._stop = False
+        self._epoch = 0
+        self._next_send = 0.0
         self._thread: threading.Thread | None = None
 
     def start(self, sock: socket.socket) -> None:
         self.stop()
         self._sock = sock
+        self._next_send = 0.0
         self._stop = False
         self._thread = threading.Thread(target=self._run, name="udp-pacer", daemon=True)
         self._thread.start()
@@ -104,6 +102,7 @@ class _UdpPacer:
     def stop(self) -> None:
         with self._cond:
             self._stop = True
+            self._epoch += 1
             self._pending = None
             self._retx_queue.clear()
             self._cond.notify_all()
@@ -114,6 +113,8 @@ class _UdpPacer:
 
     def clear_pending(self) -> None:
         with self._cond:
+            # Also invalidate any frame or retransmission already dequeued.
+            self._epoch += 1
             self._pending = None
             self._retx_queue.clear()
 
@@ -135,33 +136,50 @@ class _UdpPacer:
             self._retx_queue.append((addr, chunks))
             self._cond.notify()
 
-    def _pace_send(self, sock: socket.socket, addrs: list[tuple[str, int]], chunks: list[bytes], gap: float) -> None:
-        n = len(chunks)
-        if n <= 8 or gap <= 0.0:
-            for pkt in chunks:
-                for addr in addrs:
+    def _pace_send(self, sock: socket.socket, addrs: list[tuple[str, int]], chunks: list[bytes],
+                   gap: float, epoch: int, *, delta: bool = False) -> None:
+        # Each chunk fans out to all viewers. Limit the number of datagrams per
+        # wake, including parity and retransmits, even after a scheduler stall.
+        if not addrs:
+            return
+        # Nondefault configurations can have more than four viewers. Spread
+        # their sends across a chunk interval, preserving each viewer's rate.
+        groups = [addrs[i:i + 4] for i in range(0, len(addrs), 4)]
+        per_chunk = len(groups)
+        limit = 4 // len(groups[0])
+        gap /= per_chunk
+        n = len(chunks) * per_chunk
+        deadline = max(time.perf_counter(), self._next_send)
+        i = 0
+        while i < n:
+            if self._stop or epoch != self._epoch:
+                return
+            # Send the first chunk immediately. Coalesce deltas at the *last*
+            # chunk's deadline. Keyframes and NACKs retain per-chunk timing.
+            batch = min(3, limit, n - i) if delta and i and n > 8 else 1
+            target = deadline + (batch - 1) * gap
+            delay = target - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            now = time.perf_counter()
+            # Small frames used to bypass pacing. Split them into bounded
+            # bursts. Otherwise catch up only as far as the clock permits.
+            due = limit if n <= 8 else batch + int(max(0, now - target) / gap)
+            count = min(due, limit, n - i)
+            deadline += count * gap
+            if deadline <= now:
+                deadline = now + gap  # Discard excess catch-up credit.
+            for _ in range(count):
+                chunk, group = divmod(i, per_chunk)
+                for addr in groups[group]:
+                    if self._stop or epoch != self._epoch:
+                        return
                     try:
-                        sock.sendto(pkt, addr)
+                        sock.sendto(chunks[chunk], addr)
                     except OSError:
                         pass
-            return
-
-        t0 = time.perf_counter()
-        for i, pkt in enumerate(chunks):
-            if self._stop:
-                return
-            if i > 0:
-                target_t = t0 + i * gap
-                rem = target_t - time.perf_counter()
-                if rem > 0.0016:
-                    time.sleep(0.001)
-                while time.perf_counter() < target_t:
-                    pass
-            for addr in addrs:
-                try:
-                    sock.sendto(pkt, addr)
-                except OSError:
-                    pass
+                i += 1
+        self._next_send = deadline
 
     def _run(self) -> None:
         timer_raised = False
@@ -180,6 +198,7 @@ class _UdpPacer:
                         self._cond.wait(timeout=0.5)
                     if self._stop:
                         return
+                    epoch = self._epoch
                     if self._retx_queue:
                         retx_item = self._retx_queue.pop(0)
                     else:
@@ -192,8 +211,7 @@ class _UdpPacer:
 
                 if retx_item is not None:
                     addr, rchunks = retx_item
-                    # Pace selective NACK retransmits at ~50 Mbps (180us gap) for instant 1-RTT recovery
-                    self._pace_send(sock, [addr], rchunks, 0.00018)
+                    self._pace_send(sock, [addr], rchunks, 0.00018, epoch)
                     continue
 
                 if frame_item is None:
@@ -201,13 +219,12 @@ class _UdpPacer:
                 addrs, chunks, is_key, target_fps = frame_item
                 n = len(chunks)
                 if is_key:
-                    # Keyframes: smooth 190us/pkt (~50 Mbps ceiling) + 1-RTT Chunk NACK safety net
-                    gap = 0.00019 if n > 8 else 0.0
+                    gap = 0.00019
                 else:
-                    # Delta frames: tight 110us gap (verified 100.0% delivery over EasyTier smoltcp, saves ~7ms/frame!)
+                    # Preserve the original 45% frame budget and 110–220 µs limits.
                     ideal = (0.45 / max(30, target_fps)) / max(1, n)
-                    gap = max(0.00011, min(0.00022, ideal)) if n > 8 else 0.0
-                self._pace_send(sock, addrs, chunks, gap)
+                    gap = max(0.00011, min(0.00022, ideal))
+                self._pace_send(sock, addrs, chunks, gap, epoch, delta=not is_key)
         finally:
             if timer_raised:
                 try:
@@ -411,7 +428,7 @@ class PureViewUdpServer:
             for c in targets:
                 c.needs_keyframe = False
 
-        # Convert MP4 mdat sample to self-contained Annex-B (H.264/HEVC) or raw OBU (AV1)
+        # Convert length-prefixed AVC/HEVC from either muxer to Annex-B. AV1 uses raw OBU.
         if self._codec_id in (CODEC_H264, CODEC_HEVC):
             prefix = self._annexb_headers if sample.is_keyframe else b""
             elem = mp4_sample_to_annexb(sample.sample_data, self._nal_len_size, header_prefix=prefix)
@@ -440,7 +457,7 @@ class PureViewUdpServer:
             self._kf_cache_fid = self._frame_id
             self._kf_cache_chunks = kmap
 
-        # Non-blocking handoff to high-precision UDP pacer thread (100% EasyTier delivery, 0 asyncio stall)
+        # Pacing runs outside the event loop that handles input and PING.
         addrs = [c.addr for c in targets]
         self._pacer.enqueue(addrs, chunks, sample.is_keyframe, self.parent.video.config.fps)
 

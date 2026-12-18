@@ -386,10 +386,19 @@ class PureViewServer:
         async with self._pipeline_lock:
             if self._has_any_client():
                 if not self.video.is_running:
+                    # Native viewers use individual access units. A browser may
+                    # require MSE init + fragment boxes for this same stream.
+                    self.video.native_only = not self.clients
                     # A native viewer's cursor preference only applies to this stream.
                     if single_cursor:
                         self.video.config.draw_mouse = False
                     await self.video.start()
+                elif self.clients and self.video.native_only:
+                    # Keep the compatible container until idle. A browser
+                    # leaving or a second one joining must not trigger a restart.
+                    self.video.native_only = False
+                    if self.video.init_info is None or not self.video.init_info.init_segment:
+                        await self.video.restart(self.video.config)
                 if self.config.audio.enabled and not self.audio.is_running:
                     await self.audio.start()
                 if self.clients and (self._abr_task is None or self._abr_task.done()):
@@ -408,6 +417,7 @@ class PureViewServer:
                         pass
                     self._abr_task = None
                 await self.video.stop()
+                self.video.native_only = False
                 self.udp.clear_video_queue()
                 self.video.config = replace(self.config.video)
                 self._base_fps = self.config.video.fps
@@ -579,6 +589,9 @@ class PureViewServer:
             self.udp.notify_video_settings(update)
             await self._broadcast_json(update)
         self.udp.on_video_init(info, runtime_meta)
+        if not info.init_segment:
+            # A new web client may still be waiting for the pipeline lock.
+            return
         msg = {
             "type": "video_init",
             "stream": info.to_meta_dict(),
@@ -594,7 +607,7 @@ class PureViewServer:
     async def _on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
         if self.udp.client_count > 0:
             await self.udp.on_video_frame(sample, capture_ts_ms)
-        if not self.clients:
+        if not self.clients or not sample.raw_fragment:
             return
 
         flags = 1 if sample.is_keyframe else 0
@@ -818,7 +831,7 @@ class PureViewServer:
             await self._ensure_pipelines_started()
 
             # Send current init info immediately if encoder was already running
-            if self.video.init_info is not None:
+            if self.video.init_info is not None and self.video.init_info.init_segment:
                 await self._send_json(ws, {
                     "type": "video_init",
                     "stream": self.video.init_info.to_meta_dict(),
@@ -869,7 +882,7 @@ class PureViewServer:
             if ack_seq > sess.last_acked_seq:
                 sess.last_acked_seq = ack_seq
 
-    async def _apply_easytier_settings(self, msg: dict) -> bool:
+    async def _apply_easytier_settings(self, msg: dict, *, local_dual_stack: bool | None = None) -> bool:
         async with self._easytier_lock:
             current = self.config.easytier
             peers_in = msg.get("peers", current.peers)
@@ -886,6 +899,8 @@ class PureViewServer:
                 # Pairing credentials are managed on the host, never by a remote viewer.
                 ipv4=str(msg.get("ipv4", current.ipv4)),
                 peers=peers_list,
+                # Only a local action can change which interfaces accept mesh traffic.
+                dual_stack=current.dual_stack if local_dual_stack is None else local_dual_stack,
                 enable_kcp=bool(msg.get("enable_kcp", current.enable_kcp)),
             ).sanitize()
             ec.ensure_secrets()

@@ -106,8 +106,9 @@ class _HostEngine:
         # Tk must keep processing worker callbacks while shutdown is in progress.
         return asyncio.run_coroutine_threadsafe(self._stop_async(), self.loop)
 
-    def save_settings(self, *, reload_network: bool = False, peers: list[str] | None = None) -> None:
-        asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers), self.loop)
+    def save_settings(self, *, reload_network: bool = False, peers: list[str] | None = None,
+                      dual_stack: bool | None = None) -> None:
+        asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers, dual_stack), self.loop)
 
     def change_access(self, unattended: bool, pin: str = "", password: str = ""):
         return asyncio.run_coroutine_threadsafe(self._change_access_async(unattended, pin, password), self.loop)
@@ -237,21 +238,24 @@ class _HostEngine:
             if was_running:
                 await self._start_locked()
 
-    async def _save_settings_async(self, reload_network: bool, peers: list[str] | None = None) -> None:
+    async def _save_settings_async(self, reload_network: bool, peers: list[str] | None = None,
+                                   dual_stack: bool | None = None) -> None:
         async with self._settings_lock:
             try:
                 server = self.server
                 if peers is not None and server is not None and self.running:
-                    await server._apply_easytier_settings({"peers": peers})
+                    await server._apply_easytier_settings({"peers": peers}, local_dual_stack=dual_stack)
                 else:
-                    previous_peers = self.config.easytier.peers
+                    previous = self.config.easytier
                     if peers is not None:
-                        self.config.easytier.peers = peers
+                        self.config.easytier = replace(
+                            previous, peers=peers, dual_stack=previous.dual_stack if dual_stack is None else dual_stack,
+                        ).sanitize()
                     try:
                         await asyncio.to_thread(self.config.save, CONFIG_PATH)
                     except Exception:
                         if peers is not None:
-                            self.config.easytier.peers = previous_peers
+                            self.config.easytier = previous
                         raise
                     if reload_network and server is not None and self.running:
                         async with server._easytier_lock:
@@ -303,7 +307,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.4.1 · 2K/4K 原画远控")
+        self.root.title("PureView Remote v1.4.2 · 2K/4K 原画远控")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -1080,6 +1084,7 @@ class PureViewGUI:
             auth_code=code,
             password_mode=use_password,
             peers=self.config.easytier.peers,
+            dual_stack=self.config.easytier.dual_stack,
             remote_ip=self.config.easytier.target_ip,
             remote_port=self.config.port,
             use_tls=self.config.use_tls,
@@ -1204,7 +1209,6 @@ class PureViewGUI:
         dlg.transient(self.root)
         dlg.title("EasyTier 中继/打洞节点设置")
         dlg.configure(bg=BG)
-        dlg.geometry("460x290")
         dlg.resizable(False, False)
         _apply_windows_dark_titlebar(dlg)
 
@@ -1212,7 +1216,18 @@ class PureViewGUI:
         var_peers = tk.StringVar(value=", ".join(self.config.easytier.peers))
         tk.Entry(dlg, textvariable=var_peers, bg=INPUT_BG, fg=TEXT, insertbackground=ACCENT, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=(MONO_FAMILY, 10)).pack(fill="x", padx=20, ipady=7)
 
-        tk.Label(dlg, text="当前节点未修改时不会重连。更改节点可能会暂时中断组网连接。\n建议选择你信任的节点。网络延迟和可用带宽因线路而异。", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8), justify="left").pack(anchor="w", padx=20, pady=(12, 14))
+        dual_stack = tk.BooleanVar(value=self.config.easytier.dual_stack)
+        tk.Checkbutton(
+            dlg, text="扩展直连（IPv4 / IPv6）", variable=dual_stack, bg=BG, fg=TEXT,
+            selectcolor=INPUT_BG, activebackground=BG, activeforeground=TEXT, font=(FONT_FAMILY, 10),
+        ).pack(anchor="w", padx=16, pady=(12, 4))
+        tk.Label(
+            dlg, text="开启后，内置 EasyTier 可在多个网卡上尝试私有组网直连。\n"
+            "检测到代理 TUN 时沿用原网卡。直连失败仍可使用中继。\n"
+            "若中继延迟一直偏高，两端可改用同一台就近、可信的高速中继。\n"
+            "更改设置会重启本机组网服务，控制端下次连接时生效。",
+            bg=BG, fg=MUTED, font=(FONT_FAMILY, 9), justify="left",
+        ).pack(anchor="w", padx=20, pady=(0, 14))
 
         def _save() -> None:
             peers = [p.strip() for p in var_peers.get().replace("\n", ",").split(",") if p.strip()]
@@ -1220,17 +1235,17 @@ class PureViewGUI:
                 messagebox.showwarning("节点为空", "请填写一个节点，或恢复默认节点。", parent=dlg)
                 return
             peers = replace(self.config.easytier, peers=peers).sanitize().peers
-            if peers != self.config.easytier.peers:
+            if peers != self.config.easytier.peers or dual_stack.get() != self.config.easytier.dual_stack:
                 self._log_from_thread("正在后台保存并应用节点设置…")
-                self.host.save_settings(reload_network=True, peers=peers)
+                self.host.save_settings(reload_network=True, peers=peers, dual_stack=dual_stack.get())
             dlg.destroy()
 
         def _reset_default() -> None:
             var_peers.set(", ".join(DEFAULT_EASYTIER_PEERS))
 
         brow = tk.Frame(dlg, bg=BG)
-        brow.pack(fill="x", padx=20)
-        self._make_btn(brow, "🔄 恢复国内高速默认", _reset_default, font_size=9, pady=8).pack(side="left", padx=(0, 8))
+        brow.pack(fill="x", padx=20, pady=(0, 18))
+        self._make_btn(brow, "🔄 恢复默认节点", _reset_default, font_size=9, pady=8).pack(side="left", padx=(0, 8))
         self._make_btn(brow, "保存并生效", _save, bg=PRIMARY, hover=PRIMARY_HOVER, bold=True, pady=8).pack(side="right", fill="x", expand=True)
 
     def _show_window(self) -> None:

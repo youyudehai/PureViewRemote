@@ -4,9 +4,11 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.4.1 直连优先
+## v1.4.2 跨网直连与画面延迟
 
-两端从托盘退出旧版再更新，沿用 v1.4 的设备码、连接密码和长期授权。连接时优先局域网或跨网 P2P。若网络限制直连，仍可通过中继连接。建立直连后会自动更新当前窗口的路径和临时画质限制。[连接故障排查](pureview-remote/README.md#跨网连接与排查)
+两端从托盘退出旧版再更新，沿用 v1.4 的设备码、连接密码和长期授权。新版默认扩展 EasyTier 的 IPv4 和 IPv6 直连尝试，无法直连时保留中继。可在本机「节点设置」关闭扩展直连。
+
+仅桌面客户端观看时，H.264 和 HEVC 优先逐帧发送，减少等待，不改变已保存的画质。按 **F8** 查看最近 10 秒的往返延迟、波动和解码耗时。若静止和拖动时中继 RTT 都偏高，请先检查直连条件和中继位置。[连接与延迟排查](pureview-remote/README.md#画质与延迟)
 
 ## 连接与画面设置
 
