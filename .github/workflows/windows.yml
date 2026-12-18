@@ -24,10 +24,10 @@ jobs:
     env:
       PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           architecture: x64
@@ -35,7 +35,7 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
       - name: Offline regression tests
-        run: python -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files

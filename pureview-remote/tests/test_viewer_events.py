@@ -37,7 +37,9 @@ class ViewerEventTests(unittest.TestCase):
             push(sdl2.SDL_QUIT)
 
         with (
-            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+            patch.object(viewer, "disable_udp_connreset"),
+            patch.object(viewer, "_detect_preferred_hwaccel", return_value=None),
             patch.object(viewer.socket, "socket"),
             patch.object(viewer, "enable_dpi_awareness"),
             patch.object(viewer, "_render_status_splash_bgra", return_value=bytes(1280*720*4)),
@@ -58,7 +60,12 @@ class ViewerEventTests(unittest.TestCase):
 
 class RelayAndSettingsTests(unittest.TestCase):
     def setUp(self):
-        with patch.object(viewer.socket, "socket"):
+        with (
+            patch.object(viewer.socket, "socket"),
+            # Never pass a mock socket descriptor into native Winsock.
+            patch.object(viewer, "disable_udp_connreset"),
+            patch.object(viewer, "_detect_preferred_hwaccel", return_value=None),
+        ):
             self.v = viewer.NativeRemoteViewer("localhost", 0, "")
         self.v.send_ctrl_reliable = Mock()
 
@@ -71,6 +78,34 @@ class RelayAndSettingsTests(unittest.TestCase):
         v._apply_video_choice({"type": "set_video", **original, "fps": 30}, original)
         v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "fps": 30})
         self.assertTrue(v._user_manual_config)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
+    def test_apply_and_reopen_tk_dialog(self):
+        tk = viewer.tk
+        original_mainloop = tk.Tk.mainloop
+
+        def test_mainloop(win):
+
+            def widgets(parent):
+                for widget in parent.winfo_children():
+                    yield widget
+                    yield from widgets(widget)
+
+            def submit():
+                controls = list(widgets(win))
+                next(w for w in controls if isinstance(w, tk.Scale)).set(12)
+                next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置").invoke()
+
+            win.after(100, submit)
+            win.after(3000, win.destroy)
+            return original_mainloop(win)
+
+        for count in (1, 2):
+            with patch.object(tk.Tk, "mainloop", test_mainloop):
+                self.v._run_settings_tk()
+            self.assertFalse(self.v._settings_open)
+            self.assertEqual(self.v.send_ctrl_reliable.call_count, count)
+            self.assertEqual(self.v.send_ctrl_reliable.call_args.args[0], {"type": "set_video", "bitrate_mbps": 12})
 
     def test_direct_link_never_downshifts(self):
         v = self.v
