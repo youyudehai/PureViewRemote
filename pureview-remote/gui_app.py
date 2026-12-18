@@ -1458,7 +1458,12 @@ class PureViewGUI:
         ).pack(fill="x", padx=22, pady=(10, 0))
 
     def _open_node_settings(self) -> None:
+        current_dialog = getattr(self, "_node_editor", None)
+        if current_dialog and current_dialog.winfo_exists():
+            current_dialog.lift()
+            return
         dlg = tk.Toplevel(self.root, bg=BG)
+        self._node_editor = dlg
         dlg.transient(self.root)
         dlg.title("节点设置")
         dlg.resizable(False, False)
@@ -1552,6 +1557,9 @@ class PureViewGUI:
 
         def show_count(*_):
             nodes = selected()
+            test = self._diagnostics
+            if test and test.window.master is dlg and test.urls != nodes:
+                test.window.destroy()
             text = (
                 "多节点选路已就绪，同跳数中继优先走总延迟较低的线路"
                 if has_multiple_relays(nodes)

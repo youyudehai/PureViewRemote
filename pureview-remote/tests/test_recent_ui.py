@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import device_history
 from config import AppConfig
+from tests import destroy_tk_root
 
 DEVICE = "12345678"
 OTHER = "87654321"
@@ -53,7 +54,7 @@ class RecentDeviceTests(unittest.TestCase):
         gui.config.ensure_secrets()
         gui.config.save(self.path)
         gui.root = gui_app.tk.Tk()
-        self.addCleanup(gui.root.destroy)
+        self.addCleanup(destroy_tk_root, gui.root)
         gui.root.withdraw()
         gui.show_pin = gui._exiting = gui._changing_access = False
         gui.client_tunnel = gui._approval_window = None

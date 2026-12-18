@@ -18,6 +18,8 @@ def connector(url: object) -> str:
     """Canonical transport and endpoint, excluding credentials and URL options."""
     if isinstance(url, dict):
         url = url.get("url")
+    if not isinstance(url, str):
+        return ""
     address = _endpoint(url)
     return f"{url.partition(':')[0].lower()}://{address}" if address else ""
 

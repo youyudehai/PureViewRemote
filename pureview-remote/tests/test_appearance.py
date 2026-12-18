@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import appearance
+from tests import destroy_tk_root
 
 
 class AppearanceTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class AppearanceTests(unittest.TestCase):
 
         g = m.PureViewGUI.__new__(m.PureViewGUI)
         g.root = tk.Tk()
-        self.addCleanup(g.root.destroy)
+        self.addCleanup(destroy_tk_root, g.root)
         g.root.configure(bg=m.BG)
         g.root.geometry("880x590")
         g.config = AppConfig(device_id="11112222", pin="888888")

@@ -116,7 +116,6 @@ class NodeDiagnostics:
         app._action(actions, "返回设置", win.destroy, pixels=36).pack(side="right", padx=p(10))
         win.bind("<Escape>", lambda e: win.destroy())
         win.bind("<Destroy>", self._close)
-        win.grab_set()
         self._start()
 
     def _start(self):
@@ -157,6 +156,8 @@ class NodeDiagnostics:
     def _close(self, event):
         if event.widget is self.window:
             self.stop.set()
+            if self.app._diagnostics is self:
+                self.app._diagnostics = None
             if self.timer is not None:
                 self.window.after_cancel(self.timer)
                 self.timer = None
@@ -176,6 +177,7 @@ class NodeDiagnostics:
             self.page_label.configure(text=f"{self.page + 1} / {count}")
         start = self.page * self.page_size
         for i, url in enumerate([None, *self.urls[start:start + self.page_size]]):
+            metric = None
             row = tk.Frame(table, bg=SOFT if not i else CARD if i % 2 else FIELD)
             row.pack(fill="x")
             for col, width in enumerate((232, 68, 98, 94, 102)):
@@ -195,7 +197,7 @@ class NodeDiagnostics:
                 accent = BLUE if metric else SECONDARY
             for col, text in enumerate(fields):
                 fg = accent if col == 4 else INK if i else SECONDARY
-                if i and col == 3 and metric and metric.loss_pct:
+                if col == 3 and metric and metric.loss_pct:
                     fg = "#eab963"
                 cell = app._caption(row, text, fg=fg, bold=bool(i and col == 2))
                 cell.grid(row=0, column=col, padx=(p(12), 0) if not col else 0,
