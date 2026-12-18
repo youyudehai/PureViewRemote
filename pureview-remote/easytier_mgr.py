@@ -67,6 +67,8 @@ def _inspect_core_flags(core_exe: Path) -> set[str]:
             [str(core_exe), "--help"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -74,7 +76,6 @@ def _inspect_core_flags(core_exe: Path) -> set[str]:
         flags: set[str] = set()
         for candidate in (
             "--enable-kcp-proxy",
-            "--latency-first",
             "--multi-thread",
             "--rpc-portal",
             "--hostname",
@@ -195,15 +196,22 @@ def download_easytier(
     return core, cli
 
 
-def _pick_free_port(preferred: int, fallback_start: int, count: int = 80) -> int:
-    for port in [preferred] + list(range(fallback_start, fallback_start + count)):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("0.0.0.0", port))
+def _pick_free_port(preferred: int, fallback_start: int, count: int = 80, *,
+                    host: str = "0.0.0.0", udp: bool = False, exclude: int | None = None) -> int:
+    """The mesh shares one TCP/UDP listener port. RPC only needs loopback TCP."""
+    for port in dict.fromkeys([preferred, *range(fallback_start, fallback_start + count)]):
+        if port == exclude:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+                tcp.bind((host, port))
+                if udp:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                        datagram.bind((host, port))
                 return port
-            except OSError:
-                continue
-    return preferred
+        except OSError:
+            continue
+    raise OSError("无法为 EasyTier 分配可用的本机端口")
 
 
 @dataclass
@@ -243,30 +251,32 @@ class EasyTierManager:
     def build_command(self, core_exe: Path) -> list[str]:
         cfg = self.config.sanitize()
         supported = _inspect_core_flags(core_exe)
-        listen_port = _pick_free_port(11010, 11020)
-        self._active_rpc_port = _pick_free_port(cfg.rpc_port, 15888)
         phys_ip = get_physical_lan_ip() or "0.0.0.0"
         proxy_tun = has_proxy_tun_adapter()
         resolved_peers = rewrite_peer_urls_bypass_fakeip(cfg.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        self._active_rpc_port = _pick_free_port(cfg.rpc_port, 15888, host="127.0.0.1")
+        listen_port = _pick_free_port(11010, 11020, host=phys_ip, udp=True, exclude=self._active_rpc_port)
 
         cmd: list[str] = [
             str(core_exe),
             "--network-name", cfg.network_name,
             "--network-secret", cfg.network_secret,
-            "--ipv4", f"{cfg.ipv4}/24",
+            # Older builds sometimes saved the IP of an unrelated GUI node in
+            # ipv4. In no-TUN mode bind the service address clients actually use.
+            "--ipv4", f"{cfg.target_ip}/24",
             "-l", f"tcp://{phys_ip}:{listen_port}",
             "-l", f"udp://{phys_ip}:{listen_port}",
         ]
-        # Zero-admin userspace mode: EasyTier smoltcp natively routes 10.126.126.1 -> host localhost for BOTH TCP & bidirectional UDP!
-        if cfg.no_tun and "--no-tun" in supported and "--use-smoltcp" in supported:
+        # Never silently fall back to creating a TUN adapter if --help failed.
+        if cfg.no_tun:
             cmd += ["--no-tun", "--use-smoltcp"]
         for peer in resolved_peers:
             cmd += ["--peers", peer]
         # Only enable KCP proxy in TUN mode; in no-tun smoltcp port-forward mode KCP proxy breaks forwarding
         if cfg.enable_kcp and not cfg.no_tun and "--enable-kcp-proxy" in supported:
             cmd.append("--enable-kcp-proxy")
-        if cfg.latency_first and "--latency-first" in supported:
-            cmd.append("--latency-first")
+        # Keep EasyTier's default shortest path preference. Proactively punch
+        # direct links while allowing relay fallback on restrictive networks.
         if "--default-protocol" in supported:
             cmd += ["--default-protocol", "udp"]
         if "--need-p2p" in supported:
@@ -275,14 +285,16 @@ class EasyTierManager:
         if "--stun-servers" in supported:
             cmd += ["--stun-servers"] + list(DEFAULT_CHINA_STUN_SERVERS)
         if proxy_tun:
-            # Do NOT bind-device when Clash Meta TUN (198.18.0.1) owns default metric-0 route!
+            # Avoid selecting a proxy's virtual adapter as the physical uplink.
+            if cfg.no_tun and "--bind-device" in supported:
+                cmd += ["--bind-device", "false"]
             if "--disable-ipv6" in supported:
                 cmd.append("--disable-ipv6")
         elif "--bind-device" in supported:
             cmd += ["--bind-device", "true"]
         if "--multi-thread" in supported:
             cmd.append("--multi-thread")
-        if "--rpc-portal" in supported:
+        if cfg.no_tun or "--rpc-portal" in supported:
             cmd += ["--rpc-portal", f"127.0.0.1:{self._active_rpc_port}"]
         if "--hostname" in supported:
             cmd += ["--hostname", "PureView-PC"]
@@ -299,6 +311,8 @@ class EasyTierManager:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=2,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -309,8 +323,8 @@ class EasyTierManager:
         return None
 
     def _detect_external_easytier(self) -> str | None:
-        """Check if user is already running EasyTier GUI / service on default RPC port 15888."""
-        node = self._query_cli_json("node", rpc_port=15888)
+        """Only explicit TUN setups may use an existing node on the configured RPC port."""
+        node = self._query_cli_json("node", rpc_port=self.config.rpc_port)
         if isinstance(node, dict):
             ip = str(node.get("ipv4_addr") or node.get("ipv4") or "").split("/")[0].strip()
             if ip:
@@ -330,24 +344,26 @@ class EasyTierManager:
             log.warning(self._last_error)
             return False
 
-        # Reuse already running EasyTier GUI/service if present
-        ext_ip = await asyncio.to_thread(self._detect_external_easytier)
-        if ext_ip:
-            self._external_running = True
-            self.config.ipv4 = ext_ip
-            log.info("Detected existing running EasyTier node at %s; reusing it.", ext_ip)
-            return True
+        # A reachable RPC service is not evidence that it joined this device's
+        # private network. Always start our own credentialed userspace node.
+        self._external_running = False
+        if not self.config.no_tun:
+            ext_ip = await asyncio.to_thread(self._detect_external_easytier)
+            if ext_ip == self.config.target_ip:
+                self._external_running = True
+                self._active_rpc_port = self.config.rpc_port
+                log.info("Using existing EasyTier TUN node at %s.", ext_ip)
+                return True
+            if not is_windows_admin():
+                self._last_error = "EasyTier 虚拟网卡模式需要管理员权限（或保持默认无网卡模式即可免管理员启动）"
+                log.warning(self._last_error)
+                return False
 
-        # Only TUN mode requires Windows Administrator privileges
-        if not self.config.no_tun and not is_windows_admin():
-            self._last_error = "EasyTier 虚拟网卡模式需要管理员权限（或保持默认无网卡模式即可免管理员启动）"
-            log.warning(self._last_error)
-            return False
-
-        cmd = self.build_command(core_exe)
-        log.info("Starting EasyTier P2P mesh (network=%s, ipv4=%s)", self.config.network_name, self.config.ipv4)
         self._log_tail.clear()
         try:
+            # --help and peer DNS resolution can take several seconds.
+            cmd = await asyncio.to_thread(self.build_command, core_exe)
+            log.info("Starting EasyTier P2P mesh (network=%s, ipv4=%s)", self.config.network_name, self.config.target_ip)
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(core_exe.parent),
@@ -379,7 +395,7 @@ class EasyTierManager:
                 line = await proc.stdout.readline()
                 if not line:
                     break
-                text = line.decode(errors="ignore").strip()
+                text = line.decode("utf-8", errors="replace").strip()
                 if text:
                     self._log_tail.append(text)
                     if len(self._log_tail) > 40:
@@ -466,7 +482,7 @@ class EasyTierManager:
             note = "尚未下载 EasyTier 核心文件（请先运行「下载EasyTier组件.bat」）"
         elif running:
             if connected_connectors > 0:
-                note = f"已连入公网打洞节点 ({connected_connectors}/{max(1, total_connectors)}) · 可跨外网 P2P 直连"
+                note = f"已连入公网打洞节点 ({connected_connectors}/{max(1, total_connectors)}) · 直连优先，可使用中继"
             else:
                 note = "正在连接公网打洞节点（局域网已可直接连接；若持续未连入可点 ⚙️ 换节点）"
         elif self._last_error:

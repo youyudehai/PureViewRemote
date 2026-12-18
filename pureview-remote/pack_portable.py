@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from build_exe import DIST_DIR, build_single_exe
 
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
-USAGE = """PureView Remote v1.4 · Windows 64 位
+USAGE = """PureView Remote v1.4.1 · Windows 64 位
 
 1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
    替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。

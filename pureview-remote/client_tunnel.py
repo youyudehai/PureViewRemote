@@ -6,11 +6,13 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import socket
 import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -21,13 +23,26 @@ import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
 from easytier_mgr import find_easytier_binaries
 from lan_discovery import discover_host_on_lan
+from link_route import UNKNOWN_ROUTE, inspect_peers
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
 from pairing import derive_easytier_credentials, format_device_id, normalize_device_id
 from paths import RESOURCE_DIR, is_frozen
+from route_channel import RouteChannel
 from tls_cert import get_der_spki_pin
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 
 log = logging.getLogger("pureview.client_tunnel")
+
+MESH_TIMEOUT = 30.0
+DIRECT_GRACE = 2.0
+
+
+def _client_ip(target: str, previous: str = "") -> str:
+    # With DHCP the first device to join may claim the host's .1 address.
+    # EasyTier would then forward to its own OS instead of across the mesh.
+    remote = ipaddress.IPv4Interface(target).ip
+    network = ipaddress.IPv4Network((remote, 24), strict=False)
+    return secrets.choice([str(ip) for ip in network.hosts() if ip != remote and str(ip) != previous])
 
 
 def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str) -> subprocess.Popen:
@@ -58,16 +73,20 @@ def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_i
         )
 
 
-def _find_free_port(start: int, count: int = 80, udp: bool = False) -> int:
-    sock_type = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
+def _find_free_port(start: int, count: int = 80, udp: bool = False, *, listener: bool = False) -> int:
+    address = "0.0.0.0" if listener else "127.0.0.1"
+    protocols = (socket.SOCK_DGRAM, socket.SOCK_STREAM) if listener else (
+        socket.SOCK_DGRAM if udp else socket.SOCK_STREAM,
+    )
     for port in range(start, start + count):
-        with socket.socket(socket.AF_INET, sock_type) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return start
+        try:
+            for protocol in protocols:
+                with socket.socket(socket.AF_INET, protocol) as s:
+                    s.bind((address, port))
+            return port
+        except OSError:
+            continue
+    raise OSError("没有可用的本机端口")
 
 
 def _fetch_server_spki_pin(host: str, port: int, timeout: float = 3.0) -> str:
@@ -111,26 +130,25 @@ def _parse_direct_address(raw: str, default_port: int = 8443) -> tuple[str, int]
 
 
 def _probe_udp_hello(host: str, udp_port: int, timeout: float = 1.2) -> bool:
-    """Stateless native UDP readiness probe (retries once so EasyTier smoltcp binds UDP socket on first packet)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    disable_udp_connreset(sock)
-    sock.settimeout(min(0.45, timeout / 2.0))
-    try:
-        import time as _time
-        end_t = _time.monotonic() + timeout
-        while _time.monotonic() < end_t:
+    """Only accept a readiness reply from the requested address and port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        disable_udp_connreset(sock)
+        try:
+            sock.connect((host, udp_port))
+        except (OSError, OverflowError):
+            return False
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(min(0.4, remaining))
             try:
-                sock.sendto(MAGIC + bytes([C_HELLO]), (host, udp_port))
-                data, _ = sock.recvfrom(64)
-                if len(data) >= 3 and data[:2] == MAGIC and data[2] == S_HELLO_OK:
+                sock.send(MAGIC + bytes([C_HELLO]))
+                if sock.recv(64) == MAGIC + bytes([S_HELLO_OK]):
                     return True
             except (socket.timeout, ConnectionResetError):
                 continue
             except OSError:
                 return False
         return False
-    finally:
-        sock.close()
 
 
 class EasyTierClientTunnel:
@@ -145,7 +163,6 @@ class EasyTierClientTunnel:
         remote_port: int = 8443,
         use_tls: bool = True,
         enable_kcp: bool = False,
-        latency_first: bool = True,
         on_status: Callable[[str, str], None] | None = None,
         password_mode: bool = False,
     ) -> None:
@@ -158,7 +175,6 @@ class EasyTierClientTunnel:
         self.remote_port = remote_port
         self.remote_udp_port = remote_port + 1
         self.use_tls = use_tls
-        self.latency_first = latency_first
         self.on_status = on_status
 
         self._proc: subprocess.Popen | None = None
@@ -174,65 +190,77 @@ class EasyTierClientTunnel:
         self.connected: bool = False
         self.link_summary: str = ""
         self.is_direct_lan: bool = False
+        self._mode = ""
+        self._channel: RouteChannel | None = None
 
     def _emit(self, state: str, msg: str) -> None:
         if self.on_status:
             self.on_status(state, msg)
 
     def start(self, auto_open_window: bool = True) -> None:
-        self.stop()
+        if self._thread and self._thread.is_alive():
+            return
         self._stop_evt.clear()
         self._thread = threading.Thread(
-            target=self._run,
+            target=self._worker,
             args=(auto_open_window,),
             name="easytier-client-tunnel",
             daemon=True,
         )
         self._thread.start()
 
-    def stop(self) -> None:
+    def cancel(self) -> None:
+        # Never join the worker from Tk while it is posting a status to Tk.
         self._stop_evt.set()
         self.connected = False
-        vp = self._viewer_proc
-        self._viewer_proc = None
-        if vp is not None and vp.poll() is None:
-            try:
-                vp.terminate()
-            except Exception:
-                pass
-        proc = self._proc
-        self._proc = None
+
+    def stop(self) -> None:
+        self.cancel()
+        if self._thread and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=5.0)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen | None) -> None:
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=2.0)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 try:
                     proc.kill()
-                except Exception:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
-        if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=2.0)
-        self._thread = None
+
+    def _worker(self, auto_open_window: bool) -> None:
+        try:
+            self._run(auto_open_window)
+        except Exception as exc:
+            # An exception from Popen may contain sensitive command arguments.
+            log.warning("Tunnel startup or monitoring failed (%s)", type(exc).__name__)
+            if not self._stop_evt.is_set():
+                self._emit("error", "连接未完成，请检查本机可用端口、节点设置和目标地址后重试。")
+        finally:
+            self.connected = False
+            self._terminate(self._viewer_proc)
+            self._terminate(self._proc)
+            self._viewer_proc = self._proc = None
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
 
     def open_window(self) -> bool:
         """Launch the 100% Native Non-Browser SDL2 Direct3D11 Remote Viewer window."""
-        if not self.local_udp_port:
+        if not self.local_udp_port or self._stop_evt.is_set():
             return False
         if self._viewer_proc is not None and self._viewer_proc.poll() is None:
             return True
 
         base_label = format_device_id(self.device_id) if self.device_id else self.connect_host
-        is_relay_mode = False
         if self.is_direct_lan:
             mode_tag = "局域网直连"
-        elif "P2P" in self.link_summary:
-            mode_tag = "P2P直连"
-        elif self.link_summary:
-            mode_tag = "国内中继"
-            is_relay_mode = True
         else:
-            mode_tag = ""
+            mode_tag = {"direct": "P2P直连", "relay": "中继"}.get(self._mode, UNKNOWN_ROUTE)
         label = f"{base_label}·{mode_tag}" if mode_tag else base_label
         base_args = [
             "--host", self.connect_host,
@@ -240,7 +268,9 @@ class EasyTierClientTunnel:
             "--name", socket.gethostname(),
             "--label", label,
         ]
-        if is_relay_mode:
+        if self._channel and self._channel.name:
+            base_args += ["--route-channel", self._channel.name]
+        if self._mode == "relay":
             base_args.append("--relay")
         if is_frozen():
             cmd = [sys.executable, "--viewer"] + base_args
@@ -251,6 +281,7 @@ class EasyTierClientTunnel:
         try:
             self._viewer_proc = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id)
         except (OSError, ValueError):
+            self.cancel()
             self._emit("error", "无法启动原生窗口或传递连接凭据，请重新连接。")
             return False
         return True
@@ -265,7 +296,7 @@ class EasyTierClientTunnel:
         webbrowser.open(f"{scheme}://{host_fmt}:{self.local_tcp_port}/#name={host_name}")
         return True
 
-    def _query_cli_json(self, subcmd: str):
+    def _query_cli_json(self, subcmd: str, timeout: float = 1.0):
         _, cli = find_easytier_binaries()
         if not cli or not self.rpc_port:
             return None
@@ -273,8 +304,8 @@ class EasyTierClientTunnel:
             r = subprocess.run(
                 [str(cli), "-p", f"127.0.0.1:{self.rpc_port}", "-o", "json", subcmd],
                 capture_output=True,
-                text=True,
-                timeout=2,
+                encoding="utf-8", errors="replace",
+                timeout=timeout,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if r.returncode == 0 and r.stdout.strip():
@@ -282,37 +313,6 @@ class EasyTierClientTunnel:
         except Exception:
             pass
         return None
-
-    def _inspect_easytier_progress(self) -> tuple[bool, bool, bool, str]:
-        peers = self._query_cli_json("peer")
-        has_pub = False
-        found_target = False
-        is_p2p = False
-        summary = ""
-        if isinstance(peers, list):
-            for p in peers:
-                if not isinstance(p, dict):
-                    continue
-                hn = str(p.get("hostname") or "")
-                ip = str(p.get("ipv4") or "")
-                if hn.startswith("PublicServer_"):
-                    has_pub = True
-                if hn.startswith("PureView") or ip.startswith("10.126.126.1"):
-                    found_target = True
-                    cost_raw = str(p.get("cost") or "")
-                    if cost_raw == "p2p":
-                        is_p2p = True
-                        cost = "P2P 点对点直连 (原生 UDP)"
-                    else:
-                        cost = f"国内中继({cost_raw})·原生 UDP"
-                    lat = f"{p.get('lat_ms')} ms" if p.get("lat_ms") else "-"
-                    proto = p.get("tunnel_proto") or "udp"
-                    summary = f"{cost} · {lat} · {proto}"
-        if not has_pub:
-            conns = self._query_cli_json("connector")
-            if isinstance(conns, list):
-                has_pub = any(isinstance(c, dict) and str(c.get("status", "")).lower() == "connected" for c in conns)
-        return has_pub, found_target, is_p2p, summary
 
     def _run(self, auto_open_window: bool) -> None:
         # Path 0: Direct IP / Domain input (e.g. 192.168.1.5)
@@ -322,13 +322,15 @@ class EasyTierClientTunnel:
             udp_port = port + 1
             self._emit("connecting", f"正在原生 UDP 直连 {host}:{udp_port}...")
             if _probe_udp_hello(host, udp_port, timeout=2.5):
+                if self._stop_evt.is_set():
+                    return
                 self.connect_host = host
                 self.local_tcp_port = port
                 self.local_udp_port = udp_port
                 self.is_direct_lan = True
                 self.connected = True
                 self.link_summary = f"直接原生 UDP 连接 ({host}:{udp_port})"
-                self._emit("connected", f"已直连 {host}（原生 UDP 满速零缓冲）")
+                self._emit("connected", f"直连通道就绪 · {host} · 原生 UDP")
                 if auto_open_window:
                     self.open_window()
                 while not self._stop_evt.is_set():
@@ -344,21 +346,26 @@ class EasyTierClientTunnel:
             lan_ip, lan_port, lan_tls = lan_found
             lan_udp = lan_port + 1
             if _probe_udp_hello(lan_ip, lan_udp, timeout=1.2):
+                if self._stop_evt.is_set():
+                    return
                 self.connect_host = lan_ip
                 self.local_tcp_port = lan_port
                 self.local_udp_port = lan_udp
                 self.use_tls = lan_tls
                 self.is_direct_lan = True
                 self.connected = True
-                self.link_summary = f"同局域网原生 UDP 满速直连 ({lan_ip})"
-                self._emit("connected", f"局域网秒连成功 · {self.link_summary}")
+                self.link_summary = f"局域网 UDP 直连 ({lan_ip})"
+                self._emit("connected", f"通道就绪 · {self.link_summary}")
                 if auto_open_window:
                     self.open_window()
                 while not self._stop_evt.is_set():
                     self._stop_evt.wait(1.0)
                 return
 
-        # Path 2: Cross-Internet EasyTier Native UDP Port-Forward (41+ Mbps, zero smoltcp TCP choke!)
+        if self._stop_evt.is_set():
+            return
+
+        # Cross-network session over an authenticated EasyTier mesh.
         core, _ = find_easytier_binaries()
         if core is None:
             self._emit("error", "未找到内置 EasyTier 核心文件")
@@ -373,110 +380,167 @@ class EasyTierClientTunnel:
         else:
             mesh_pin = self.auth_code
         net_name, net_secret = derive_easytier_credentials(self.device_id, mesh_pin)
-        self.connect_host = "127.0.0.1"
-        self.local_tcp_port = _find_free_port(18443, udp=False)
-        self.local_udp_port = _find_free_port(18444, udp=True)
-        self.rpc_port = _find_free_port(15890, udp=False)
-        p2p_listen_port = _find_free_port(11110, udp=True)
-        phys_ip = get_physical_lan_ip() or "0.0.0.0"
-        proxy_tun = has_proxy_tun_adapter()
-        resolved_peers = rewrite_peer_urls_bypass_fakeip(self.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        self._connect_mesh(core, net_name, net_secret, auto_open_window)
 
+    def _inspect_easytier_progress(self, deadline: float, *, check_connector: bool = True):
+        def query(command):
+            left = deadline - time.monotonic()
+            if self._stop_evt.is_set() or left < 0.05:
+                return None
+            return self._query_cli_json(command, timeout=min(left, 1.0))
+
+        public, found, direct, summary = inspect_peers(query("peer"), self.remote_ip)
+        if check_connector and not (public or found):
+            connectors = query("connector")
+            if isinstance(connectors, list):
+                public = any(isinstance(c, dict) and str(c.get("status")).casefold() in ("connected", "0")
+                             for c in connectors)
+        return public, found, direct, summary
+
+    def _start_mesh(self, core: Path, name: str, secret: str, local_ip: str, phys_ip: str,
+                    proxy_tun: bool, peers: list[str], tcp_retry: bool) -> None:
+        # The second attempt gets new sockets as well as a different virtual IP.
+        shift = 20 if tcp_retry else 0
+        self.connect_host = "127.0.0.1"
+        self.local_tcp_port = _find_free_port(18443 + shift)
+        self.local_udp_port = _find_free_port(18444 + shift, udp=True)
+        self.rpc_port = _find_free_port(15890 + shift)
+        listen = _find_free_port(11110 + shift, listener=True)
+        # EasyTier 2.6.4 uses the shortest path by default. --latency-first
+        # can prefer a relay even after direct connectivity is established.
         cmd = [
-            str(core),
-            "-d",
-            "--no-tun",
-            "--use-smoltcp",
-            "-l", f"udp://{phys_ip}:{p2p_listen_port}",
-            "-l", f"tcp://{phys_ip}:{p2p_listen_port}",
-            "--default-protocol", "udp",
-            "--need-p2p",
+            str(core), "--ipv4", f"{local_ip}/24", "--no-tun", "--use-smoltcp",
+            "-l", f"udp://{phys_ip}:{listen}", "-l", f"tcp://{phys_ip}:{listen}",
+            "--default-protocol", "tcp" if tcp_retry else "udp", "--need-p2p",
             "--stun-servers", *DEFAULT_CHINA_STUN_SERVERS,
-            "--network-name", net_name,
-            "--network-secret", net_secret,
+            "--network-name", name, "--network-secret", secret,
             "--rpc-portal", f"127.0.0.1:{self.rpc_port}",
             "--hostname", f"PV-Client-{socket.gethostname()[:16]}",
-            # Primary: 41+ Mbps zero-bloat Native UDP channel!
             "--port-forward", f"udp://127.0.0.1:{self.local_udp_port}/{self.remote_ip}:{self.remote_udp_port}",
-            # Secondary: TCP channel kept only for optional browser fallback
             "--port-forward", f"tcp://127.0.0.1:{self.local_tcp_port}/{self.remote_ip}:{self.remote_port}",
+            "--bind-device", "false" if proxy_tun else "true", "--multi-thread",
         ]
         if proxy_tun:
             cmd.append("--disable-ipv6")
-        else:
-            cmd += ["--bind-device", "true"]
-        for peer in resolved_peers:
+        for peer in peers:
             cmd += ["--peers", peer]
-        if self.latency_first:
-            cmd.append("--latency-first")
-        cmd.append("--multi-thread")
+        self._proc = subprocess.Popen(
+            cmd, cwd=str(core.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
 
-        self._emit("connecting", "正在连接国内高速打洞节点建立原生 UDP 通道...")
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                cwd=str(core.parent),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as exc:
-            self._emit("error", f"EasyTier 启动失败: {exc}")
-            return
-
-        attempts = 0
-        while not self._stop_evt.is_set():
-            if self._proc is None or self._proc.poll() is not None:
-                self._emit("error", "EasyTier 隧道异常退出，请重试")
-                return
-            attempts += 1
-            if _probe_udp_hello("127.0.0.1", self.local_udp_port, timeout=1.0):
-                _, _, is_p2p, summary = self._inspect_easytier_progress()
-                # Quiet P2P punch window: avoid saturating relay with video before EasyTier finishes NAT hole-punching!
-                if not is_p2p and not self._stop_evt.is_set():
-                    self._emit("connecting", "已连上目标电脑，正在静默完成 P2P 直连打洞（最多等 10 秒以获超低延迟）...")
-                    for wait_i in range(10):
-                        if self._stop_evt.is_set():
-                            return
-                        self._stop_evt.wait(1.0)
-                        _, _, is_p2p, summary = self._inspect_easytier_progress()
-                        if is_p2p:
-                            break
-                        if wait_i == 4:
-                            self._emit("connecting", f"仍在尝试 NAT4 穿透打洞 ({wait_i + 1}/10s)...")
-
-                self.connected = True
-                self.link_summary = summary or "EasyTier 原生 UDP 通道已连通"
-                self._emit("connected", f"已连通设备 {format_device_id(self.device_id)} · {self.link_summary}")
-                if auto_open_window:
-                    self.open_window()
-                break
-
-            if attempts % 3 == 0:
-                has_pub, found_target, _, summary = self._inspect_easytier_progress()
-                if found_target:
-                    self._emit("connecting", f"已发现目标电脑 ({summary or '已握手'})，正在打通原生 UDP 视频通道...")
-                elif has_pub:
-                    self._emit(
-                        "connecting",
-                        f"已连入国内高速节点，正在寻找目标电脑 {format_device_id(self.device_id)}（请确认双方都已升级最新版且授权码一致）...",
-                    )
-                elif attempts >= 9:
-                    self._emit(
-                        "connecting",
-                        "打洞节点连接较慢，仍在重试（可点右上角「⚙️ 节点设置」配置备用节点）...",
-                    )
-            self._stop_evt.wait(0.6)
-
-        while not self._stop_evt.is_set() and self._proc is not None and self._proc.poll() is None:
-            self._stop_evt.wait(5.0)
+    def _connect_mesh(self, core: Path, name: str, secret: str, auto_open: bool) -> None:
+        self._emit("connecting", "正在建立跨网连接，优先尝试 P2P 直连…")
+        phys_ip = get_physical_lan_ip() or "0.0.0.0"
+        proxy = has_proxy_tun_adapter()
+        peers = rewrite_peer_urls_bypass_fakeip(self.peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        # Only retry through TCP connectors explicitly present in the user's
+        # node list. EasyTier still carries native UDP over that transport.
+        backup = [peer for peer in peers if peer.lower().startswith("tcp://")]
+        profiles = [peers, backup] if backup else [peers]
+        start = time.monotonic()
+        local_ip = ""
+        saw_node = saw_host = False
+        previous_hint = ""
+        for index, nodes in enumerate(profiles):
             if self._stop_evt.is_set():
-                break
-            _, found_target, _, summary = self._inspect_easytier_progress()
-            if found_target and summary and summary != self.link_summary:
-                self.link_summary = summary
-                self._emit("connected", f"已连通设备 {format_device_id(self.device_id)} · {summary}")
+                return
+            if index:
+                self._terminate(self._proc)
+                self._proc = None
+                if self._stop_evt.is_set():
+                    return
+                self._emit("connecting", "首轮未连通，改用已配置的 TCP 节点重试，仍优先直连…")
+            deadline = start + MESH_TIMEOUT * (index + 1) / len(profiles)
+            local_ip = _client_ip(self.remote_ip, local_ip)
+            try:
+                self._start_mesh(core, name, secret, local_ip, phys_ip, proxy, nodes, bool(index))
+            except OSError:
+                self._emit("error", "EasyTier 无法启动，请检查内置组件和本机可用端口。")
+                return
+            next_inspect = 0.0
+            while not self._stop_evt.is_set() and (left := deadline - time.monotonic()) > 0:
+                if self._proc.poll() is not None:
+                    if index + 1 < len(profiles):
+                        break
+                    self._emit("error", "EasyTier 启动后退出，请检查节点和本机端口是否可用。")
+                    return
+                if _probe_udp_hello(self.connect_host, self.local_udp_port, min(1.0, left)):
+                    self._mesh_ready(auto_open, start + MESH_TIMEOUT)
+                    return
+                if time.monotonic() >= next_inspect and not self._stop_evt.is_set():
+                    public, found, _, summary = self._inspect_easytier_progress(deadline)
+                    saw_node |= public
+                    saw_host |= found
+                    next_inspect = time.monotonic() + 2.0
+                    if found:
+                        hint = f"已找到对端（{summary}），等待视频通道响应"
+                    elif public:
+                        hint = "已接入组网节点，等待被控电脑加入同一网络"
+                    else:
+                        hint = "正在连接组网节点"
+                    seconds = max(0, round(start + MESH_TIMEOUT - time.monotonic()))
+                    hint = f"{'TCP 重试 · ' if index else ''}{hint} · 剩余约 {seconds} 秒"
+                    if previous_hint != hint and not self._stop_evt.is_set():
+                        self._emit("connecting", hint)
+                        previous_hint = hint
+                self._stop_evt.wait(min(0.2, max(0, deadline - time.monotonic())))
+        if self._stop_evt.is_set():
+            return
+        if saw_host:
+            reason = f"组网已发现对端，但 UDP {self.remote_udp_port} 未响应。请检查被控服务和两端端口设置。"
+        elif saw_node:
+            method = "连接密码" if self.password_mode else "授权码"
+            reason = f"节点已连接，未找到被控电脑。请核对设备码、{method}、被控服务和两端节点设置。"
+        else:
+            reason = "未能确认组网节点在线。请检查网络，或在两端设置相同的可用节点后重试。"
+        self._emit("error", f"连接超时 · {reason}")
 
-        if not self._stop_evt.is_set():
-            self.connected = False
-            self._emit("stopped", "远程隧道已断开")
+    @staticmethod
+    def _route_mode(direct: bool, summary: str) -> str:
+        if not summary or summary == UNKNOWN_ROUTE:
+            return ""
+        return "direct" if direct else "relay"
+
+    def _mesh_ready(self, auto_open: bool, deadline: float) -> None:
+        # Never hold up a working connection for a long hole-punch attempt.
+        # The same port forward remains valid when EasyTier finds a shorter path.
+        grace = min(deadline, time.monotonic() + DIRECT_GRACE)
+        mode, label = "", UNKNOWN_ROUTE
+        while not self._stop_evt.is_set():
+            _, found, direct, summary = self._inspect_easytier_progress(grace, check_connector=False)
+            if found and summary != UNKNOWN_ROUTE:
+                mode, label = self._route_mode(direct, summary), summary
+            if direct or time.monotonic() >= grace:
+                break
+            self._stop_evt.wait(min(0.45, max(0, grace - time.monotonic())))
+        if self._stop_evt.is_set():
+            return
+        self._channel = RouteChannel()
+        self._set_route(mode, label)
+        if auto_open and not self.open_window():
+            return
+        pending = ""
+        while not self._stop_evt.wait(2.5):
+            if self._proc.poll() is not None:
+                self.connected = False
+                self._emit("stopped", "远程隧道已断开，请重新连接。")
+                return
+            _, found, direct, summary = self._inspect_easytier_progress(time.monotonic() + 1, check_connector=False)
+            candidate = self._route_mode(direct, summary) if found else ""
+            if not candidate or self._stop_evt.is_set():
+                pending = ""
+                continue
+            # Require consecutive samples before changing the shared video profile.
+            if candidate != self._mode and self._mode and pending != candidate:
+                pending = candidate
+                continue
+            pending = ""
+            if candidate != self._mode or summary != self.link_summary:
+                self._set_route(candidate, summary)
+
+    def _set_route(self, mode: str, summary: str) -> None:
+        self._mode, self.link_summary = mode, summary
+        self._channel.publish(mode)
+        self.connected = True
+        self._emit("connected", f"通道就绪 · {format_device_id(self.device_id)} · {summary}")

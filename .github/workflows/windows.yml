@@ -68,10 +68,13 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
+      - name: Check bundled EasyTier direct route and UDP forwarding on loopback
+        timeout-minutes: 2
+        run: python -m tests.mesh_loopback
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -167,6 +170,17 @@ jobs:
           - 支持无人值守连接密码。断开所有连接后在被控端本机设置，保存会重置配对凭据和长期授权。
           - 使用授权码首次连接时可选「允许并长期授权」，同一控制端凭有效授权码可免确认重连。可在被控端逐台撤销。
           - 仅在可信局域网或加密的 EasyTier 通道中使用，避免直接将 UDP 端口暴露到公网。
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.4.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本版更新
+
+          - 修复把本机 Local 行识别为远端中继的问题，避免控制端抢占被控端的虚拟地址。
+          - 默认优先局域网或跨网 P2P 直连。若先通过中继连接，后续建立直连可在当前窗口切换。
+          - 连接失败时限时重试，分别提示组网节点、远端设备和 UDP 通道状态。
+          - 两端都请从托盘退出旧版后再替换程序。保留原有 v1.4 密码和长期授权，无需单独安装 EasyTier。
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

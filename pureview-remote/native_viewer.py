@@ -15,6 +15,7 @@ import threading
 import time
 import tkinter as tk
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import messagebox
 
@@ -239,6 +240,8 @@ class NativeRemoteViewer:
         self.client_name = client_name or socket.gethostname()
         self.link_label = link_label
         self.is_relay = bool(is_relay)
+        self._read_route: Callable[[], str] | None = None
+        self._route = "relay" if self.is_relay else ("direct" if link_label.endswith("·P2P直连") else "")
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         disable_udp_connreset(self.sock)
@@ -268,9 +271,13 @@ class NativeRemoteViewer:
         self._pending_cursor_body: bytes | None = None
 
         # Reliable control resend tracker
-        self._ctrl_lock = threading.Lock()
+        self._ctrl_lock = threading.RLock()
         self._req_seq = 0
         self._pending_ctrl: dict[int, tuple[bytes, float, int]] = {}
+        self._auto_video_rid = 0
+        # Original value followed by our temporary steps, e.g. (40, 10, 5).
+        self._relay_overrides: dict[str, tuple[object, ...]] = {}
+        self._restore_until = 0.0
 
         # Decoder state (receiver thread only)
         self._reassembler = FrameReassembler()
@@ -331,13 +338,14 @@ class NativeRemoteViewer:
         except OSError:
             pass
 
-    def send_ctrl_reliable(self, obj: dict) -> None:
+    def send_ctrl_reliable(self, obj: dict) -> int:
         with self._ctrl_lock:
             self._req_seq += 1
             rid = self._req_seq
             pkt = MAGIC + bytes([C_CTRL]) + struct.pack(">I", rid) + json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self._pending_ctrl[rid] = (pkt, time.monotonic(), 0)
         self._send(pkt)
+        return rid
 
     def _send_mouse_abs(self, nx: float, ny: float) -> None:
         x = max(0, min(65535, int(round(nx * 65535.0))))
@@ -440,23 +448,90 @@ class NativeRemoteViewer:
                 sdl2.SDL_ClearQueuedAudio(self._audio_dev)
             sdl2.SDL_QueueAudio(self._audio_dev, ctypes.c_char_p(pcm_bytes), len(pcm_bytes))
 
+    def _cancel_auto_video(self) -> None:
+        # Caller holds _ctrl_lock. Do not discard unrelated ACKs (e.g. HDR).
+        self._pending_ctrl.pop(self._auto_video_rid, None)
+        self._auto_video_rid = 0
+
+    def _send_relay_cap(self, **limits) -> None:
+        with self._ctrl_lock:
+            if self._user_manual_config:
+                return
+            self._cancel_auto_video()
+            for key, value in limits.items():
+                if key not in self.video_config or self.video_config[key] == value:
+                    continue
+                current = self.video_config[key]
+                history = self._relay_overrides.get(key, ())
+                if current not in history:
+                    history = (current,)
+                self._relay_overrides[key] = (*history, value)
+            self._auto_video_rid = self.send_ctrl_reliable({"type": "set_video", "persist": False, **limits})
+
+    def _poll_route(self, now: float) -> None:
+        """Read the launcher's verified route without reconnecting or touching auth."""
+        if self._read_route is None:
+            return
+        try:
+            route = self._read_route()
+        except (OSError, ValueError, BufferError):
+            self._read_route = None
+            return
+        if route in ("direct", "relay") and route != self._route:
+            self._route = route
+            self.is_relay = route == "relay"
+            name = self.link_label.rpartition("·")[0] or self.link_label or self.host
+            self.link_label = name + ("·中继" if self.is_relay else "·P2P直连")
+            self._rtt_baseline_ms = self._high_rtt_streak = 0
+            self._congestion_notice = ""
+            self._last_congestion_step_ts = now
+            self._startup_downshift_stage = 0
+            self._relay_capped_once = False
+            with self._ctrl_lock:
+                self._cancel_auto_video()
+                if self.authenticated and self.is_relay:
+                    self._authed_ts = now
+                    self._relay_capped_once = True
+                    self._limit_relay_startup(10, 60)
+                elif self._relay_overrides:
+                    # The route change may precede the host's config_updated.
+                    self._restore_until = now + 4.0
+
+        if self.is_relay or not self._relay_overrides:
+            return
+        with self._ctrl_lock:
+            if self._user_manual_config:
+                self._relay_overrides.clear()
+                return
+            restore = {}
+            for key, history in self._relay_overrides.items():
+                current = self.video_config.get(key)
+                if current in history[1:]:
+                    # A further downshift is in flight. Wait for its confirmation
+                    # before sending one restore, even if other keys already match.
+                    if current != history[-1] and now < self._restore_until:
+                        return
+                    restore[key] = history[0]
+            if not restore and now < self._restore_until:
+                return
+            self._relay_overrides.clear()
+            if restore:
+                self._auto_video_rid = self.send_ctrl_reliable({"type": "set_video", "persist": False, **restore})
+
     def _limit_relay_startup(self, bitrate: int, fps: int) -> None:
         """Cap bandwidth without raising a low bitrate/FPS or changing resolution."""
         vc = self.video_config
         current = int(vc["bitrate_mbps"])
         if current <= bitrate and vc["chroma"] == "420" and int(vc["fps"]) <= fps:
             return
-        self.send_ctrl_reliable({
-            "type": "set_video", "persist": False,
-            "bitrate_mbps": min(current, bitrate), "fps": min(int(vc["fps"]), fps),
-            "codec": "hevc", "chroma": "420", "preset": "ull", "gop_seconds": 1,
-        })
+        self._send_relay_cap(bitrate_mbps=min(current, bitrate), fps=min(int(vc["fps"]), fps),
+                             codec="hevc", chroma="420", preset="ull", gop_seconds=1)
 
     def _check_relay_quality(self, now: float) -> None:
-        if not self.is_relay:
+        if not self.is_relay or self._user_manual_config:
             return
         if not self._ever_decoded:
-            if not self._user_manual_config and self._authed_ts > 0:
+            if self._authed_ts > 0:
                 if not self._startup_downshift_stage and now - self._authed_ts >= 4.2:
                     self._startup_downshift_stage = 1
                     self._limit_relay_startup(5, 30)
@@ -481,10 +556,7 @@ class NativeRemoteViewer:
         self._high_rtt_streak = 0
         self._congestion_notice = f" [防拥堵→{target}M]"
         log.info("Relay congestion: RTT=%dms -> %dM %dfps", self.rtt_ms, target, target_fps)
-        self.send_ctrl_reliable({
-            "type": "set_video", "persist": False, "bitrate_mbps": target,
-            "fps": target_fps, "chroma": "420",
-        })
+        self._send_relay_cap(bitrate_mbps=target, fps=target_fps, chroma="420")
 
     # ---------------- Background UDP Receive & Decode Thread ----------------
     def _rx_loop(self) -> None:
@@ -496,6 +568,7 @@ class NativeRemoteViewer:
             self.auth_error = "无法解析目标电脑地址。"
             return
         next_auth_send = time.monotonic()
+        next_route_check = 0.0
         auth_deadline = next_auth_send + 45.0
         approval_pending = False
         last_ping_send = 0.0
@@ -511,6 +584,9 @@ class NativeRemoteViewer:
 
         while not self._stop_evt.is_set():
             now = time.monotonic()
+            if self._read_route is not None and now >= next_route_check:
+                self._poll_route(now)
+                next_route_check = now + 0.25
 
             if not self.authenticated:
                 if now >= auth_deadline:
@@ -823,10 +899,13 @@ class NativeRemoteViewer:
             payload = {k: v for k, v in payload.items() if k == "type" or original.get(k) != v}
             if len(payload) == 1:
                 return
-        self._user_manual_config = True
-        self._high_rtt_streak = 0
-        self._last_congestion_step_ts = time.monotonic()
-        self.send_ctrl_reliable(payload)
+        with self._ctrl_lock:
+            self._user_manual_config = True
+            self._cancel_auto_video()
+            self._relay_overrides.clear()
+            self._high_rtt_streak = 0
+            self._last_congestion_step_ts = time.monotonic()
+            self.send_ctrl_reliable(payload)
 
     def _open_settings_popup(self) -> None:
         if self._settings_open:
@@ -1132,7 +1211,7 @@ class NativeRemoteViewer:
             last_title_ts = 0.0
             last_present_ts = 0.0
             has_video = False
-            last_splash_status = ""
+            last_splash_status = None
             needs_redraw = True
             running = True
 
@@ -1375,9 +1454,9 @@ class NativeRemoteViewer:
                                 ctypes.c_void_p(vf.planes[0].buffer_ptr), vf.planes[0].line_size,
                             )
                     needs_redraw = True
-                elif not has_video and self.auth_status != last_splash_status:
+                elif not has_video and (self.auth_status, self.link_label) != last_splash_status:
                     # Render clean waiting/authorizing status splash before first video frame arrives
-                    last_splash_status = self.auth_status
+                    last_splash_status = (self.auth_status, self.link_label)
                     splash_w, splash_h = 1280, 720
                     self.video_w, self.video_h = splash_w, splash_h
                     if texture is None or tex_w != splash_w or tex_h != splash_h or tex_kind != "splash":
@@ -1509,6 +1588,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
+    parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     code, password_mode, device_id = args.pin, False, ""
     if args.auth_pipe is not None:
@@ -1529,6 +1609,9 @@ def main(argv: list[str] | None = None) -> int:
         is_relay=args.relay,
     )
     del code
+    if args.route_channel:
+        from route_channel import open_reader
+        viewer._read_route = open_reader(args.route_channel)
     return viewer.run()
 
 

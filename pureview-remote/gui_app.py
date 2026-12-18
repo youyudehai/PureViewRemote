@@ -303,7 +303,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.4 · 2K/4K 原画远控")
+        self.root.title("PureView Remote v1.4.1 · 2K/4K 原画远控")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -632,7 +632,7 @@ class PureViewGUI:
         st_box.pack(fill="x", pady=(0, 14))
         self.lbl_client_status = tk.Label(
             st_box,
-            text="○ 未连接远程设备",
+            text="○ 直连优先 · 局域网或跨网 P2P 不可用时自动尝试中继",
             bg=INPUT_BG,
             fg=MUTED,
             font=(FONT_FAMILY, 9),
@@ -1053,6 +1053,9 @@ class PureViewGUI:
         if len(did) < 4:
             messagebox.showwarning("请输入设备码", "请输入有效的对方设备码 / IP地址，或直接粘贴对方完整连接令牌。", parent=self.root)
             return
+        if not is_direct_addr and did == self.config.device_id:
+            messagebox.showwarning("设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root)
+            return
         if use_password and not _strong_password(code):
             messagebox.showwarning("连接密码", "请输入在被控端设置的连接密码，或改选「授权码」。", parent=self.root)
             return
@@ -1072,7 +1075,7 @@ class PureViewGUI:
             self._refresh_recent_list()
 
         self._style_btn(self.btn_connect, "⏹ 取消 / 断开连接", DANGER, "#dc2626")
-        self.client_tunnel = EasyTierClientTunnel(
+        client = EasyTierClientTunnel(
             device_id=did,
             auth_code=code,
             password_mode=use_password,
@@ -1081,17 +1084,17 @@ class PureViewGUI:
             remote_port=self.config.port,
             use_tls=self.config.use_tls,
             enable_kcp=self.config.easytier.enable_kcp,
-            latency_first=self.config.easytier.latency_first,
-            on_status=self._client_status_from_thread,
+            on_status=lambda state, msg: self._client_status_from_thread(state, msg, client),
         )
+        self.client_tunnel = client
         if use_password:
             self.var_target_pin.set("")
         self.client_tunnel.start(auto_open_window=True)
 
     def _disconnect_client(self) -> None:
-        if self.client_tunnel is not None:
-            self.client_tunnel.stop()
-            self.client_tunnel = None
+        client, self.client_tunnel = self.client_tunnel, None
+        if client is not None:
+            client.cancel()
         self.btn_reopen.pack_forget()
         self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
         self.lbl_client_status.configure(text="○ 已断开远程连接", fg=MUTED)
@@ -1101,11 +1104,13 @@ class PureViewGUI:
         if self.client_tunnel and self.client_tunnel.connected:
             self.client_tunnel.open_window()
 
-    def _client_status_from_thread(self, state: str, msg: str) -> None:
+    def _client_status_from_thread(self, state: str, msg: str, source: EasyTierClientTunnel) -> None:
         color_map = {"connecting": WARN, "connected": SUCCESS, "error": DANGER, "stopped": MUTED}
         color = color_map.get(state, MUTED)
 
         def _update() -> None:
+            if self._exiting or self.client_tunnel is not source:
+                return
             self.lbl_client_status.configure(text=f"● {msg}", fg=color)
             self._log_from_thread(msg)
             if state == "connected":
@@ -1114,8 +1119,7 @@ class PureViewGUI:
             elif state in ("error", "stopped"):
                 self.btn_reopen.pack_forget()
                 self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
-                if state == "error":
-                    self.client_tunnel = None
+                self.client_tunnel = None
 
         self.root.after(0, _update)
 

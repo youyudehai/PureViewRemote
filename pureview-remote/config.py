@@ -29,11 +29,10 @@ CONFIG_PATH = DATA_DIR / "config.json"
 CERTS_DIR = DATA_DIR / "certs"
 EASYTIER_DIR = RESOURCE_DIR / "bin" / "easytier"
 
-# Verified unthrottled domestic China EasyTier node (benchmarked 100.0% delivery @ 14.3 Mbps, 35ms RTT over pure UDP/TCP relay!)
-# NOTE: Avoid mixing low-ping rate-limited nodes (e.g. 0.5M/2.4M cap) with --latency-first, or EasyTier will steer traffic into the cap!
+# Shared bootstrap endpoints. Actual reachability and capacity depend on the network.
 DEFAULT_EASYTIER_PEERS = [
-    "udp://183.230.36.171:11010",  # 重庆移动跨网专线 UDP (~35ms, 实测 14.3 Mbps 满速无丢包)
-    "tcp://183.230.36.171:11010",  # 重庆移动跨网专线 TCP 备用 (~38ms, 实测 14.3 Mbps 满速无丢包)
+    "udp://183.230.36.171:11010",
+    "tcp://183.230.36.171:11010",
 ]
 
 # China domestic STUN servers: prevents Clash/VPN proxies from corrupting STUN NAT type into unpunchable Symmetric!
@@ -72,7 +71,6 @@ class EasyTierConfig:
     service_ip: str = "10.126.126.1" # Direct virtual IP in both TUN and no_tun smoltcp modes (bidirectional TCP + UDP!)
     peers: list[str] = field(default_factory=lambda: list(DEFAULT_EASYTIER_PEERS))
     enable_kcp: bool = False         # Keep False in no_tun+port-forward mode (KCP proxy conflicts with smoltcp port-forward)
-    latency_first: bool = True
     rpc_port: int = 15888
 
     def ensure_secrets(self) -> bool:
@@ -121,7 +119,6 @@ class EasyTierConfig:
         # KCP proxy conflicts with EasyTier 2.6.4 no-tun smoltcp port-forward
         if self.no_tun and self.enable_kcp:
             self.enable_kcp = False
-        self.latency_first = bool(self.latency_first)
         self.rpc_port = max(1024, min(65535, int(self.rpc_port or 15888)))
         return self
 

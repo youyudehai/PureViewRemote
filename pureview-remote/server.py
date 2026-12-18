@@ -887,7 +887,6 @@ class PureViewServer:
                 ipv4=str(msg.get("ipv4", current.ipv4)),
                 peers=peers_list,
                 enable_kcp=bool(msg.get("enable_kcp", current.enable_kcp)),
-                latency_first=bool(msg.get("latency_first", current.latency_first)),
             ).sanitize()
             ec.ensure_secrets()
             if ec == current:

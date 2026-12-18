@@ -4,7 +4,11 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.4 连接与画面设置
+## v1.4.1 直连优先
+
+两端从托盘退出旧版再更新，沿用 v1.4 的设备码、连接密码和长期授权。连接时优先局域网或跨网 P2P。若网络限制直连，仍可通过中继连接。建立直连后会自动更新当前窗口的路径和临时画质限制。[连接故障排查](pureview-remote/README.md#跨网连接与排查)
+
+## 连接与画面设置
 
 - **常用设备**用授权码首次连接时，在被控端核对请求，选「允许并长期授权」。以后同一设备凭有效授权码可免确认重连，可在「长期授权」中逐台撤销。
 - **无人值守**可用连接密码。先断开所有远程连接，在被控电脑本机点「设置连接密码」。控制端选择「连接密码」登录。设置密码会重置授权码、二维码和长期授权。

@@ -47,10 +47,19 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 2. 按 **F8** 或打开网页「画质设置」，查看 HDR 检测结果和实际转换状态。「未转换」表示仍在传原画。看到「GPU 正在将 HDR 转为 SDR」或「CPU 正在将 HDR 转为 SDR」即可确认转换生效。转换失败会恢复普通画面，可试「CPU 兼容转换」，但 4K 下负载较高。
 3. 转换仅作用于当前共享视频流，影响所有观看端，不改变 Windows 显示设置。切换时编码器会重启，画面可能短暂停顿。点击「关闭 HDR → SDR」或最后一个观看端断开后恢复原画。
 
+### 跨网连接与排查
+
+- **两端都从系统托盘选择「退出」，再替换程序并启动。** 点击主窗口 × 会保留旧进程。v1.4 的密码、授权码和长期授权可继续使用。
+- 使用设备码连接时，先尝试局域网直连。跨网时由 EasyTier 优先建立 P2P 直连，受限时保留中继。界面按当前路径显示「P2P 点对点直连」「中继转发」或「路径待确认」。接入组网节点仅表示能访问该节点。旧版的 Local 指本机。
+- 若约 30 秒仍未建立视频通道，应用会结束本次尝试。有 TCP 节点时，首轮失败后会通过该节点再试。这个时限不含程序启动、局域网检测、域名解析和后续登录确认。
+- **未能确认组网节点在线**时，检查两端「节点设置」和所在网络的出站限制。**未找到被控电脑**时，确认对方已启动被控服务，双方至少有一个共同可用节点，并核对设备码及登录方式。跨网密码参与组网，输错也可能在登录之前超时。
+- **发现对端但 UDP 未响应**时，检查被控服务的端口配置，默认 TCP 8443 对应 UDP 8444。使用已有加密隧道或可信网络，不必将视频端口映射到公网。
+- P2P 取决于运营商 NAT、路由器和防火墙，直连不保证一定比中继稳定。不要为强制直连关闭防火墙。
+
 ### 画质与延迟
 
 - 标题栏的网络 RTT 是往返时间。画面延迟还包括采集、编码、排队、解码和显示。请在相同分辨率、帧率、网络路径下比较。
-- 已识别的中继连接会在启动时限制码率，持续拥堵时再下调。临时设置作用于当前共享的视频流，最后一台设备断开后恢复默认值。局域网和 P2P 直连不使用该中继保护。路径识别以打开观看窗口时的状态为准。
+- 已识别的中继连接会在启动时限制码率，持续拥堵时再下调。临时设置作用于当前共享的视频流，最后一台设备断开后恢复默认值。局域网和 P2P 直连不使用该中继保护。连接中若确认已切换到 P2P，同一窗口将尝试撤销本次自动限速，不覆盖手动调整的画质。
 - 更改编码参数时，切换到新关键帧前可能短暂停顿。单独切换声音、重复应用相同参数不会重启视频编码器。改动 EasyTier 节点会重载网络，可能暂时中断连接。
 - 在同一条线路上，可先试 1080p、60 FPS、4:2:0。如果 RTT 随画面运动显著升高，可逐步降低码率。RTT 平稳但帧率下降时，检查编码器、解码器和显卡负载。
 
@@ -73,7 +82,9 @@ py -3.12 -m venv .venv
 安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change
 ```
+
+Windows 上运行 `python -m tests.mesh_loopback` 可使用内置的两个 EasyTier 进程检查回环直连和 UDP 转发，无需接入远端设备。
 
 原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。
