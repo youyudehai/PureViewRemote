@@ -72,7 +72,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 - 在两端「节点设置」填入相同的可信 EasyTier 节点，每行一个。请确保节点允许数据中继并有足够的上行和下行带宽。默认的 TCP 和 UDP 入口共用一个地址。
 - 也可在两端勾选「增加上海电信公共中继（试用）」并保存，重新连接。该选项加入 [运营方公开提供](https://ruixuan.online/) 的 `tcp://225284.xyz:11010`，保留原有节点。它是第三方公共服务，可获知接入地址及流量规模。[公开监测](https://ruixuan.online/uptime/easytier) 显示延迟存在波动，运营方未承诺视频带宽。若效果变差，在两端取消勾选即可。
-- [EasyTier 的默认策略](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_ospf_route.rs#L1450-L1524) 首先保留直连。直连不可用时，在同跳数路径间比较已上报的链路延迟总和，路由更新后可自动切换。刚连接或节点离线后需要时间更新。多节点模式下主窗口显示能与配置核实的当前中继地址。选路不额外发送视频测速流量，也无法保证每一刻的应用 RTT 最低。
+- [EasyTier 的默认策略](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_ospf_route.rs#L1450-L1524) 首先保留直连。直连不可用时，在同跳数路径间比较已上报的链路延迟总和，路由更新后可自动切换。连接时先用可用线路打开画面。部分情况下，[完整延迟数据的刷新](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peer_center/instance.rs#L234-L280) 可能需要两分多钟。多节点模式下主窗口显示能与配置核实的当前中继地址。选路不额外发送视频测速流量，也无法保证每一刻的应用 RTT 最低。
 - 中继起步最高 10 Mbps、60 FPS，不强制更换编码格式。持续传输约 12 秒、带宽利用率较高且帧率和往返延迟稳定时，逐步试探恢复到原有码率。后续上调至少间隔 30 秒。遇到拥堵可回退，避免反复试探。调码率时编码器可能短暂重启。手动设置优先。
 
 ### 画质与延迟

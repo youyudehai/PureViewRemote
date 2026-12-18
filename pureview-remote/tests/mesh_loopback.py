@@ -241,9 +241,11 @@ def _check_payloads(service, probe, counts):
 
 
 def _wait_for_choice(work, nodes, jobs, client_rpc, host_rpc, client_ip, expected):
-    # Peer-center checks for changes every 5s, refreshes stable peers after
-    # 60s and polls the global map every 15s. Initial costs may be 1 or 500.
-    deadline = time.monotonic() + (105 if expected == "fast" else 50)
+    # EasyTier v2.6.4 peer_center/server.rs hashes edge IDs, not costs.
+    # A 60s re-report may not replace startup costs (1 or unknown=500)
+    # until instance.rs expires the map digest after >120s and polls again
+    # every 15s. Cover a complete refresh without delaying successful runs.
+    deadline = time.monotonic() + (190 if expected == "fast" else 50)
     stable = 0
     edges = []
     while time.monotonic() < deadline:
