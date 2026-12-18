@@ -724,21 +724,26 @@ class PureViewGUI:
                          justify="left").pack(anchor="w")
             row = tk.Frame(dialog, bg=CARD)
             row.pack(fill="x", padx=20, pady=(0, 18))
+            poll_timer = None
 
             def finish(allowed=False):
                 if self._approval_window is not dialog:
                     return
                 self._approval_window = None
+                if poll_timer is not None:
+                    dialog.after_cancel(poll_timer)
                 dialog.destroy()
                 loop.call_soon_threadsafe(resolve, allowed)
 
             def poll():
+                nonlocal poll_timer
+                poll_timer = None
                 if self._approval_window is not dialog:
                     return
                 if decision.done() or self._exiting or not self.host.running or time.monotonic() >= deadline:
                     finish()
                 else:
-                    dialog.after(200, poll)
+                    poll_timer = dialog.after(200, poll)
 
             dialog.protocol("WM_DELETE_WINDOW", finish)
             dialog.bind("<Escape>", lambda _e: finish())

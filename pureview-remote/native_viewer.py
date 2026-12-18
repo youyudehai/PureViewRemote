@@ -885,11 +885,20 @@ class NativeRemoteViewer:
                 hdr_hint.configure(text=(self._hdr_detail + "\n仅本次连接有效。CPU 兼容转换占用较高。")
                                    if supported else "请升级被控端后使用 HDR 转 SDR。")
 
+            hdr_timer = None
+
             def _poll_hdr():
+                nonlocal hdr_timer
                 # Reflect remote confirmations and capture fallback without rebuilding the form.
                 _sync_hdr()
-                win.after(250, _poll_hdr)
+                hdr_timer = win.after(250, _poll_hdr)
 
+            def _cancel_hdr_timer(event):
+                # Tcl retains scheduled callbacks after destroying their Tk commands.
+                if event.widget is win and hdr_timer is not None:
+                    win.after_cancel(hdr_timer)
+
+            win.bind("<Destroy>", _cancel_hdr_timer, add="+")
             _poll_hdr()
 
             def _row(label_txt: str):

@@ -305,8 +305,11 @@ class RelayAndSettingsTests(unittest.TestCase):
                 next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置").invoke()
 
             win.after(100, submit)
-            win.after(3000, win.destroy)
-            return original_mainloop(win)
+            watchdog = win.after(3000, win.destroy)
+            result = original_mainloop(win)
+            win.after_cancel(watchdog)
+            self.assertFalse(win.tk.call("after", "info"))
+            return result
 
         for count in (1, 2):
             if count == 2:
