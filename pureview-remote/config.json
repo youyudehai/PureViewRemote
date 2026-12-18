@@ -1,0 +1,44 @@
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "use_tls": true,
+  "pin": "160457",
+  "token_secret": "6f701acc86cd3a91fcd541fe4e404b48fd0efdd4ac38ee1be5b875abbea40f58",
+  "pair_token": "f20ab62dcd9fb63258b76d9b",
+  "cert_spki_pin": "Ko2lHKpJE3DWhzFgt7xz8iNKRiX6Ce0acEF+SR6QhXw=",
+  "max_clients": 4,
+  "video": {
+    "codec": "h264",
+    "width": 0,
+    "height": 0,
+    "fps": 60,
+    "bitrate_mbps": 30,
+    "chroma": "420",
+    "preset": "ull",
+    "monitor_index": 0,
+    "capture_backend": "auto",
+    "draw_mouse": true,
+    "gop_seconds": 2
+  },
+  "audio": {
+    "enabled": true,
+    "codec": "opus",
+    "bitrate_kbps": 160
+  },
+  "easytier": {
+    "enabled": true,
+    "auto_start": true,
+    "no_tun": true,
+    "network_name": "pv-e2cdfe71",
+    "network_secret": "tKFOnf-I6bO0t-Pr",
+    "ipv4": "10.126.126.1",
+    "service_ip": "10.126.127.1",
+    "peers": [
+      "tcp://public.easytier.cn:11010",
+      "tcp://public.easytier.top:11010"
+    ],
+    "enable_kcp": true,
+    "latency_first": true,
+    "rpc_port": 15888
+  }
+}

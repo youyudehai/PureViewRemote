@@ -1,0 +1,18 @@
+{
+  "name": "PureView Remote · 原画远控",
+  "short_name": "原画远控",
+  "description": "个人专属 2K/4K 高清原画低延迟远程控制工具",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#090c14",
+  "theme_color": "#090c14",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

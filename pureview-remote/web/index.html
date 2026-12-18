@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>PureView Remote · 原画远控</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+
+  <!-- Login / Pairing Screen -->
+  <div id="login-screen">
+    <div class="login-card">
+      <div class="brand-row">
+        <img src="/icon.svg" alt="PureView" />
+        <div>
+          <div class="brand-title">PureView Remote</div>
+          <div class="brand-sub">个人专属 2K/4K 高清原画远程控制</div>
+        </div>
+      </div>
+      <div class="feature-pills">
+        <span class="pill">RTX 硬编零限速</span>
+        <span class="pill">H.264 / HEVC / AV1</span>
+        <span class="pill">最高 120 FPS</span>
+        <span class="pill">4:4:4 锐利原画</span>
+        <span class="pill">FPS 鼠标锁定</span>
+      </div>
+      <label class="field-label" for="pin-input">输入电脑端显示的连接码 (PIN)</label>
+      <input id="pin-input" class="pin-input" type="password" inputmode="numeric" autocomplete="one-time-code" placeholder="••••••" />
+      <button id="connect-btn" class="btn-primary">立即连接电脑</button>
+      <div id="login-status" class="login-status"></div>
+      <div class="login-tip">
+        提示：手机可直接扫描电脑端二维码免密直连；外网使用时，在手机和外出电脑打开开源 <b>EasyTier</b>（免注册账号），填入相同的网络名与密钥即可低延迟 P2P 原画直连。
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Remote Stage -->
+  <div id="stage" class="fit-contain hidden">
+    <div id="viewport">
+      <canvas id="video-canvas" tabindex="0"></canvas>
+      <video id="mse-video" class="hidden" autoplay muted playsinline></video>
+    </div>
+  </div>
+
+  <!-- Pointer Lock Banner -->
+  <div id="lock-banner" class="hidden">🎮 游戏鼠标已锁定（按 Esc 或 Ctrl+Shift+L 释放鼠标）</div>
+
+  <!-- Floating Toolbar -->
+  <div id="toolbar-wrap" class="hidden">
+    <div class="toolbar" id="toolbar">
+      <div class="tb-status" id="tb-toggle-hud" title="点击显示/隐藏详细性能监控">
+        <span class="dot" id="conn-dot"></span>
+        <span id="mini-stats">连接中...</span>
+      </div>
+      <button class="tb-btn" id="btn-pointer-lock" title="FPS/3D 游戏相对鼠标锁定 (Ctrl+Shift+L)">🎮 锁鼠标</button>
+      <button class="tb-btn" id="btn-audio" title="开启/静音远程电脑声音">🔇 声音</button>
+      <button class="tb-btn" id="btn-keys" title="快捷键与手机中文输入条">⌨️ 键盘</button>
+      <button class="tb-btn" id="btn-touch-mode" title="切换手机触控方式：直触 / 触控板">👆 直触</button>
+      <button class="tb-btn" id="btn-vpad" title="显示/隐藏手游虚拟 WASD 键位">🕹️ 虚拟键</button>
+      <button class="tb-btn" id="btn-clip" title="与电脑双向同步剪贴板">📋 剪贴板</button>
+      <button class="tb-btn" id="btn-fullscreen" title="全屏显示">⛶ 全屏</button>
+      <button class="tb-btn" id="btn-settings" title="画质、码率、编码与外网二维码">⚙️ 画质设置</button>
+    </div>
+  </div>
+
+  <!-- Real-time Performance HUD -->
+  <div id="stats-hud" class="hidden">
+    <div>分辨率: <span class="val" id="hud-res">-</span></div>
+    <div>帧率: <span class="val" id="hud-fps">-</span></div>
+    <div>延迟: <span class="val" id="hud-rtt">-</span></div>
+    <div>码率: <span class="val" id="hud-kbps">-</span></div>
+    <div>编码: <span class="val" id="hud-codec">-</span></div>
+    <div>丢帧: <span class="val" id="hud-drop">0</span></div>
+  </div>
+
+  <!-- Mobile / Shortcut Keys & Chinese IME Bar -->
+  <div id="keys-bar" class="hidden">
+    <div class="ime-row">
+      <input id="ime-input" type="text" placeholder="在此用手机输入法打字（支持中文），点击发送直输电脑..." />
+      <button id="ime-send-btn">发送文字</button>
+      <button id="ime-close-btn" style="background:rgba(255,255,255,0.12)">收起</button>
+    </div>
+    <div class="key-chips" id="key-chips">
+      <button class="key-chip" data-code="Escape">Esc</button>
+      <button class="key-chip" data-code="Tab">Tab</button>
+      <button class="key-chip" data-mod="ControlLeft">Ctrl</button>
+      <button class="key-chip" data-mod="AltLeft">Alt</button>
+      <button class="key-chip" data-mod="ShiftLeft">Shift</button>
+      <button class="key-chip" data-mod="MetaLeft">Win</button>
+      <button class="key-chip" data-code="Backspace">⌫</button>
+      <button class="key-chip" data-code="Delete">Del</button>
+      <button class="key-chip" data-code="Enter">Enter</button>
+      <button class="key-chip" data-code="ArrowUp">↑</button>
+      <button class="key-chip" data-code="ArrowDown">↓</button>
+      <button class="key-chip" data-code="ArrowLeft">←</button>
+      <button class="key-chip" data-code="ArrowRight">→</button>
+      <button class="key-chip" data-combo="ControlLeft,KeyC">复制</button>
+      <button class="key-chip" data-combo="ControlLeft,KeyV">粘贴</button>
+      <button class="key-chip" data-combo="AltLeft,Tab">切窗口</button>
+      <button class="key-chip" data-combo="MetaLeft,KeyD">回桌面</button>
+      <button class="key-chip" data-combo="ControlLeft,ShiftLeft,Escape">任务管理器</button>
+      <button class="key-chip" data-combo="AltLeft,F4">Alt+F4</button>
+    </div>
+  </div>
+
+  <!-- Mobile Virtual Game Overlay -->
+  <div id="vpad-overlay" class="hidden">
+    <div class="vpad-left">
+      <div></div>
+      <div class="vkey" data-vkey="KeyW">W</div>
+      <div class="vkey" data-vkey="KeyE">E</div>
+      <div class="vkey" data-vkey="KeyA">A</div>
+      <div class="vkey" data-vkey="KeyS">S</div>
+      <div class="vkey" data-vkey="KeyD">D</div>
+      <div class="vkey" data-vkey="ShiftLeft">跑</div>
+      <div class="vkey" data-vkey="Space">跳</div>
+      <div class="vkey" data-vkey="KeyF">F</div>
+    </div>
+    <div class="vpad-right">
+      <div class="vkey" data-vmouse="0">左键</div>
+      <div class="vkey" data-vmouse="2">右键</div>
+      <div class="vkey" data-vkey="KeyR">R</div>
+      <div class="vkey" data-vkey="Escape">Esc</div>
+    </div>
+  </div>
+
+  <!-- Settings Slide-Over Drawer -->
+  <div id="drawer-backdrop" class="hidden"></div>
+  <aside id="settings-drawer" class="hidden">
+    <div class="drawer-header">
+      <h2>⚙️ 画质、操控与外网设置</h2>
+      <button class="icon-close" id="close-drawer">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="sec-title">一键画质预设</div>
+      <div class="preset-grid">
+        <button class="preset-btn" id="pre-game"><strong>⚡ 电竞原画</strong><span>原生·60fps·40M</span></button>
+        <button class="preset-btn" id="pre-ultra"><strong>💎 极致原画</strong><span>原生·4:4:4·60M</span></button>
+        <button class="preset-btn" id="pre-wan"><strong>📱 外网省流</strong><span>HEVC·60fps·14M</span></button>
+      </div>
+
+      <div class="sec-title">视频与原画参数（无会员限制）</div>
+      <div class="ctrl-row">
+        <label for="sel-monitor">显示器</label>
+        <select id="sel-monitor"></select>
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-res">分辨率</label>
+        <select id="sel-res">
+          <option value="0x0">原画（显示器原生分辨率）</option>
+          <option value="3840x2160">4K (3840×2160)</option>
+          <option value="2560x1440">2K (2560×1440)</option>
+          <option value="1920x1080">1080p (1920×1080)</option>
+          <option value="1280x720">720p (1280×720)</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-codec">视频编码</label>
+        <select id="sel-codec">
+          <option value="h264">H.264 NVENC（最兼容低延迟）</option>
+          <option value="hevc">H.265 / HEVC NVENC（省流更清晰）</option>
+          <option value="av1">AV1 NVENC（RTX 40系极致压缩）</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-fps">目标帧率</label>
+        <select id="sel-fps">
+          <option value="30">30 FPS</option>
+          <option value="60">60 FPS（推荐）</option>
+          <option value="90">90 FPS</option>
+          <option value="120">120 FPS（高刷游戏）</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="rng-bitrate">码率上限</label>
+        <input id="rng-bitrate" type="range" min="3" max="100" step="1" value="12" />
+        <span class="range-val" id="val-bitrate">12 Mbps</span>
+      </div>
+      <div class="ctrl-row">
+        <label for="chk-abr">智能防卡顿调码率 (ABR)</label>
+        <input id="chk-abr" type="checkbox" checked />
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-chroma">色彩清晰度</label>
+        <select id="sel-chroma">
+          <option value="420">4:2:0（游戏推荐·全设备硬解）</option>
+          <option value="444">4:4:4（桌面文字无彩边·极锐利）</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-preset">延迟与画质偏好</label>
+        <select id="sel-preset">
+          <option value="ull">极速低延迟（游戏推荐）</option>
+          <option value="balanced">均衡原画</option>
+          <option value="hq">极致细节（办公/看图）</option>
+        </select>
+      </div>
+      <div class="btn-row">
+        <button class="btn-sm accent" id="btn-apply-video">应用视频设置</button>
+        <button class="btn-sm" id="btn-refresh-idr">🔄 强制刷新画面</button>
+      </div>
+
+      <div class="sec-title">显示、音频与操控</div>
+      <div class="ctrl-row">
+        <label for="sel-fit">画面缩放</label>
+        <select id="sel-fit">
+          <option value="contain">自适应窗口（完整原画）</option>
+          <option value="native">1:1 像素点对点（无缩放插值）</option>
+          <option value="fill">铺满屏幕</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="sel-audio-codec">声音传输</label>
+        <select id="sel-audio-codec">
+          <option value="opus">Opus 160kbps（低流量·推荐）</option>
+          <option value="pcm">PCM 无损（全浏览器兼容）</option>
+          <option value="off">关闭远程声音</option>
+        </select>
+      </div>
+      <div class="ctrl-row">
+        <label for="rng-sens">鼠标/触控灵敏度</label>
+        <input id="rng-sens" type="range" min="0.4" max="2.5" step="0.1" value="1.0" />
+        <span class="range-val" id="val-sens">1.0x</span>
+      </div>
+      <div class="ctrl-row">
+        <label for="chk-gamepad">蓝牙手柄映射键鼠</label>
+        <input id="chk-gamepad" type="checkbox" />
+      </div>
+
+      <div class="sec-title">EasyTier 跨外网 P2P 组网与扫码直连</div>
+      <div class="net-card">
+        <div id="net-et-status" style="margin-bottom:8px;color:#cbd5e1;line-height:1.5;">正在检测 EasyTier 状态...</div>
+        <div id="net-et-peers" style="margin-bottom:8px;font-size:11px;color:#94a3b8;"></div>
+        <div class="ctrl-row" style="margin-bottom:8px">
+          <label for="et-name">网络名称</label>
+          <input id="et-name" type="text" placeholder="pv-xxxxxx" />
+        </div>
+        <div class="ctrl-row" style="margin-bottom:8px">
+          <label for="et-secret">网络密钥</label>
+          <input id="et-secret" type="text" placeholder="自定义密码" />
+        </div>
+        <div class="ctrl-row" style="margin-bottom:8px">
+          <label for="et-peers">公共节点</label>
+          <input id="et-peers" type="text" placeholder="tcp://public.easytier.cn:11010" />
+        </div>
+        <div class="ctrl-row" style="margin-bottom:10px">
+          <label for="et-kcp">KCP 游戏抗丢包加速</label>
+          <input id="et-kcp" type="checkbox" checked />
+        </div>
+        <div class="btn-row" style="margin-bottom:12px">
+          <button class="btn-sm" id="btn-et-copy">📋 复制手机配置</button>
+          <button class="btn-sm accent" id="btn-et-save">💾 保存并重载组网</button>
+        </div>
+        <div id="net-urls"></div>
+        <div class="qr-box" id="qr-box">
+          <img id="qr-img" alt="扫码连接" />
+          <div id="qr-caption" style="font-size:11px;color:#94a3b8;text-align:center;">手机扫码即可免密直连</div>
+        </div>
+      </div>
+
+      <div class="sec-title">安全与系统快捷操作</div>
+      <div class="ctrl-row">
+        <label for="new-pin-input">修改连接码</label>
+        <input id="new-pin-input" type="text" placeholder="新 PIN (4~32位)" />
+      </div>
+      <div class="btn-row">
+        <button class="btn-sm" id="btn-update-pin">更新 PIN</button>
+        <button class="btn-sm" id="btn-lock-pc">🔒 锁屏电脑</button>
+        <button class="btn-sm danger" id="btn-disconnect">🔌 断开连接</button>
+      </div>
+    </div>
+  </aside>
+
+  <div id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

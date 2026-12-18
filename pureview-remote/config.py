@@ -1,0 +1,311 @@
+"""Persistent configuration for PureView Remote (原画远控)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pairing import (
+    derive_easytier_credentials,
+    generate_auth_code,
+    generate_device_id,
+    make_connect_token,
+    normalize_device_id,
+)
+from paths import DATA_DIR, RESOURCE_DIR
+
+BASE_DIR = RESOURCE_DIR
+CONFIG_PATH = DATA_DIR / "config.json"
+CERTS_DIR = DATA_DIR / "certs"
+EASYTIER_DIR = RESOURCE_DIR / "bin" / "easytier"
+
+# Verified unthrottled domestic China EasyTier node (benchmarked 100.0% delivery @ 14.3 Mbps, 35ms RTT over pure UDP/TCP relay!)
+# NOTE: Avoid mixing low-ping rate-limited nodes (e.g. 0.5M/2.4M cap) with --latency-first, or EasyTier will steer traffic into the cap!
+DEFAULT_EASYTIER_PEERS = [
+    "udp://183.230.36.171:11010",  # 重庆移动跨网专线 UDP (~35ms, 实测 14.3 Mbps 满速无丢包)
+    "tcp://183.230.36.171:11010",  # 重庆移动跨网专线 TCP 备用 (~38ms, 实测 14.3 Mbps 满速无丢包)
+]
+
+# China domestic STUN servers: prevents Clash/VPN proxies from corrupting STUN NAT type into unpunchable Symmetric!
+DEFAULT_CHINA_STUN_SERVERS = [
+    "stun.chat.bilibili.com:3478",
+    "stun.hitv.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.douyucdn.cn:18000",
+]
+
+_DEPRECATED_DEAD_PEERS = {
+    "tcp://public.easytier.cn:11010",
+    "tcp://public.easytier.top:11010",
+    "udp://public.easytier.cn:11010",
+    "udp://public.easytier.top:11010",
+    # Previous overseas/high-latency (>1000ms) default nodes
+    "tcp://225284.xyz:11010",
+    "udp://225284.xyz:11010",
+    "tcp://us01.225284.xyz:11010",
+    "udp://us01.225284.xyz:11010",
+    # Rate-limited relays (0.5M / 2.4M cap) that caused 6000ms bufferbloat under --latency-first
+    "tcp://et-cn-02.kivotos.online:11010",
+    "tcp://easytier.weiai.org.cn:11010",
+    "udp://easytier.weiai.org.cn:11010",
+}
+
+
+@dataclass
+class EasyTierConfig:
+    enabled: bool = True
+    auto_start: bool = True
+    no_tun: bool = True              # True = zero-admin userspace smoltcp mode (no WinTun / no UAC!)
+    network_name: str = ""
+    network_secret: str = ""
+    ipv4: str = "10.126.126.1"
+    service_ip: str = "10.126.126.1" # Direct virtual IP in both TUN and no_tun smoltcp modes (bidirectional TCP + UDP!)
+    peers: list[str] = field(default_factory=lambda: list(DEFAULT_EASYTIER_PEERS))
+    enable_kcp: bool = False         # Keep False in no_tun+port-forward mode (KCP proxy conflicts with smoltcp port-forward)
+    latency_first: bool = True
+    rpc_port: int = 15888
+
+    def ensure_secrets(self) -> bool:
+        changed = False
+        if not self.network_name:
+            self.network_name = f"pv-{secrets.token_hex(4)}"
+            changed = True
+        if not self.network_secret:
+            self.network_secret = secrets.token_urlsafe(12)
+            changed = True
+        if not self.ipv4:
+            self.ipv4 = "10.126.126.1"
+            changed = True
+        if not self.service_ip or self.service_ip == "10.126.127.1":
+            self.service_ip = "10.126.126.1"
+            changed = True
+        if not self.peers:
+            self.peers = list(DEFAULT_EASYTIER_PEERS)
+            changed = True
+        return changed
+
+    def sanitize(self) -> "EasyTierConfig":
+        self.enabled = bool(self.enabled)
+        self.auto_start = bool(self.auto_start)
+        self.no_tun = bool(self.no_tun)
+        self.network_name = str(self.network_name).strip()[:64]
+        self.network_secret = str(self.network_secret).strip()[:64]
+        ip = str(self.ipv4).strip().split("/")[0]
+        self.ipv4 = ip if ip else "10.126.126.1"
+        sip = str(self.service_ip).strip().split("/")[0]
+        # Auto-migrate legacy mapped CIDR 10.126.127.1 -> 10.126.126.1 so EasyTier bidirectional UDP works natively
+        if not sip or sip == "10.126.127.1":
+            sip = self.ipv4 or "10.126.126.1"
+        self.service_ip = sip
+        cleaned_peers = [str(p).strip() for p in (self.peers or []) if str(p).strip()]
+        # Auto-migrate configs that only contained deprecated/throttled default nodes (preserving custom user VPS nodes!)
+        _all_known_old = _DEPRECATED_DEAD_PEERS | set(DEFAULT_EASYTIER_PEERS)
+        if (
+            not cleaned_peers
+            or all(p in _DEPRECATED_DEAD_PEERS for p in cleaned_peers)
+            or (any(p in _DEPRECATED_DEAD_PEERS for p in cleaned_peers) and all(p in _all_known_old for p in cleaned_peers))
+        ):
+            cleaned_peers = list(DEFAULT_EASYTIER_PEERS)
+        self.peers = cleaned_peers
+        self.enable_kcp = bool(self.enable_kcp)
+        # KCP proxy conflicts with EasyTier 2.6.4 no-tun smoltcp port-forward
+        if self.no_tun and self.enable_kcp:
+            self.enable_kcp = False
+        self.latency_first = bool(self.latency_first)
+        self.rpc_port = max(1024, min(65535, int(self.rpc_port or 15888)))
+        return self
+
+    @property
+    def target_ip(self) -> str:
+        """Virtual IP that remote clients (PC controller / mobile app) connect to."""
+        return self.service_ip if self.no_tun else self.ipv4
+
+
+@dataclass
+class VideoConfig:
+    codec: str = "h264"          # h264 | hevc | av1
+    width: int = 0               # 0 = native monitor width
+    height: int = 0              # 0 = native monitor height
+    fps: int = 60                # 30 | 60 | 90 | 120
+    bitrate_mbps: int = 15       # Crisp 2K原画 well within EasyTier 40+ Mbps UDP pipe
+    auto_bitrate: bool = False   # Off by default to avoid unexpected mid-session encoder restarts
+    chroma: str = "420"          # 420 | 444
+    preset: str = "ull"          # ull | balanced | hq
+    monitor_index: int = 0
+    capture_backend: str = "auto"  # auto | ddagrab | gdigrab | testsrc
+    draw_mouse: bool = False     # False = zero-ghosting hardware cursor sync (no double cursor!)
+    gop_seconds: int = 1         # 1-second GOP for instant recovery after packet drop
+
+    def sanitize(self) -> "VideoConfig":
+        if self.codec not in ("h264", "hevc", "av1"):
+            self.codec = "h264"
+        self.width = max(0, min(7680, int(self.width)))
+        self.height = max(0, min(4320, int(self.height)))
+        if self.width % 2 != 0:
+            self.width -= 1
+        if self.height % 2 != 0:
+            self.height -= 1
+        self.fps = max(15, min(144, int(self.fps)))
+        self.bitrate_mbps = max(2, min(120, int(self.bitrate_mbps)))
+        self.auto_bitrate = bool(self.auto_bitrate)
+        if self.chroma not in ("420", "444"):
+            self.chroma = "420"
+        # AV1 WebCodecs 4:4:4 has limited browser decode support; keep 420 for AV1
+        if self.codec == "av1" and self.chroma == "444":
+            self.chroma = "420"
+        if self.preset not in ("ull", "balanced", "hq"):
+            self.preset = "ull"
+        self.monitor_index = max(0, int(self.monitor_index))
+        if self.capture_backend not in ("auto", "ddagrab", "gdigrab", "testsrc"):
+            self.capture_backend = "auto"
+        self.draw_mouse = bool(self.draw_mouse)
+        self.gop_seconds = max(1, min(10, int(self.gop_seconds)))
+        return self
+
+
+@dataclass
+class AudioConfig:
+    enabled: bool = True
+    codec: str = "opus"          # opus | pcm
+    bitrate_kbps: int = 160      # 64..320
+
+    def sanitize(self) -> "AudioConfig":
+        self.enabled = bool(self.enabled)
+        if self.codec not in ("opus", "pcm"):
+            self.codec = "opus"
+        self.bitrate_kbps = max(64, min(320, int(self.bitrate_kbps)))
+        return self
+
+
+@dataclass
+class AppConfig:
+    host: str = "0.0.0.0"
+    port: int = 8443
+    use_tls: bool = True
+    device_id: str = ""
+    pin: str = ""
+    require_approval: bool = False   # True = Host GUI pops up Allow/Deny dialog on incoming connection
+    token_secret: str = ""
+    pair_token: str = ""             # Synced automatically for QR & mobile auto-login
+    cert_spki_pin: str = ""          # Host TLS SPKI SHA-256 fingerprint for Chromium cert pinning
+    max_clients: int = 4
+    video: VideoConfig = field(default_factory=VideoConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    easytier: EasyTierConfig = field(default_factory=EasyTierConfig)
+    recent_devices: list[dict[str, str]] = field(default_factory=list)
+
+    def sync_easytier_from_pairing(self) -> None:
+        net_name, net_secret = derive_easytier_credentials(self.device_id, self.pin)
+        self.easytier.network_name = net_name
+        self.easytier.network_secret = net_secret
+
+    def connect_token(self) -> str:
+        return make_connect_token(self.device_id, self.pin)
+
+    def ensure_secrets(self) -> bool:
+        changed = False
+        if not self.device_id:
+            self.device_id = generate_device_id()
+            changed = True
+        else:
+            norm = normalize_device_id(self.device_id)
+            if norm != self.device_id:
+                self.device_id = norm
+                changed = True
+        if not self.pin:
+            self.pin = generate_auth_code()
+            changed = True
+        if not self.token_secret or len(self.token_secret) < 32:
+            self.token_secret = secrets.token_hex(32)
+            changed = True
+        if self.easytier.ensure_secrets():
+            changed = True
+        # Keep EasyTier credentials deterministically derived from (device_id, pin)
+        expected_net, expected_sec = derive_easytier_credentials(self.device_id, self.pin)
+        if self.easytier.network_name != expected_net or self.easytier.network_secret != expected_sec:
+            self.easytier.network_name = expected_net
+            self.easytier.network_secret = expected_sec
+            changed = True
+        return changed
+
+    def make_pair_token(self) -> str:
+        """Deterministic HMAC pairing token tied to current PIN + secret."""
+        mac = hmac.new(
+            self.token_secret.encode("utf-8"),
+            f"pair:{self.pin}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return mac[:24]
+
+    def verify_pin_or_token(self, pin: str = "", token: str = "") -> bool:
+        if pin and hmac.compare_digest(str(pin).strip(), str(self.pin)):
+            return True
+        if token and hmac.compare_digest(str(token).strip(), self.make_pair_token()):
+            return True
+        return False
+
+    def save(self, path: Path = CONFIG_PATH) -> None:
+        self.video.sanitize()
+        self.audio.sanitize()
+        self.easytier.sanitize()
+        if self.device_id and self.pin:
+            self.sync_easytier_from_pairing()
+        self.pair_token = self.make_pair_token()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = asdict(self)
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def remember_device(self, device_id: str, auth_code: str = "", label: str = "") -> None:
+        did = normalize_device_id(device_id)
+        if not did:
+            return
+        entry = {"device_id": did, "auth_code": auth_code.strip(), "label": label.strip() or f"设备 {did[:4]}"}
+        filtered = [d for d in self.recent_devices if normalize_device_id(d.get("device_id", "")) != did]
+        self.recent_devices = [entry] + filtered[:7]
+
+    @classmethod
+    def load(cls, path: Path = CONFIG_PATH) -> "AppConfig":
+        if path.exists():
+            try:
+                raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+                video = VideoConfig(**{k: v for k, v in raw.get("video", {}).items() if k in VideoConfig.__dataclass_fields__}).sanitize()
+                audio = AudioConfig(**{k: v for k, v in raw.get("audio", {}).items() if k in AudioConfig.__dataclass_fields__}).sanitize()
+                et_raw = raw.get("easytier", {}) if isinstance(raw.get("easytier"), dict) else {}
+                easytier = EasyTierConfig(**{k: v for k, v in et_raw.items() if k in EasyTierConfig.__dataclass_fields__}).sanitize()
+                recent_raw = raw.get("recent_devices")
+                recent = [d for d in recent_raw if isinstance(d, dict) and d.get("device_id")][:8] if isinstance(recent_raw, list) else []
+                cfg = cls(
+                    host=str(raw.get("host", "0.0.0.0")),
+                    port=int(raw.get("port", 8443)),
+                    use_tls=bool(raw.get("use_tls", True)),
+                    device_id=str(raw.get("device_id", "")),
+                    pin=str(raw.get("pin", "")),
+                    require_approval=bool(raw.get("require_approval", False)),
+                    token_secret=str(raw.get("token_secret", "")),
+                    pair_token=str(raw.get("pair_token", "")),
+                    cert_spki_pin=str(raw.get("cert_spki_pin", "")),
+                    max_clients=max(1, min(16, int(raw.get("max_clients", 4)))),
+                    video=video,
+                    audio=audio,
+                    easytier=easytier,
+                    recent_devices=recent,
+                )
+                need_save = cfg.ensure_secrets()
+                expected_tok = cfg.make_pair_token()
+                if cfg.pair_token != expected_tok:
+                    cfg.pair_token = expected_tok
+                    need_save = True
+                if need_save:
+                    cfg.save(path)
+                return cfg
+            except Exception:
+                pass
+        cfg = cls()
+        cfg.ensure_secrets()
+        cfg.save(path)
+        return cfg

@@ -1,0 +1,840 @@
+"""Unified single-port HTTPS + WSS low-latency streaming and remote control server."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import secrets
+import socket
+import struct
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import parse_qs, urlparse
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
+
+from audio import AudioStreamer
+from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, EasyTierConfig, VideoConfig
+from easytier_mgr import EasyTierManager
+from encoder import VideoEncoderPipeline
+from input_win import WindowsInputController
+from lan_discovery import LanDiscoveryResponder
+from monitors import detect_gpu_info, list_monitors
+from mp4_parser import MediaSample, StreamInitInfo
+from network_info import NetworkInfo, get_network_info, qr_to_svg
+from tls_cert import create_ssl_context, ensure_tls_cert, get_cert_spki_pin
+from udp_server import PureViewUdpServer
+
+log = logging.getLogger("pureview.server")
+
+WEB_DIR = BASE_DIR / "web"
+
+# Binary frame prefixes (Server -> Client)
+PKT_VIDEO_WEBCODECS = 0x01
+PKT_VIDEO_MSE = 0x02
+PKT_AUDIO_OPUS = 0x03
+PKT_AUDIO_PCM = 0x04
+
+# Binary input prefixes (Client -> Server)
+IN_MOUSE_ABS = 0x10
+IN_MOUSE_REL = 0x11
+IN_MOUSE_BTN = 0x12
+IN_MOUSE_WHEEL = 0x13
+IN_FRAME_ACK = 0x14
+
+_ABR_LADDER = [3, 5, 8, 12, 18, 28, 40]
+
+_STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/audio-worklet.js": ("audio-worklet.js", "application/javascript; charset=utf-8"),
+    "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
+
+
+@dataclass
+class ClientSession:
+    ws: ServerConnection
+    remote_ip: str
+    session_id: str = field(default_factory=lambda: secrets.token_hex(12))
+    ctrl_ws: ServerConnection | None = None
+    mode: str = "webcodecs"       # webcodecs | mse
+    audio_enabled: bool = True
+    audio_codec: str = "opus"     # opus | pcm
+    needs_keyframe: bool = True
+    dropped_frames: int = 0
+    sent_frames: int = 0
+    last_sent_seq: int = 0
+    last_acked_seq: int = 0
+    last_sent_time: float = 0.0
+    rtt_ms: float = 35.0
+    window_sent: int = 0
+    window_drops: int = 0
+    sending_video: bool = False
+    connected_at: float = field(default_factory=time.monotonic)
+
+
+class PureViewServer:
+    """Hosts the Web UI (HTTPS) and low-latency binary stream (WSS) on a single port."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        dry_run_input: bool = False,
+        synthetic_audio: bool = False,
+        config_path: Path | None = CONFIG_PATH,
+        manage_easytier: bool = True,
+        approval_callback: Callable[[str, str], Awaitable[bool]] | None = None,
+        on_event: Callable[[str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.manage_easytier = manage_easytier
+        self.approval_callback = approval_callback
+        self.on_event = on_event
+        self.input_ctrl = WindowsInputController(dry_run=dry_run_input)
+        self.easytier = EasyTierManager(self.config.easytier)
+        self.udp = PureViewUdpServer(self, port=(self.config.port + 1) if self.config.port else 0)
+        self._lan_responder: LanDiscoveryResponder | None = None
+        self.net_info: NetworkInfo = get_network_info(
+            easytier_ip=self.config.easytier.target_ip if self.config.easytier.enabled else "",
+            easytier_running=False,
+        )
+        self.clients: dict[ServerConnection, ClientSession] = {}
+        self._sessions_by_id: dict[str, ClientSession] = {}
+        self._failed_auth: dict[str, list[float]] = {}
+        self._pipeline_lock = asyncio.Lock()
+        self._abr_task: asyncio.Task | None = None
+        self._abr_clean_ticks: int = 0
+        self._abr_last_change: float = 0.0
+        self._base_fps: int = self.config.video.fps
+        self._last_runtime_meta: dict = {}
+        self._ws_server = None
+        self._synthetic_audio = synthetic_audio
+
+        self.video = VideoEncoderPipeline(
+            config=self.config.video,
+            on_init=self._on_video_init,
+            on_frame=self._on_video_frame,
+            on_error=self._on_video_error,
+        )
+        self.audio = AudioStreamer(
+            config=self.config.audio,
+            on_meta=self._on_audio_meta,
+            on_packet=self._on_audio_packet,
+            synthetic_test=synthetic_audio,
+        )
+
+    def _configure_low_latency_socket(self, ws: ServerConnection, sndbuf: int | None = None) -> None:
+        try:
+            sock = ws.transport.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if sndbuf is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+        except Exception:
+            pass
+
+    def _remote_ip(self, ws: ServerConnection) -> str:
+        addr = ws.remote_address
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
+        return "unknown"
+
+    def _check_rate_limit(self, ip: str) -> bool:
+        now = time.monotonic()
+        attempts = [t for t in self._failed_auth.get(ip, []) if now - t < 60.0]
+        self._failed_auth[ip] = attempts
+        return len(attempts) < 8
+
+    def _record_auth_fail(self, ip: str) -> None:
+        self._failed_auth.setdefault(ip, []).append(time.monotonic())
+
+    def _build_http_response(self, status: int, reason: str, content_type: str, body: bytes) -> Response:
+        hdrs = Headers([
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-cache"),
+            ("X-Content-Type-Options", "nosniff"),
+        ])
+        return Response(status, reason, hdrs, body)
+
+    async def _process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        """Serve Web UI static assets & lightweight JSON/QR APIs on the same port as /ws."""
+        parsed = urlparse(request.path)
+        path = parsed.path
+
+        if path in ("/ws", "/ws/ctrl"):
+            return None  # Proceed with WebSocket handshake
+
+        if path == "/api/health":
+            payload = json.dumps({
+                "ok": True,
+                "name": "PureView Remote",
+                "clients": len(self.clients),
+                "tls": self.config.use_tls,
+            }).encode("utf-8")
+            return self._build_http_response(200, "OK", "application/json; charset=utf-8", payload)
+
+        if path == "/api/qr":
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+            target_url = (qs.get("url") or [""])[0]
+            # Restrict QR generation to valid pairing token (or localhost request) to prevent open proxy abuse
+            ip = self._remote_ip(connection)
+            is_local = ip in ("127.0.0.1", "::1", "localhost")
+            if not (is_local or self.config.verify_pin_or_token(token=token)):
+                return self._build_http_response(403, "Forbidden", "text/plain; charset=utf-8", b"Forbidden")
+            if not target_url or len(target_url) > 220:
+                return self._build_http_response(400, "Bad Request", "text/plain; charset=utf-8", b"Invalid URL")
+            try:
+                svg = qr_to_svg(target_url, scale=6, border=3).encode("utf-8")
+                return self._build_http_response(200, "OK", "image/svg+xml; charset=utf-8", svg)
+            except Exception as exc:
+                return self._build_http_response(400, "Bad Request", "text/plain; charset=utf-8", str(exc).encode("utf-8"))
+
+        entry = _STATIC_FILES.get(path)
+        if entry:
+            fname, mime = entry
+            fpath = WEB_DIR / fname
+            if fpath.exists():
+                return self._build_http_response(200, "OK", mime, fpath.read_bytes())
+
+        # Fallback: check safe relative static file in web/
+        rel = path.lstrip("/")
+        if rel and ".." not in rel and "/" not in rel:
+            fpath = WEB_DIR / rel
+            if fpath.is_file():
+                mime = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                return self._build_http_response(200, "OK", mime, fpath.read_bytes())
+
+        return self._build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found")
+
+    def _has_any_client(self) -> bool:
+        return bool(self.clients) or (self.udp.client_count > 0)
+
+    async def _ensure_pipelines_started(self) -> None:
+        async with self._pipeline_lock:
+            if self._has_any_client():
+                if not self.video.is_running:
+                    await self.video.start()
+                if self.config.audio.enabled and not self.audio.is_running:
+                    await self.audio.start()
+                if self.clients and (self._abr_task is None or self._abr_task.done()):
+                    self._abr_clean_ticks = 0
+                    self._abr_task = asyncio.create_task(self._abr_loop(), name="auto-abr")
+
+    async def _maybe_stop_pipelines_if_idle(self) -> None:
+        async with self._pipeline_lock:
+            if not self._has_any_client():
+                log.info("No active clients; pausing GPU video & audio capture to save power.")
+                if self._abr_task:
+                    self._abr_task.cancel()
+                    try:
+                        await self._abr_task
+                    except asyncio.CancelledError:
+                        pass
+                    self._abr_task = None
+                await self.video.stop()
+                await self.audio.stop()
+
+    async def _abr_loop(self) -> None:
+        """Automatic Adaptive Bitrate (ABR): keeps latency low on congested WAN/relays and scales up on fast P2P/LAN."""
+        try:
+            while self.clients:
+                await asyncio.sleep(2.5)
+                if not self.clients or not self.video.config.auto_bitrate:
+                    continue
+                if self.video.config.capture_backend == "testsrc":
+                    continue
+
+                total_sent = 0
+                total_drops = 0
+                max_rtt = 0.0
+                for sess in list(self.clients.values()):
+                    total_sent += sess.window_sent
+                    total_drops += sess.window_drops
+                    sess.window_sent = 0
+                    sess.window_drops = 0
+                    if sess.rtt_ms > max_rtt:
+                        max_rtt = sess.rtt_ms
+
+                total_frames = total_sent + total_drops
+                if total_frames < 10:
+                    continue
+                drop_ratio = total_drops / total_frames
+                now = time.monotonic()
+                if now - self._abr_last_change < 4.0:
+                    continue
+
+                cur_mbps = self.video.config.bitrate_mbps
+                cur_fps = self.video.config.fps
+
+                # Step DOWN on congestion or high relay RTT to prevent multi-second TCP lag
+                if drop_ratio >= 0.12 or (max_rtt >= 220 and cur_mbps > 6):
+                    self._abr_clean_ticks = 0
+                    lower = [b for b in _ABR_LADDER if b < cur_mbps]
+                    new_mbps = lower[-1] if lower else cur_mbps
+                    new_fps = cur_fps
+                    if drop_ratio >= 0.28 and cur_mbps <= 5 and cur_fps > 30:
+                        new_fps = 30
+                    if new_mbps != cur_mbps or new_fps != cur_fps:
+                        self._abr_last_change = now
+                        vc = VideoConfig(**asdict(self.video.config))
+                        vc.bitrate_mbps = new_mbps
+                        vc.fps = new_fps
+                        log.info("ABR stepping down: %dMbps@%dfps -> %dMbps@%dfps (drops=%.0f%%, rtt=%.0fms)", cur_mbps, cur_fps, new_mbps, new_fps, drop_ratio * 100, max_rtt)
+                        async with self._pipeline_lock:
+                            await self.video.restart(vc)
+                        await self._broadcast_json({
+                            "type": "config_updated",
+                            "video_config": asdict(vc),
+                        })
+                        await self._broadcast_json({
+                            "type": "notice",
+                            "level": "info",
+                            "message": f"⚡ 已自动降码率保低延迟: {new_mbps} Mbps · {new_fps} FPS",
+                        })
+                # Step UP smoothly when link is clean and fast (LAN / domestic P2P!)
+                elif drop_ratio == 0.0 and max_rtt <= 75:
+                    self._abr_clean_ticks += 1
+                    if self._abr_clean_ticks >= 2:
+                        self._abr_clean_ticks = 0
+                        higher = [b for b in _ABR_LADDER if b > cur_mbps]
+                        new_mbps = higher[0] if higher else cur_mbps
+                        new_fps = min(self._base_fps, 60) if cur_fps < 60 and cur_mbps >= 8 else cur_fps
+                        if new_mbps != cur_mbps or new_fps != cur_fps:
+                            self._abr_last_change = now
+                            vc = VideoConfig(**asdict(self.video.config))
+                            vc.bitrate_mbps = new_mbps
+                            vc.fps = new_fps
+                            log.info("ABR stepping up: %dMbps@%dfps -> %dMbps@%dfps (rtt=%.0fms)", cur_mbps, cur_fps, new_mbps, new_fps, max_rtt)
+                            async with self._pipeline_lock:
+                                await self.video.restart(vc)
+                            await self._broadcast_json({
+                                "type": "config_updated",
+                                "video_config": asdict(vc),
+                            })
+                else:
+                    self._abr_clean_ticks = 0
+        except asyncio.CancelledError:
+            pass
+
+    async def _send_json(self, ws: ServerConnection, data: dict) -> None:
+        try:
+            await ws.send(json.dumps(data, ensure_ascii=False))
+        except Exception:
+            pass
+
+    async def _broadcast_json(self, data: dict) -> None:
+        if not self.clients:
+            return
+        payload = json.dumps(data, ensure_ascii=False)
+        for ws in list(self.clients.keys()):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
+        self._last_runtime_meta = runtime_meta
+        self.udp.on_video_init(info, runtime_meta)
+        msg = {
+            "type": "video_init",
+            "stream": info.to_meta_dict(),
+            "runtime": runtime_meta,
+        }
+        for sess in self.clients.values():
+            sess.needs_keyframe = True
+        await self._broadcast_json(msg)
+
+    async def _on_video_error(self, message: str) -> None:
+        await self._broadcast_json({"type": "notice", "level": "warn", "message": message})
+
+    async def _on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
+        if self.udp.client_count > 0:
+            await self.udp.on_video_frame(sample, capture_ts_ms)
+        if not self.clients:
+            return
+
+        flags = 1 if sample.is_keyframe else 0
+        now = time.monotonic()
+        frame_ms = max(8.0, 1000.0 / max(15, self.video.config.fps))
+
+        for ws, sess in list(self.clients.items()):
+            # Check socket backpressure (tight 192KB ceiling prevents multi-second TCP bufferbloat!)
+            buf_size = 0
+            try:
+                if ws.transport is not None:
+                    buf_size = ws.transport.get_write_buffer_size()
+            except Exception:
+                pass
+
+            # End-to-end Frame-ACK sliding window (hard cap on in-flight unacknowledged frames)
+            in_flight = max(0, sess.last_sent_seq - sess.last_acked_seq)
+            max_in_flight = max(3, min(8, int(sess.rtt_ms / frame_ms) + 2))
+            window_full = (
+                sess.last_acked_seq > 0
+                and in_flight >= max_in_flight
+                and not (sample.is_keyframe and (now - sess.last_sent_time) > 0.35)
+            )
+
+            if sess.sending_video or buf_size > 196_608 or window_full:
+                sess.dropped_frames += 1
+                sess.window_drops += 1
+                sess.needs_keyframe = True
+                continue
+
+            if sess.needs_keyframe and not sample.is_keyframe:
+                continue
+
+            if sample.is_keyframe:
+                sess.needs_keyframe = False
+
+            sess.last_sent_seq += 1
+            seq = sess.last_sent_seq
+            sess.last_sent_time = now
+
+            if sess.mode == "mse":
+                pkt = struct.pack(">BBII", PKT_VIDEO_MSE, flags, seq, capture_ts_ms) + sample.raw_fragment
+            else:
+                pkt = struct.pack(">BBIIQ", PKT_VIDEO_WEBCODECS, flags, seq, capture_ts_ms, sample.timestamp_us) + sample.sample_data
+
+            sess.sending_video = True
+            asyncio.create_task(self._deliver_video(sess, pkt))
+
+    async def _deliver_video(self, sess: ClientSession, pkt: bytes) -> None:
+        try:
+            await sess.ws.send(pkt)
+            sess.sent_frames += 1
+            sess.window_sent += 1
+        except Exception:
+            pass
+        finally:
+            sess.sending_video = False
+
+    async def _on_audio_meta(self, meta: dict) -> None:
+        await self._broadcast_json({"type": "audio_meta", "audio": meta})
+
+    async def _on_audio_packet(self, payload: bytes, ts_ms: int, is_opus: bool) -> None:
+        if self.udp.client_count > 0 and payload:
+            self.udp.on_audio_packet(payload, ts_ms, is_opus)
+        if not self.clients or not payload:
+            return
+        pkt_type = PKT_AUDIO_OPUS if is_opus else PKT_AUDIO_PCM
+        pkt = struct.pack(">BI", pkt_type, ts_ms) + payload
+        for ws, sess in list(self.clients.items()):
+            if not sess.audio_enabled:
+                continue
+            try:
+                if ws.transport is not None and ws.transport.get_write_buffer_size() > 512_000:
+                    continue
+                asyncio.create_task(self._deliver_audio(ws, pkt))
+            except Exception:
+                pass
+
+    async def _deliver_audio(self, ws: ServerConnection, pkt: bytes) -> None:
+        try:
+            await ws.send(pkt)
+        except Exception:
+            pass
+
+    def _build_state_payload(self) -> dict:
+        et_status = self.easytier.get_status()
+        self.net_info = get_network_info(
+            easytier_ip=et_status.ipv4 or (self.config.easytier.target_ip if self.config.easytier.enabled else ""),
+            easytier_running=et_status.running,
+        )
+        pair_token = self.config.make_pair_token()
+        return {
+            "monitors": [m.to_dict() for m in list_monitors()],
+            "gpu": detect_gpu_info(),
+            "video_config": asdict(self.config.video),
+            "audio_config": asdict(self.config.audio),
+            "easytier_config": asdict(self.config.easytier),
+            "easytier": et_status.to_dict(),
+            "pair_token": pair_token,
+            "network": {
+                "hostname": self.net_info.hostname,
+                "lan_ips": self.net_info.lan_ips,
+                "easytier_ip": self.net_info.easytier_ip,
+                "easytier_running": self.net_info.easytier_running,
+                "urls": self.net_info.build_urls(self.config.port, self.config.use_tls, pair_token),
+            },
+        }
+
+    async def _handle_ctrl_ws(self, ws: ServerConnection, sid: str) -> None:
+        """Dedicated low-latency control/input/ACK WebSocket completely isolated from video traffic."""
+        self._configure_low_latency_socket(ws)
+        sess = self._sessions_by_id.get(sid)
+        if sess is None:
+            await ws.close(4003, "Invalid session")
+            return
+        sess.ctrl_ws = ws
+        try:
+            async for msg in ws:
+                if isinstance(msg, (bytes, bytearray)):
+                    self._handle_binary_input(sess, msg)
+                elif isinstance(msg, str):
+                    await self._handle_json_message(sess, msg, reply_ws=ws)
+        except ConnectionClosed:
+            pass
+        finally:
+            if sess.ctrl_ws is ws:
+                sess.ctrl_ws = None
+
+    async def _handle_ws(self, ws: ServerConnection) -> None:
+        # Route dedicated control channel /ws/ctrl?sid=...
+        req_path = ws.request.path if getattr(ws, "request", None) is not None else "/ws"
+        parsed = urlparse(req_path)
+        if parsed.path == "/ws/ctrl":
+            sid = (parse_qs(parsed.query).get("sid") or [""])[0]
+            await self._handle_ctrl_ws(ws, sid)
+            return
+
+        # Video/main WebSocket: cap OS TCP send buffer to 256KB to eliminate multi-second kernel bufferbloat
+        self._configure_low_latency_socket(ws, sndbuf=262_144)
+        ip = self._remote_ip(ws)
+
+        # Wait for authentication message first
+        try:
+            raw_auth = await asyncio.wait_for(ws.recv(), timeout=15.0)
+        except Exception:
+            return
+
+        if not isinstance(raw_auth, str):
+            await ws.close(4001, "Expected auth JSON")
+            return
+
+        try:
+            auth = json.loads(raw_auth)
+        except Exception:
+            await ws.close(4001, "Invalid JSON")
+            return
+
+        if auth.get("type") != "auth":
+            await ws.close(4001, "Auth required")
+            return
+
+        if not self._check_rate_limit(ip):
+            await self._send_json(ws, {"type": "auth_fail", "reason": "尝试次数过多，请 1 分钟后再试"})
+            await ws.close(4003, "Rate limited")
+            return
+
+        pin = str(auth.get("pin", ""))
+        token = str(auth.get("token", ""))
+        if not self.config.verify_pin_or_token(pin=pin, token=token):
+            self._record_auth_fail(ip)
+            await self._send_json(ws, {"type": "auth_fail", "reason": "连接码 (PIN) 错误"})
+            await ws.close(4003, "Invalid PIN")
+            return
+
+        if len(self.clients) >= self.config.max_clients:
+            await self._send_json(ws, {"type": "auth_fail", "reason": "已达最大并发连接数上限"})
+            await ws.close(4008, "Max clients")
+            return
+
+        client_name = str(auth.get("client_name") or "").strip()[:48] or ip
+
+        # Optional interactive host approval (e.g. "require remote user click Allow")
+        if self.config.require_approval and self.approval_callback is not None:
+            await self._send_json(ws, {
+                "type": "auth_pending",
+                "message": "授权码已通过，正在等待远端电脑弹窗点击「允许控制」...",
+            })
+            if self.on_event:
+                self.on_event(f"收到连接请求：{client_name} ({ip})，等待本机确认授权")
+            try:
+                approved = await asyncio.wait_for(self.approval_callback(client_name, ip), timeout=35.0)
+            except asyncio.TimeoutError:
+                approved = False
+            except Exception:
+                approved = False
+            if not approved:
+                await self._send_json(ws, {"type": "auth_fail", "reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
+                await ws.close(4004, "Denied by host")
+                if self.on_event:
+                    self.on_event(f"已拒绝连接请求：{client_name}")
+                return
+
+        mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
+        audio_en = bool(auth.get("audio", True))
+        sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en)
+        self.clients[ws] = sess
+        self._sessions_by_id[sess.session_id] = sess
+        log.info("Client connected from %s (%s, mode=%s, total=%d)", client_name, ip, mode, len(self.clients))
+        if self.on_event:
+            self.on_event(f"远程设备已接入：{client_name}（当前在线 {len(self.clients)} 台）")
+
+        try:
+            await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **self._build_state_payload()})
+            await self._ensure_pipelines_started()
+
+            # Send current init info immediately if encoder was already running
+            if self.video.init_info is not None:
+                await self._send_json(ws, {
+                    "type": "video_init",
+                    "stream": self.video.init_info.to_meta_dict(),
+                    "runtime": self._last_runtime_meta,
+                })
+            await self._send_json(ws, {"type": "audio_meta", "audio": self.audio.meta})
+
+            async for msg in ws:
+                if isinstance(msg, (bytes, bytearray)):
+                    self._handle_binary_input(sess, msg)
+                elif isinstance(msg, str):
+                    await self._handle_json_message(sess, msg, reply_ws=ws)
+        except ConnectionClosed:
+            pass
+        except Exception as exc:
+            log.debug("Client session ended (%s): %s", ip, exc)
+        finally:
+            self.clients.pop(ws, None)
+            self._sessions_by_id.pop(sess.session_id, None)
+            if sess.ctrl_ws is not None:
+                try:
+                    await sess.ctrl_ws.close(1000, "Main closed")
+                except Exception:
+                    pass
+            self.input_ctrl.release_all()
+            log.info("Client disconnected from %s (remaining=%d)", ip, len(self.clients))
+            if self.on_event:
+                self.on_event(f"远程设备已断开：{client_name}（剩余 {len(self.clients)} 台）")
+            await self._maybe_stop_pipelines_if_idle()
+
+    def _handle_binary_input(self, sess: ClientSession, data: bytes | bytearray) -> None:
+        if not data:
+            return
+        cmd = data[0]
+        if cmd == IN_MOUSE_ABS and len(data) >= 5:
+            x_u16, y_u16 = struct.unpack_from(">HH", data, 1)
+            self.input_ctrl.move_abs(x_u16 / 65535.0, y_u16 / 65535.0, self.video.active_monitor)
+        elif cmd == IN_MOUSE_REL and len(data) >= 5:
+            dx, dy = struct.unpack_from(">hh", data, 1)
+            self.input_ctrl.move_rel(dx, dy)
+        elif cmd == IN_MOUSE_BTN and len(data) >= 3:
+            self.input_ctrl.mouse_button(int(data[1]), bool(data[2]))
+        elif cmd == IN_MOUSE_WHEEL and len(data) >= 5:
+            dx, dy = struct.unpack_from(">hh", data, 1)
+            self.input_ctrl.mouse_wheel(dx, dy)
+        elif cmd == IN_FRAME_ACK and len(data) >= 5:
+            ack_seq = struct.unpack_from(">I", data, 1)[0]
+            if ack_seq > sess.last_acked_seq:
+                sess.last_acked_seq = ack_seq
+
+    async def _handle_json_message(self, sess: ClientSession, raw: str, reply_ws: ServerConnection | None = None) -> None:
+        out_ws = reply_ws or sess.ctrl_ws or sess.ws
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            return
+        mtype = msg.get("type")
+
+        if mtype == "ping":
+            if "rtt" in msg and isinstance(msg.get("rtt"), (int, float)) and msg["rtt"] >= 0:
+                sess.rtt_ms = float(msg["rtt"])
+            await self._send_json(out_ws, {
+                "type": "pong",
+                "t": msg.get("t", 0),
+                "server_fps": self.video.measured_fps,
+                "encoder": self.video.active_encoder,
+                "backend": self.video.active_backend,
+                "dropped": sess.dropped_frames,
+                "in_flight": max(0, sess.last_sent_seq - sess.last_acked_seq),
+                "cur_mbps": self.video.config.bitrate_mbps,
+            })
+        elif mtype == "key":
+            code = str(msg.get("code", ""))
+            down = bool(msg.get("down", False))
+            self.input_ctrl.key_event(code, down)
+        elif mtype == "combo":
+            codes = [str(c) for c in (msg.get("codes") or []) if isinstance(c, str)]
+            if codes:
+                self.input_ctrl.key_combo(codes)
+        elif mtype == "text":
+            text = str(msg.get("text", ""))
+            if text:
+                self.input_ctrl.type_text(text)
+        elif mtype == "release_all":
+            self.input_ctrl.release_all()
+        elif mtype == "set_mode":
+            sess.mode = "mse" if msg.get("mode") == "mse" else "webcodecs"
+            sess.needs_keyframe = True
+        elif mtype == "set_client_audio":
+            sess.audio_enabled = bool(msg.get("enabled", True))
+        elif mtype == "set_video":
+            vc = VideoConfig(
+                codec=str(msg.get("codec", self.config.video.codec)),
+                width=int(msg.get("width", self.config.video.width)),
+                height=int(msg.get("height", self.config.video.height)),
+                fps=int(msg.get("fps", self.config.video.fps)),
+                bitrate_mbps=int(msg.get("bitrate_mbps", self.config.video.bitrate_mbps)),
+                auto_bitrate=bool(msg.get("auto_bitrate", self.config.video.auto_bitrate)),
+                chroma=str(msg.get("chroma", self.config.video.chroma)),
+                preset=str(msg.get("preset", self.config.video.preset)),
+                monitor_index=int(msg.get("monitor_index", self.config.video.monitor_index)),
+                capture_backend=str(msg.get("capture_backend", self.config.video.capture_backend)),
+                draw_mouse=bool(msg.get("draw_mouse", self.config.video.draw_mouse)),
+                gop_seconds=int(msg.get("gop_seconds", self.config.video.gop_seconds)),
+            ).sanitize()
+            self._base_fps = vc.fps
+            self.config.video = vc
+            if self.config_path is not None:
+                self.config.save(self.config_path)
+            async with self._pipeline_lock:
+                await self.video.restart(vc)
+            await self._broadcast_json({"type": "config_updated", "video_config": asdict(vc)})
+        elif mtype == "set_audio":
+            ac = AudioConfig(
+                enabled=bool(msg.get("enabled", self.config.audio.enabled)),
+                codec=str(msg.get("codec", self.config.audio.codec)),
+                bitrate_kbps=int(msg.get("bitrate_kbps", self.config.audio.bitrate_kbps)),
+            ).sanitize()
+            self.config.audio = ac
+            if self.config_path is not None:
+                self.config.save(self.config_path)
+            async with self._pipeline_lock:
+                await self.audio.restart(ac)
+            await self._broadcast_json({"type": "config_updated", "audio_config": asdict(ac)})
+        elif mtype == "set_easytier":
+            peers_in = msg.get("peers", self.config.easytier.peers)
+            if isinstance(peers_in, str):
+                peers_list = [p.strip() for p in peers_in.replace(",", "\n").splitlines() if p.strip()]
+            elif isinstance(peers_in, list):
+                peers_list = [str(p).strip() for p in peers_in if str(p).strip()]
+            else:
+                peers_list = list(self.config.easytier.peers)
+            ec = EasyTierConfig(
+                enabled=bool(msg.get("enabled", self.config.easytier.enabled)),
+                auto_start=bool(msg.get("auto_start", self.config.easytier.auto_start)),
+                network_name=str(msg.get("network_name", self.config.easytier.network_name)),
+                network_secret=str(msg.get("network_secret", self.config.easytier.network_secret)),
+                ipv4=str(msg.get("ipv4", self.config.easytier.ipv4)),
+                peers=peers_list,
+                enable_kcp=bool(msg.get("enable_kcp", self.config.easytier.enable_kcp)),
+                latency_first=bool(msg.get("latency_first", self.config.easytier.latency_first)),
+                rpc_port=self.config.easytier.rpc_port,
+            ).sanitize()
+            ec.ensure_secrets()
+            self.config.easytier = ec
+            if self.config_path is not None:
+                self.config.save(self.config_path)
+            if self.manage_easytier:
+                await self.easytier.restart(ec)
+            await self._send_json(sess.ws, {"type": "state", **self._build_state_payload()})
+            await self._send_json(sess.ws, {"type": "notice", "level": "info", "message": "EasyTier 组网配置已更新"})
+        elif mtype == "request_keyframe":
+            sess.needs_keyframe = True
+            # Fast IDR restart if requested explicitly after decoder reset
+            if msg.get("force_restart"):
+                async with self._pipeline_lock:
+                    await self.video.restart()
+        elif mtype == "clipboard_set":
+            text = str(msg.get("text", ""))
+            ok = self.input_ctrl.set_clipboard_text(text)
+            await self._send_json(sess.ws, {"type": "clipboard_ack", "ok": ok})
+        elif mtype == "clipboard_get":
+            text = self.input_ctrl.get_clipboard_text()
+            await self._send_json(sess.ws, {"type": "clipboard", "text": text})
+        elif mtype == "action":
+            act = str(msg.get("action", ""))
+            if act == "lock":
+                self.input_ctrl.lock_workstation()
+            elif act == "refresh_network":
+                await self._send_json(sess.ws, {"type": "state", **self._build_state_payload()})
+            elif act == "pin_update":
+                new_pin = str(msg.get("pin", "")).strip()
+                if 4 <= len(new_pin) <= 32:
+                    self.config.pin = new_pin
+                    self.config.sync_easytier_from_pairing()
+                    if self.config_path is not None:
+                        self.config.save(self.config_path)
+                    if self.manage_easytier:
+                        await self.easytier.restart(self.config.easytier)
+                    await self._send_json(sess.ws, {
+                        "type": "pin_updated",
+                        "pair_token": self.config.make_pair_token(),
+                        "network": self._build_state_payload()["network"],
+                    })
+
+    async def start(self) -> int:
+        """Start EasyTier (if enabled) and the HTTPS/WSS server, returning the bound TCP port."""
+        if self.manage_easytier and self.config.easytier.enabled and self.config.easytier.auto_start:
+            await self.easytier.start()
+
+        et_status = self.easytier.get_status()
+        self.net_info = get_network_info(
+            easytier_ip=et_status.ipv4 or (self.config.easytier.target_ip if self.config.easytier.enabled else ""),
+            easytier_running=et_status.running,
+        )
+
+        ssl_ctx = None
+        if self.config.use_tls:
+            san_ips = list(self.net_info.all_ips())
+            for extra_ip in (self.config.easytier.ipv4, self.config.easytier.service_ip):
+                if extra_ip and extra_ip not in san_ips:
+                    san_ips.append(extra_ip)
+            cert_path, _ = ensure_tls_cert(ips=san_ips, dns_names=self.net_info.all_dns_names())
+            spki_pin = get_cert_spki_pin(cert_path)
+            if spki_pin != self.config.cert_spki_pin:
+                self.config.cert_spki_pin = spki_pin
+                if self.config_path is not None:
+                    self.config.save(self.config_path)
+            ssl_ctx = create_ssl_context(
+                ips=san_ips,
+                dns_names=self.net_info.all_dns_names(),
+            )
+
+        self._ws_server = await serve(
+            self._handle_ws,
+            host=self.config.host,
+            port=self.config.port,
+            ssl=ssl_ctx,
+            compression=None,               # Critical: never zlib-compress already encoded video/audio!
+            process_request=self._process_request,
+            max_size=8 * 1024 * 1024,
+            write_limit=262_144,            # Tight 256KB write limit eliminates multi-second video queue bloat
+            ping_interval=15,
+            ping_timeout=15,
+        )
+        # Retrieve actual bound port (useful when port=0 in tests)
+        bound_port = self.config.port
+        for sock in self._ws_server.sockets:
+            bound_port = sock.getsockname()[1]
+            break
+        self.config.port = bound_port
+        self.udp.port = bound_port + 1 if self.udp.port != 0 else 0
+        await self.udp.start()
+        if self.config.device_id:
+            self._lan_responder = LanDiscoveryResponder(self.config.device_id, bound_port, self.config.use_tls)
+            self._lan_responder.start()
+        return bound_port
+
+    async def stop(self) -> None:
+        if self._lan_responder is not None:
+            self._lan_responder.stop()
+            self._lan_responder = None
+        await self.udp.stop()
+        for ws in list(self.clients.keys()):
+            try:
+                await ws.close(1001, "Server shutting down")
+            except Exception:
+                pass
+        self.clients.clear()
+        await self.video.stop()
+        await self.audio.stop()
+        await self.easytier.stop()
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+            self._ws_server = None

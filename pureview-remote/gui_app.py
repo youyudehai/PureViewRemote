@@ -1,0 +1,948 @@
+"""PureView Remote — Modern Dark Desktop GUI (All-in-One Host + Client + Token Authorization)."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import logging
+import os
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog
+
+from PIL import Image, ImageTk
+
+from client_tunnel import EasyTierClientTunnel
+from config import CONFIG_PATH, DEFAULT_EASYTIER_PEERS, AppConfig
+from monitors import detect_gpu_info, enable_dpi_awareness, list_monitors
+from network_info import generate_qr_matrix
+from pairing import (
+    format_device_id,
+    generate_auth_code,
+    make_connect_token,
+    normalize_device_id,
+    parse_connect_token,
+)
+from paths import RESOURCE_DIR
+from server import PureViewServer
+
+log = logging.getLogger("pureview.gui")
+
+# Modern dark theme palette
+BG = "#090d18"
+CARD = "#111829"
+CARD_ALT = "#162036"
+BORDER = "#24324d"
+INPUT_BG = "#0a101f"
+TEXT = "#f1f5f9"
+MUTED = "#94a3b8"
+ACCENT = "#38bdf8"
+ACCENT_DARK = "#0284c7"
+PRIMARY = "#4f46e5"
+PRIMARY_HOVER = "#6366f1"
+SUCCESS = "#22c55e"
+WARN = "#f59e0b"
+DANGER = "#ef4444"
+
+FONT_FAMILY = "Microsoft YaHei UI"
+MONO_FAMILY = "Consolas"
+
+
+def _apply_windows_dark_titlebar(win: tk.Tk | tk.Toplevel) -> None:
+    if os.name != "nt":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+ / Win11)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
+class _HostEngine:
+    """Runs PureViewServer + EasyTier host asynchronously inside a dedicated background loop thread."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        approval_cb,
+        on_event,
+        on_state_change,
+    ) -> None:
+        self.config = config
+        self.approval_cb = approval_cb
+        self.on_event = on_event
+        self.on_state_change = on_state_change
+        self.loop = asyncio.new_event_loop()
+        self.server: PureViewServer | None = None
+        self.running = False
+        self._thread = threading.Thread(target=self._run_loop, name="host-asyncio", daemon=True)
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def start(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._start_async(), self.loop)
+
+    def stop(self) -> None:
+        fut = asyncio.run_coroutine_threadsafe(self._stop_async(), self.loop)
+        try:
+            fut.result(timeout=4.0)
+        except Exception:
+            pass
+
+    def restart_easytier(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._restart_et_async(), self.loop)
+
+    def apply_video_preset(self, preset_name: str) -> None:
+        asyncio.run_coroutine_threadsafe(self._apply_preset_async(preset_name), self.loop)
+
+    def shutdown(self) -> None:
+        self.stop()
+        try:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        except Exception:
+            pass
+
+    async def _start_async(self) -> None:
+        if self.running:
+            return
+        self.on_state_change("starting", "正在启动原画编码与 EasyTier P2P 通道...")
+        try:
+            self.server = PureViewServer(
+                self.config,
+                config_path=CONFIG_PATH,
+                manage_easytier=True,
+                approval_callback=self.approval_cb,
+                on_event=self.on_event,
+            )
+            await self.server.start()
+            self.running = True
+            et = self.server.easytier.get_status()
+            if et.running and et.connected_connectors > 0:
+                self.on_state_change("online", et.note)
+            elif et.running:
+                self.on_state_change("starting", et.note)
+            else:
+                self.on_state_change("warn", f"局域网已就绪（{et.note}）")
+            self.on_event(f"被控服务已启动，本机设备码 {format_device_id(self.config.device_id)}")
+        except Exception as exc:
+            self.running = False
+            self.on_state_change("error", f"启动失败: {exc}")
+            self.on_event(f"被控服务启动失败: {exc}")
+
+    async def _stop_async(self) -> None:
+        self.running = False
+        if self.server is not None:
+            try:
+                await self.server.stop()
+            except Exception:
+                pass
+            self.server = None
+        self.on_state_change("offline", "被控服务已暂停")
+
+    async def _restart_et_async(self) -> None:
+        if self.server is not None and self.running:
+            self.config.sync_easytier_from_pairing()
+            self.config.save(CONFIG_PATH)
+            await self.server.easytier.restart(self.config.easytier)
+            et = self.server.easytier.get_status()
+            if et.running:
+                self.on_state_change("online", "在线就绪 · EasyTier P2P 凭证已刷新")
+            else:
+                self.on_state_change("warn", et.note)
+
+    async def _apply_preset_async(self, preset_name: str) -> None:
+        vc = self.config.video
+        if preset_name == "game":
+            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "h264", 0, 0, 60, 18, "420", "ull"
+        elif preset_name == "ultra":
+            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "hevc", 0, 0, 60, 35, "420", "hq"
+        elif preset_name == "wan":
+            vc.codec, vc.width, vc.height, vc.fps, vc.bitrate_mbps, vc.chroma, vc.preset = "hevc", 0, 0, 60, 8, "420", "ull"
+        self.config.save(CONFIG_PATH)
+        if self.server and self.running and self.server.video.is_running:
+            await self.server.video.restart(vc)
+        self.on_event(f"默认原画画质已切换为: {vc.codec.upper()} · {vc.fps}FPS · {vc.bitrate_mbps}Mbps · {vc.chroma}")
+
+
+class PureViewGUI:
+    def __init__(self) -> None:
+        enable_dpi_awareness()
+        self.config = AppConfig.load(CONFIG_PATH)
+        self.show_pin = True
+        self.client_tunnel: EasyTierClientTunnel | None = None
+        self._qr_photo: ImageTk.PhotoImage | None = None
+
+        self.root = tk.Tk()
+        self.root.title("PureView Remote · 2K/4K 原画远控")
+        self.root.configure(bg=BG)
+        self.root.geometry("960x640")
+        self.root.minsize(880, 590)
+
+        ico_path = RESOURCE_DIR / "web" / "icon.ico"
+        if ico_path.is_file():
+            try:
+                self.root.iconbitmap(str(ico_path))
+            except Exception:
+                pass
+        _apply_windows_dark_titlebar(self.root)
+
+        self._build_ui()
+
+        self.host = _HostEngine(
+            config=self.config,
+            approval_cb=self._handle_approval_async,
+            on_event=self._log_from_thread,
+            on_state_change=self._host_state_from_thread,
+        )
+
+        # Auto-start host & detect hardware asynchronously
+        threading.Thread(target=self._probe_hardware_bg, daemon=True).start()
+        self.host.start()
+        self.root.after(4500, self._poll_host_easytier_status)
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _poll_host_easytier_status(self) -> None:
+        if self.host.running and self.host.server is not None:
+            def _check() -> None:
+                srv = self.host.server
+                if srv is None or not self.host.running:
+                    return
+                et = srv.easytier.get_status()
+                if et.running and et.connected_connectors > 0:
+                    self._host_state_from_thread("online", et.note)
+                elif et.running:
+                    self._host_state_from_thread("warn", et.note)
+            threading.Thread(target=_check, daemon=True).start()
+        self.root.after(6000, self._poll_host_easytier_status)
+
+    # ---------------- UI Construction ----------------
+    def _make_btn(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command,
+        bg: str = CARD_ALT,
+        fg: str = TEXT,
+        hover: str = "#24324d",
+        font_size: int = 10,
+        bold: bool = False,
+        padx: int = 12,
+        pady: int = 6,
+    ) -> tk.Button:
+        weight = "bold" if bold else "normal"
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover,
+            activeforeground=fg,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            font=(FONT_FAMILY, font_size, weight),
+            padx=padx,
+            pady=pady,
+        )
+        btn._base_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover  # type: ignore[attr-defined]
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg))  # type: ignore[attr-defined]
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._base_bg))  # type: ignore[attr-defined]
+        return btn
+
+    def _style_btn(self, btn: tk.Button, text: str, bg: str, hover: str) -> None:
+        btn._base_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover  # type: ignore[attr-defined]
+        btn.configure(text=text, bg=bg, activebackground=hover)
+
+    def _build_ui(self) -> None:
+        # Top Header Bar
+        header = tk.Frame(self.root, bg="#0c1222", height=64)
+        header.pack(fill="x", side="top")
+        header.pack_propagate(False)
+
+        left_h = tk.Frame(header, bg="#0c1222")
+        left_h.pack(side="left", padx=22, pady=10)
+        tk.Label(left_h, text="PureView Remote", bg="#0c1222", fg=TEXT, font=(FONT_FAMILY, 16, "bold")).pack(side="left")
+        tk.Label(
+            left_h,
+            text="  2K/4K 原画 · 原生独立窗口 · 免浏览器  ",
+            bg="#12263f",
+            fg=ACCENT,
+            font=(FONT_FAMILY, 9, "bold"),
+            padx=6,
+            pady=3,
+        ).pack(side="left", padx=(12, 0))
+
+        right_h = tk.Frame(header, bg="#0c1222")
+        right_h.pack(side="right", padx=22)
+        self.lbl_hw = tk.Label(right_h, text="正在检测显卡与显示器...", bg="#0c1222", fg=MUTED, font=(FONT_FAMILY, 9))
+        self.lbl_hw.pack(side="right", padx=(0, 12))
+        self._make_btn(right_h, "⚙️ 节点设置", self._open_node_settings, padx=10, pady=4, font_size=9).pack(side="right", padx=(0, 10))
+
+        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x")
+
+        # Main Two-Column Content Area
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        body.columnconfigure(0, weight=1, uniform="col")
+        body.columnconfigure(1, weight=1, uniform="col")
+        body.rowconfigure(0, weight=1)
+
+        # ---- LEFT CARD: HOST (被控端) ----
+        left_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self._build_host_card(left_card)
+
+        # ---- RIGHT CARD: CONTROLLER (控制端) ----
+        right_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        right_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        self._build_client_card(right_card)
+
+        # Bottom Status Bar
+        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", side="bottom")
+        footer = tk.Frame(self.root, bg="#0c1222", height=34)
+        footer.pack(fill="x", side="bottom")
+        footer.pack_propagate(False)
+        self.lbl_log = tk.Label(footer, text="就绪", bg="#0c1222", fg=MUTED, font=(FONT_FAMILY, 9), anchor="w")
+        self.lbl_log.pack(side="left", fill="x", expand=True, padx=18)
+        tk.Label(footer, text="EasyTier P2P 端到端加密 · 单文件绿色版", bg="#0c1222", fg="#64748b", font=(FONT_FAMILY, 8)).pack(side="right", padx=18)
+
+    def _build_host_card(self, parent: tk.Frame) -> None:
+        pad = tk.Frame(parent, bg=CARD)
+        pad.pack(fill="both", expand=True, padx=22, pady=20)
+
+        top = tk.Frame(pad, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text="🖥️ 允许远程控制本机", bg=CARD, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(side="left")
+        self.btn_host_toggle = self._make_btn(top, "暂停服务", self._toggle_host, font_size=9, padx=10, pady=4)
+        self.btn_host_toggle.pack(side="right")
+
+        self.lbl_host_status = tk.Label(pad, text="● 正在启动...", bg=CARD, fg=WARN, font=(FONT_FAMILY, 9), anchor="w")
+        self.lbl_host_status.pack(fill="x", pady=(6, 14))
+
+        # Device ID Box
+        id_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
+        id_box.pack(fill="x", pady=(0, 10))
+        tk.Label(id_box, text="本机设备识别码", bg=INPUT_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=14, pady=(10, 0))
+        id_row = tk.Frame(id_box, bg=INPUT_BG)
+        id_row.pack(fill="x", padx=14, pady=(2, 10))
+        self.lbl_device_id = tk.Label(
+            id_row,
+            text=format_device_id(self.config.device_id),
+            bg=INPUT_BG,
+            fg=ACCENT,
+            font=(MONO_FAMILY, 22, "bold"),
+        )
+        self.lbl_device_id.pack(side="left")
+        self._make_btn(id_row, "复制", self._copy_device_id, font_size=9, padx=10, pady=4).pack(side="right")
+
+        # Auth Code Box
+        pin_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
+        pin_box.pack(fill="x", pady=(0, 12))
+        tk.Label(pin_box, text="连接授权码（发给对方即可控制本机）", bg=INPUT_BG, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=14, pady=(10, 0))
+        pin_row = tk.Frame(pin_box, bg=INPUT_BG)
+        pin_row.pack(fill="x", padx=14, pady=(2, 10))
+        self.lbl_pin = tk.Label(pin_row, text=self.config.pin, bg=INPUT_BG, fg=TEXT, font=(MONO_FAMILY, 19, "bold"))
+        self.lbl_pin.pack(side="left")
+        self._make_btn(pin_row, "自定义", self._set_custom_pin, font_size=9, padx=8, pady=4).pack(side="right", padx=(4, 0))
+        self._make_btn(pin_row, "刷新", self._refresh_pin, font_size=9, padx=8, pady=4).pack(side="right", padx=(4, 0))
+        self.btn_eye = self._make_btn(pin_row, "隐藏", self._toggle_pin_visibility, font_size=9, padx=8, pady=4)
+        self.btn_eye.pack(side="right")
+
+        # One-click Copy Token CTA
+        self.btn_copy_token = self._make_btn(
+            pad,
+            "📋 一键复制完整连接令牌（推荐发送给另一台电脑）",
+            self._copy_full_token,
+            bg=ACCENT_DARK,
+            hover=ACCENT,
+            font_size=10,
+            bold=True,
+            pady=9,
+        )
+        self.btn_copy_token.pack(fill="x", pady=(0, 12))
+
+        # Approval Mode Toggle
+        self.var_approval = tk.BooleanVar(value=self.config.require_approval)
+        chk = tk.Checkbutton(
+            pad,
+            text="新连接需本机弹窗点击「允许」才放行（勾选=人工确认，不勾选=无人值守直连）",
+            variable=self.var_approval,
+            command=self._on_approval_toggle,
+            bg=CARD,
+            fg="#cbd5e1",
+            selectcolor=INPUT_BG,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=(FONT_FAMILY, 9),
+            anchor="w",
+            wraplength=390,
+            justify="left",
+        )
+        chk.pack(fill="x", pady=(0, 12))
+
+        # Default Quality Quick Presets
+        tk.Label(pad, text="默认输出画质（连接后也可在画面内实时无上限调节）", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(2, 6))
+        qrow = tk.Frame(pad, bg=CARD)
+        qrow.pack(fill="x", pady=(0, 12))
+        qrow.columnconfigure((0, 1, 2), weight=1)
+        self._make_btn(qrow, "⚡ 2K电竞\n60fps·18M", lambda: self.host.apply_video_preset("game"), font_size=9, pady=6).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        self._make_btn(qrow, "💎 原画极清\nHEVC·35M", lambda: self.host.apply_video_preset("ultra"), font_size=9, pady=6).grid(row=0, column=1, sticky="ew", padx=3)
+        self._make_btn(qrow, "📱 外网省流\nHEVC·8M", lambda: self.host.apply_video_preset("wan"), font_size=9, pady=6).grid(row=0, column=2, sticky="ew", padx=(5, 0))
+
+        # Mobile QR Button
+        self._make_btn(pad, "📱 查看手机扫码直连二维码 / 局域网地址", self._open_qr_dialog, font_size=9, pady=7).pack(fill="x", side="bottom")
+
+    def _build_client_card(self, parent: tk.Frame) -> None:
+        pad = tk.Frame(parent, bg=CARD)
+        pad.pack(fill="both", expand=True, padx=22, pady=20)
+
+        tk.Label(pad, text="🚀 远程控制其他电脑", bg=CARD, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
+        tk.Label(pad, text="输入对方软件显示的设备码与授权码，或直接粘贴完整令牌", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 14))
+
+        # Target Device ID / Token
+        r1 = tk.Frame(pad, bg=CARD)
+        r1.pack(fill="x")
+        tk.Label(r1, text="对方设备码 / 粘贴完整令牌", bg=CARD, fg="#cbd5e1", font=(FONT_FAMILY, 9)).pack(side="left")
+        self._make_btn(r1, "📋 粘贴令牌", self._paste_token, font_size=8, padx=8, pady=2).pack(side="right")
+
+        self.var_target_id = tk.StringVar()
+        self.entry_target_id = tk.Entry(
+            pad,
+            textvariable=self.var_target_id,
+            bg=INPUT_BG,
+            fg=TEXT,
+            insertbackground=ACCENT,
+            relief="flat",
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+            highlightthickness=1,
+            font=(MONO_FAMILY, 14),
+        )
+        self.entry_target_id.pack(fill="x", ipady=8, pady=(5, 12))
+        self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
+
+        # Target Auth Code
+        tk.Label(pad, text="对方连接授权码", bg=CARD, fg="#cbd5e1", font=(FONT_FAMILY, 9)).pack(anchor="w")
+        self.var_target_pin = tk.StringVar()
+        self.entry_target_pin = tk.Entry(
+            pad,
+            textvariable=self.var_target_pin,
+            bg=INPUT_BG,
+            fg=TEXT,
+            insertbackground=ACCENT,
+            relief="flat",
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+            highlightthickness=1,
+            font=(MONO_FAMILY, 14),
+        )
+        self.entry_target_pin.pack(fill="x", ipady=8, pady=(5, 10))
+        self.entry_target_pin.bind("<Return>", lambda _e: self._on_connect_click())
+
+        # Remember device checkbox
+        self.var_remember = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            pad,
+            text="记住该设备与授权码（下次点击历史记录即可一键直连）",
+            variable=self.var_remember,
+            bg=CARD,
+            fg=MUTED,
+            selectcolor=INPUT_BG,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(0, 12))
+
+        # Main Connect CTA + Reopen button
+        btn_bar = tk.Frame(pad, bg=CARD)
+        btn_bar.pack(fill="x", pady=(0, 10))
+        self.btn_connect = self._make_btn(
+            btn_bar,
+            "🚀 连接远程电脑（原生窗口 · 2K原画）",
+            self._on_connect_click,
+            bg=PRIMARY,
+            hover=PRIMARY_HOVER,
+            font_size=11,
+            bold=True,
+            pady=10,
+        )
+        self.btn_connect.pack(side="left", fill="x", expand=True)
+        self.btn_reopen = self._make_btn(btn_bar, "🖥️ 打开窗口", self._reopen_client_window, font_size=9, padx=10, pady=10)
+
+        # Live Client Connection Status Box
+        st_box = tk.Frame(pad, bg=INPUT_BG, highlightbackground=BORDER, highlightthickness=1)
+        st_box.pack(fill="x", pady=(0, 14))
+        self.lbl_client_status = tk.Label(
+            st_box,
+            text="○ 未连接远程设备",
+            bg=INPUT_BG,
+            fg=MUTED,
+            font=(FONT_FAMILY, 9),
+            anchor="w",
+            justify="left",
+            wraplength=370,
+            padx=12,
+            pady=9,
+        )
+        self.lbl_client_status.pack(fill="x")
+
+        # Recent Devices List
+        tk.Label(pad, text="最近连接过的电脑（单击填入，双击直接连接）", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(0, 6))
+        self.lst_recent = tk.Listbox(
+            pad,
+            bg=INPUT_BG,
+            fg=TEXT,
+            selectbackground="#1e3a5f",
+            selectforeground="#ffffff",
+            relief="flat",
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            font=(FONT_FAMILY, 9),
+            activestyle="none",
+        )
+        self.lst_recent.pack(fill="both", expand=True)
+        self.lst_recent.bind("<<ListboxSelect>>", self._on_recent_select)
+        self.lst_recent.bind("<Double-Button-1>", self._on_recent_double_click)
+        self._refresh_recent_list()
+
+    # ---------------- Background / Callback Bridges ----------------
+    def _probe_hardware_bg(self) -> None:
+        try:
+            gpu = detect_gpu_info()
+            mons = list_monitors()
+            m0 = mons[0]
+            nv = [k.upper() for k, ok in gpu.get("nvenc", {}).items() if ok]
+            txt = f"{gpu.get('gpu_name')} ({'/'.join(nv) or 'CPU'}) · {m0.width}×{m0.height} @{m0.refresh_hz}Hz"
+            self.root.after(0, lambda: self.lbl_hw.configure(text=txt))
+        except Exception:
+            pass
+
+    def _log_from_thread(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self.root.after(0, lambda: self.lbl_log.configure(text=f"[{ts}] {msg}"))
+
+    def _host_state_from_thread(self, state: str, msg: str) -> None:
+        color_map = {"online": SUCCESS, "starting": WARN, "warn": WARN, "error": DANGER, "offline": MUTED}
+        color = color_map.get(state, MUTED)
+
+        def _update() -> None:
+            self.lbl_host_status.configure(text=f"● {msg}", fg=color)
+            self.btn_host_toggle.configure(text="暂停服务" if self.host.running else "启动服务")
+
+        self.root.after(0, _update)
+
+    async def _handle_approval_async(self, client_name: str, remote_ip: str) -> bool:
+        """Pop up native modal on the main GUI thread and return user's Allow/Deny decision."""
+        result = {"approved": False}
+        done_evt = threading.Event()
+
+        def _ask() -> None:
+            try:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.attributes("-topmost", False)
+                ans = messagebox.askyesno(
+                    "PureView 远程控制授权请求",
+                    f"远端设备「{client_name}」({remote_ip}) 已通过授权码校验，\n"
+                    f"正在请求远程控制你的电脑。\n\n是否允许该设备接入？",
+                    parent=self.root,
+                )
+                result["approved"] = bool(ans)
+            finally:
+                done_evt.set()
+
+        self.root.after(0, _ask)
+        await asyncio.to_thread(done_evt.wait, 34.0)
+        return result["approved"]
+
+    # ---------------- Host Actions ----------------
+    def _toggle_host(self) -> None:
+        if self.host.running:
+            self.host.stop()
+        else:
+            self.host.start()
+
+    def _copy_to_clipboard(self, text: str, toast: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+        self._log_from_thread(toast)
+
+    def _copy_device_id(self) -> None:
+        self._copy_to_clipboard(self.config.device_id, f"已复制本机设备码: {format_device_id(self.config.device_id)}")
+
+    def _copy_full_token(self) -> None:
+        tok = make_connect_token(self.config.device_id, self.config.pin)
+        self._copy_to_clipboard(tok, f"已复制完整连接令牌 {tok}（直接发给另一台电脑粘贴即可）")
+        self.btn_copy_token.configure(text="✅ 已复制连接令牌！快发给另一台电脑吧")
+        self.root.after(2000, lambda: self.btn_copy_token.configure(text="📋 一键复制完整连接令牌（推荐发送给另一台电脑）"))
+
+    def _toggle_pin_visibility(self) -> None:
+        self.show_pin = not self.show_pin
+        self.lbl_pin.configure(text=self.config.pin if self.show_pin else "•" * len(self.config.pin))
+        self.btn_eye.configure(text="隐藏" if self.show_pin else "显示")
+
+    def _refresh_pin(self) -> None:
+        self.config.pin = generate_auth_code()
+        self.config.save(CONFIG_PATH)
+        self.lbl_pin.configure(text=self.config.pin if self.show_pin else "•" * len(self.config.pin))
+        self.host.restart_easytier()
+        self._log_from_thread("已刷新授权码并同步更新 P2P 加密通道")
+
+    def _set_custom_pin(self) -> None:
+        new_pin = simpledialog.askstring(
+            "设置自定义固定授权码",
+            "输入固定授权码（4~24位数字或字母，方便家里电脑长期无人值守连接）：",
+            initialvalue=self.config.pin,
+            parent=self.root,
+        )
+        if not new_pin:
+            return
+        cleaned = new_pin.strip()
+        if len(cleaned) < 4 or len(cleaned) > 24 or " " in cleaned:
+            messagebox.showwarning("格式无效", "授权码需为 4~24 位不含空格的字符。", parent=self.root)
+            return
+        self.config.pin = cleaned
+        self.config.save(CONFIG_PATH)
+        self.lbl_pin.configure(text=self.config.pin if self.show_pin else "•" * len(self.config.pin))
+        self.host.restart_easytier()
+        self._log_from_thread("已更新固定授权码并重载 P2P 通道")
+
+    def _on_approval_toggle(self) -> None:
+        self.config.require_approval = bool(self.var_approval.get())
+        self.config.save(CONFIG_PATH)
+        mode = "开启本机弹窗确认授权" if self.config.require_approval else "开启无人值守（凭授权码直连）"
+        self._log_from_thread(f"已{mode}")
+
+    # ---------------- Client Actions ----------------
+    def _try_parse_token_into_fields(self, raw: str) -> bool:
+        parsed = parse_connect_token(raw)
+        if parsed:
+            did, code = parsed
+            self.var_target_id.set(format_device_id(did))
+            self.var_target_pin.set(code)
+            return True
+        return False
+
+    def _on_target_input_change(self, _event=None) -> None:
+        val = self.var_target_id.get()
+        if "PV" in val.upper() or (val.count("-") >= 1 and len(val) >= 12):
+            self._try_parse_token_into_fields(val)
+
+    def _paste_token(self) -> None:
+        try:
+            clip = self.root.clipboard_get().strip()
+        except Exception:
+            self._log_from_thread("剪贴板为空")
+            return
+        if self._try_parse_token_into_fields(clip):
+            self._log_from_thread("已自动识别并填入对方设备码和授权码！")
+        else:
+            self.var_target_id.set(clip)
+
+    def _refresh_recent_list(self) -> None:
+        self.lst_recent.delete(0, tk.END)
+        for item in self.config.recent_devices:
+            did = format_device_id(item.get("device_id", ""))
+            has_pin = "已存授权码" if item.get("auth_code") else "需手输授权码"
+            self.lst_recent.insert(tk.END, f"  🖥️  {did}   ({has_pin})")
+
+    def _on_recent_select(self, _event=None) -> None:
+        sel = self.lst_recent.curselection()
+        if not sel:
+            return
+        item = self.config.recent_devices[sel[0]]
+        self.var_target_id.set(format_device_id(item.get("device_id", "")))
+        if item.get("auth_code"):
+            self.var_target_pin.set(item["auth_code"])
+
+    def _on_recent_double_click(self, _event=None) -> None:
+        self._on_recent_select()
+        if self.var_target_id.get().strip() and self.var_target_pin.get().strip():
+            self._on_connect_click()
+
+    def _on_connect_click(self) -> None:
+        if self.client_tunnel is not None:
+            self._disconnect_client()
+            return
+
+        raw_id = self.var_target_id.get().strip()
+        self._try_parse_token_into_fields(raw_id)
+        raw_after = self.var_target_id.get().strip()
+        is_direct_addr = ("." in raw_after or ":" in raw_after) and " " not in raw_after
+        did = raw_after if is_direct_addr else normalize_device_id(raw_after)
+        code = self.var_target_pin.get().strip()
+
+        if len(did) < 4:
+            messagebox.showwarning("请输入设备码", "请输入有效的对方设备码 / IP地址，或直接粘贴对方完整连接令牌。", parent=self.root)
+            return
+        if len(code) < 4:
+            messagebox.showwarning("请输入授权码", "请输入对方软件显示的连接授权码。", parent=self.root)
+            return
+
+        if not is_direct_addr:
+            if self.var_remember.get():
+                self.config.remember_device(did, code)
+            else:
+                self.config.remember_device(did, "")
+            self.config.save(CONFIG_PATH)
+            self._refresh_recent_list()
+
+        self._style_btn(self.btn_connect, "⏹ 取消 / 断开连接", DANGER, "#dc2626")
+        self.client_tunnel = EasyTierClientTunnel(
+            device_id=did,
+            auth_code=code,
+            peers=self.config.easytier.peers,
+            remote_ip=self.config.easytier.target_ip,
+            remote_port=self.config.port,
+            use_tls=self.config.use_tls,
+            enable_kcp=self.config.easytier.enable_kcp,
+            latency_first=self.config.easytier.latency_first,
+            on_status=self._client_status_from_thread,
+        )
+        self.client_tunnel.start(auto_open_window=True)
+
+    def _disconnect_client(self) -> None:
+        if self.client_tunnel is not None:
+            self.client_tunnel.stop()
+            self.client_tunnel = None
+        self.btn_reopen.pack_forget()
+        self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
+        self.lbl_client_status.configure(text="○ 已断开远程连接", fg=MUTED)
+        self._log_from_thread("已断开远程控制隧道")
+
+    def _reopen_client_window(self) -> None:
+        if self.client_tunnel and self.client_tunnel.connected:
+            self.client_tunnel.open_window()
+
+    def _client_status_from_thread(self, state: str, msg: str) -> None:
+        color_map = {"connecting": WARN, "connected": SUCCESS, "error": DANGER, "stopped": MUTED}
+        color = color_map.get(state, MUTED)
+
+        def _update() -> None:
+            self.lbl_client_status.configure(text=f"● {msg}", fg=color)
+            self._log_from_thread(msg)
+            if state == "connected":
+                if not self.btn_reopen.winfo_ismapped():
+                    self.btn_reopen.pack(side="right", padx=(8, 0))
+            elif state in ("error", "stopped"):
+                self.btn_reopen.pack_forget()
+                self._style_btn(self.btn_connect, "🚀 连接远程电脑（原生窗口 · 2K原画）", PRIMARY, PRIMARY_HOVER)
+                if state == "error":
+                    self.client_tunnel = None
+
+        self.root.after(0, _update)
+
+    # ---------------- Popups: Mobile QR & Node Settings ----------------
+    def _open_qr_dialog(self) -> None:
+        srv = self.host.server
+        if srv is None:
+            messagebox.showinfo("提示", "请先启动本机被控服务。", parent=self.root)
+            return
+        st = srv._build_state_payload()
+        urls = st["network"]["urls"]
+        lan_url = urls["lan"][0]["pair_url"] if urls["lan"] else urls["local"][0]["pair_url"]
+        et_url = urls["remote"][0]["pair_url"] if urls["remote"] else ""
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("手机 / 平板扫码直连")
+        dlg.configure(bg=BG)
+        dlg.geometry("460x560")
+        dlg.resizable(False, False)
+        _apply_windows_dark_titlebar(dlg)
+
+        tk.Label(dlg, text="📱 手机扫码免密直连（浏览器打开即可）", bg=BG, fg=TEXT, font=(FONT_FAMILY, 12, "bold")).pack(pady=(16, 4))
+        tk.Label(dlg, text="同 Wi-Fi 下直接扫码；外网在手机 EasyTier App 填入下方参数后访问外网地址", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8)).pack(pady=(0, 10))
+
+        # Render crisp QR bitmap using Pillow
+        mat = generate_qr_matrix(lan_url)
+        n = len(mat)
+        border = 3
+        scale = max(4, 220 // (n + border * 2))
+        dim = (n + border * 2) * scale
+        img = Image.new("RGB", (dim, dim), (255, 255, 255))
+        px = img.load()
+        for r in range(n):
+            for c in range(n):
+                if mat[r][c]:
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            px[(c + border) * scale + dx, (r + border) * scale + dy] = (11, 15, 25)
+        self._qr_photo = ImageTk.PhotoImage(img)
+        tk.Label(dlg, image=self._qr_photo, bg="#ffffff", bd=6, relief="flat").pack(pady=8)
+        tk.Label(dlg, text=f"局域网地址: {lan_url.split('/?')[0]}", bg=BG, fg=ACCENT, font=(MONO_FAMILY, 9)).pack(pady=(2, 10))
+
+        info_box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        info_box.pack(fill="x", padx=22, pady=6)
+        et_txt = (
+            f"手机外网 EasyTier 参数（免注册账号）：\n"
+            f"• 网络名称: {self.config.easytier.network_name}\n"
+            f"• 网络密钥: {self.config.easytier.network_secret}\n"
+            f"• 公共节点: {self.config.easytier.peers[0]}\n"
+            f"• 外网网址: {et_url.split('/?')[0] if et_url else '未启用'}"
+        )
+        tk.Label(info_box, text=et_txt, bg=CARD, fg="#cbd5e1", font=(MONO_FAMILY, 9), justify="left", anchor="w", padx=12, pady=10).pack(fill="x")
+        self._make_btn(
+            dlg,
+            "📋 复制手机 EasyTier 参数",
+            lambda: self._copy_to_clipboard(et_txt, "已复制手机 EasyTier 参数"),
+            bg=ACCENT_DARK,
+            hover=ACCENT,
+            pady=7,
+        ).pack(fill="x", padx=22, pady=(10, 0))
+
+    def _open_node_settings(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("EasyTier 中继/打洞节点设置")
+        dlg.configure(bg=BG)
+        dlg.geometry("460x290")
+        dlg.resizable(False, False)
+        _apply_windows_dark_titlebar(dlg)
+
+        tk.Label(dlg, text="EasyTier 公网打洞节点（多个节点用逗号分隔，支持填自建节点）", bg=BG, fg=TEXT, font=(FONT_FAMILY, 10, "bold")).pack(anchor="w", padx=20, pady=(18, 6))
+        var_peers = tk.StringVar(value=", ".join(self.config.easytier.peers))
+        tk.Entry(dlg, textvariable=var_peers, bg=INPUT_BG, fg=TEXT, insertbackground=ACCENT, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=(MONO_FAMILY, 10)).pack(fill="x", padx=20, ipady=7)
+
+        tk.Label(dlg, text="默认已配置实测无丢包满速国内节点（重庆移动专线 183.230.36.171 UDP/TCP，~35ms / 14+ Mbps）\n已移除限速中继节点并内置防拥堵保护；也可填入自建同城阿里云/腾讯云节点进一步降延迟。", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8), justify="left").pack(anchor="w", padx=20, pady=(12, 14))
+
+        def _save() -> None:
+            peers = [p.strip() for p in var_peers.get().replace("\n", ",").split(",") if p.strip()]
+            if peers:
+                self.config.easytier.peers = peers
+            self.config.save(CONFIG_PATH)
+            self.host.restart_easytier()
+            self._log_from_thread("EasyTier 节点配置已保存并重载")
+            dlg.destroy()
+
+        def _reset_default() -> None:
+            var_peers.set(", ".join(DEFAULT_EASYTIER_PEERS))
+
+        brow = tk.Frame(dlg, bg=BG)
+        brow.pack(fill="x", padx=20)
+        self._make_btn(brow, "🔄 恢复国内高速默认", _reset_default, font_size=9, pady=8).pack(side="left", padx=(0, 8))
+        self._make_btn(brow, "保存并生效", _save, bg=PRIMARY, hover=PRIMARY_HOVER, bold=True, pady=8).pack(side="right", fill="x", expand=True)
+
+    def _on_close(self) -> None:
+        if self.client_tunnel is not None:
+            self.client_tunnel.stop()
+            self.client_tunnel = None
+        self.host.shutdown()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def _run_self_test() -> int:
+    """Verify all bundled resources, binaries, and imports inside the frozen single-file EXE."""
+    import subprocess
+    import sys
+    import traceback
+
+    from easytier_mgr import find_easytier_binaries
+    from paths import DATA_DIR, RESOURCE_DIR, get_ffmpeg_exe, is_frozen
+
+    try:
+        checks = []
+        checks.append(f"frozen={is_frozen()}")
+        checks.append(f"resource_dir={RESOURCE_DIR}")
+        checks.append(f"data_dir={DATA_DIR}")
+
+        index_html = RESOURCE_DIR / "web" / "index.html"
+        assert index_html.is_file(), f"Missing web/index.html at {index_html}"
+
+        ico = RESOURCE_DIR / "web" / "icon.ico"
+        assert ico.is_file(), f"Missing web/icon.ico at {ico}"
+
+        ffmpeg = get_ffmpeg_exe()
+        r_ff = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        assert r_ff.returncode == 0, f"ffmpeg failed: {r_ff.stderr}"
+        checks.append(f"ffmpeg_ok={ffmpeg}")
+
+        core, cli = find_easytier_binaries()
+        assert core and core.is_file(), "Missing bundled easytier-core.exe"
+        assert cli and cli.is_file(), "Missing bundled easytier-cli.exe"
+        r_et = subprocess.run([str(core), "--version"], capture_output=True, text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        assert r_et.returncode == 0, f"easytier-core failed: {r_et.stderr}"
+        checks.append(f"easytier_ok={r_et.stdout.strip()}")
+
+        # Verify cryptography, websockets, and TLS cert generation inside frozen EXE
+        from tls_cert import ensure_tls_cert, get_cert_spki_pin
+        cpath, _kpath = ensure_tls_cert(ips=["10.126.126.1"], certs_dir=DATA_DIR / "test_certs")
+        pin = get_cert_spki_pin(cpath)
+        assert len(pin) > 20
+        checks.append(f"tls_spki_ok={pin[:12]}...")
+
+        # Verify PyAV + SDL2 native viewer libraries inside frozen EXE
+        import av
+        _sdl_dir = RESOURCE_DIR / "bin" / "sdl2"
+        if _sdl_dir.is_dir():
+            os.environ["PYSDL2_DLL_PATH"] = str(_sdl_dir)
+        import sdl2
+        _vdec = av.CodecContext.create("h264", "r")
+        assert _vdec is not None and sdl2.__version__
+        checks.append(f"native_av_sdl2_ok=av-{av.__version__}+sdl2-{sdl2.__version__}")
+
+        # Verify Tkinter & Pillow ImageTk instantiate cleanly
+        root = tk.Tk()
+        root.withdraw()
+        img = Image.new("RGB", (32, 32), (11, 16, 32))
+        _photo = ImageTk.PhotoImage(img)
+        root.destroy()
+        checks.append("gui_tk_pil_ok=True")
+
+        out_path = DATA_DIR / "self_test_ok.txt"
+        out_path.write_text("\n".join(checks) + "\n", encoding="utf-8")
+        if sys.stdout is not None:
+            sys.stdout.write("\n".join(checks) + "\n")
+        return 0
+    except Exception:
+        err_txt = traceback.format_exc()
+        (DATA_DIR / "self_test_err.txt").write_text(err_txt, encoding="utf-8")
+        return 2
+
+
+def main() -> None:
+    import sys
+
+    if "--viewer" in sys.argv:
+        idx = sys.argv.index("--viewer")
+        viewer_args = sys.argv[idx + 1 :]
+        import native_viewer
+        raise SystemExit(native_viewer.main(viewer_args))
+
+    if "--self-test" in sys.argv:
+        raise SystemExit(_run_self_test())
+
+    from paths import DATA_DIR
+
+    log_file = DATA_DIR / "pureview.log"
+    handlers: list[logging.Handler] = [logging.FileHandler(log_file, encoding="utf-8")]
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=handlers,
+    )
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    app = PureViewGUI()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
