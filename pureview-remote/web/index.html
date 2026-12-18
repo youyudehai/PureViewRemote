@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -29,10 +30,20 @@
         <span class="pill">4:4:4 锐利原画</span>
         <span class="pill">FPS 鼠标锁定</span>
       </div>
-      <label class="field-label" for="pin-input">输入电脑端显示的连接码 (PIN)</label>
-      <input id="pin-input" class="pin-input" type="password" inputmode="text" autocapitalize="none" autocorrect="off" autocomplete="one-time-code" placeholder="••••••" />
+      <fieldset id="auth-mode" aria-label="连接方式">
+        <label><input type="radio" name="auth-mode" value="pin" checked /> 连接码</label>
+        <label><input id="use-password" type="radio" name="auth-mode" value="password" /> 连接密码</label>
+      </fieldset>
+      <div id="pin-field">
+        <label class="field-label" for="pin-input">输入电脑端显示的连接码 (PIN)</label>
+        <input id="pin-input" class="pin-input" type="password" autocapitalize="none" autocorrect="off" autocomplete="one-time-code" placeholder="••••••" />
+      </div>
+      <div id="password-field" hidden>
+        <label class="field-label" for="password-input">输入在被控电脑上设置的连接密码</label>
+        <input id="password-input" class="pin-input" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" />
+      </div>
       <button id="connect-btn" class="btn-primary">立即连接电脑</button>
-      <div id="login-status" class="login-status"></div>
+      <div id="login-status" class="login-status" role="status"></div>
       <div class="login-tip">
         提示：手机可直接扫描电脑端二维码配对；外网使用时，在手机和外出电脑打开开源 <b>EasyTier</b>（免注册账号），填入相同的网络名与密钥即可低延迟 P2P 原画直连。
       </div>
@@ -49,6 +60,15 @@
 
   <!-- Pointer Lock Banner -->
   <div id="lock-banner" class="hidden">🎮 游戏鼠标已锁定（按 Esc 或 Ctrl+Shift+L 释放鼠标）</div>
+
+  <aside id="hdr-prompt" class="hidden" aria-label="HDR 画面提示">
+    <div aria-live="polite">
+      <strong>检测到被控端开启 HDR</strong>
+      <span>若画面发白，可仅在本次连接中转换。</span>
+    </div>
+    <button class="btn-sm accent" id="hdr-enable">开启 HDR → SDR</button>
+    <button class="btn-sm" id="hdr-dismiss">暂不开启</button>
+  </aside>
 
   <!-- Floating Toolbar -->
   <div id="toolbar-wrap" class="hidden">
@@ -137,7 +157,8 @@
       <button class="icon-close" id="close-drawer">✕</button>
     </div>
     <div class="drawer-body">
-      <div class="sec-title">画面发白或偏色？</div>
+      <div class="sec-title">HDR 画面校正</div>
+      <div id="hdr-status" role="status"></div>
       <div class="btn-row">
         <button class="btn-sm accent" id="btn-hdr" aria-describedby="hdr-hint" disabled>开启 HDR → SDR</button>
         <button class="btn-sm" id="btn-hdr-cpu" aria-describedby="hdr-hint" disabled>CPU 兼容转换</button>
@@ -280,6 +301,7 @@
 
   <div id="toast"></div>
 
+  <script src="/auth.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

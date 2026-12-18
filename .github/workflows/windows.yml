@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '留空仅测试打包，填写新版本号（如 v1.2 或 v1.2.1）从 main 发布正式版'
+        description: '留空仅测试打包，填写未发布的版本号（如 v1.5 或 v1.5.1）从 main 发布正式版'
         type: string
         required: false
   push:
@@ -71,12 +71,12 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
         run: |
-          python -c "from PyInstaller.archive.readers import CArchiveReader; files = {p.replace(chr(92), '/') for p in CArchiveReader('dist/PureViewRemote.exe').toc}; required = {'bin/easytier/easytier-core.exe', 'bin/easytier/easytier-cli.exe', 'bin/easytier/wintun.dll', 'bin/ffmpeg/ffmpeg.exe', 'bin/hdr/hdr_capture.exe', 'bin/sdl2/SDL2.dll', 'web/index.html'}; assert required <= files, required - files; assert not ({'config.json', 'certs/server.key'} & files)"
+          python -c "from PyInstaller.archive.readers import CArchiveReader; files = {p.replace(chr(92), '/') for p in CArchiveReader('dist/PureViewRemote.exe').toc}; required = {'bin/easytier/easytier-core.exe', 'bin/easytier/easytier-cli.exe', 'bin/easytier/wintun.dll', 'bin/ffmpeg/ffmpeg.exe', 'bin/hdr/hdr_capture.exe', 'bin/sdl2/SDL2.dll', 'web/index.html', 'web/auth.js'}; assert required <= files, required - files; assert not ({'config.json', 'certs/server.key', 'controller.key'} & files)"
       - name: Run packaged application self-test without starting a remote session
         timeout-minutes: 2
         run: |
@@ -88,7 +88,7 @@ jobs:
           }
           $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
           if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
-          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok)='
+          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok|auth_signing_ok)='
       - name: Record checksum of the tested EXE
         id: checksum
         run: |
@@ -158,6 +158,17 @@ jobs:
 
           SHA-256  \`$SHA256\`
           NOTES
+          if [[ "$TAG" == "v1.4" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本版更新
+
+          - 检测到 HDR 时提示，点击后才转换。按 F8 查看转换状态，显卡不兼容时可手动试用 CPU 模式。
+          - 支持无人值守连接密码。断开所有连接后在被控端本机设置，保存会重置配对凭据和长期授权。
+          - 使用授权码首次连接时可选「允许并长期授权」，同一控制端凭有效授权码可免确认重连。可在被控端逐台撤销。
+          - 仅在可信局域网或加密的 EasyTier 通道中使用，避免直接将 UDP 端口暴露到公网。
+          NOTES
+          fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
             --draft --title "PureViewRemote $TAG" --notes-file notes.md
           all=$(releases)

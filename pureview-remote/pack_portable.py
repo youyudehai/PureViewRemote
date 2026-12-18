@@ -9,20 +9,19 @@ from tempfile import TemporaryDirectory
 from build_exe import DIST_DIR, build_single_exe
 
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
-USAGE = """PureView Remote · Windows 64 位
+USAGE = """PureView Remote v1.4 · Windows 64 位
 
-1. 在两台受信任的电脑上分别解压，打开 PureViewRemote.exe。
-2. 两端默认都会启动被控服务。仅用于控制对方的电脑可以点击左侧的「暂停服务」。
-3. 默认连接需被控电脑本机确认。通过私密渠道传递设备码与授权码，
-   在控制端右侧输入后连接。请勿公开发布授权码、令牌或设置文件。
-4. 主窗口点 × 进入托盘，双击图标恢复，右键可暂停服务或退出。
-5. 请在能现场操作被控电脑时升级。需无人值守时，断开远程连接后在被控端本机勾选
-   「无人值守」并确认，用新生成的 16 位授权码重新配对。仅在可信网络或 EasyTier 内使用。
-6. 便携包不含配对信息。程序会使用每台电脑各自的本地配置。
+1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
+   替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。
+2. 控制端输入设备码和授权码。被控端核对请求后选「允许本次连接」，或先断开其他连接，
+   选「允许并长期授权」。该设备再用有效授权码登录可免确认。可在「长期授权」逐台撤销。
+3. 无人值守请先断开所有远程连接，在被控端本机点「设置连接密码」并保存。
+   控制端选「连接密码」登录。更改密码会重置授权码、二维码和长期授权。
+   v1.2、v1.3 主动开启的随机码直连保持有效，直到关闭或改用密码。
+4. 主窗口点 × 进入托盘，双击图标恢复，右键可暂停服务或退出。重启电脑后需重新打开程序。
+5. HDR 默认只检测并提示。画面发白时点「开启 HDR → SDR」，按 F8 查看实际转换状态。
 
-若远程画面发白，按 F8 点击「开启 HDR → SDR」。默认关闭，最后一个观看端断开后重置。
-
-从源码重新构建时，请准备带 Tcl/Tk 的 64 位 Windows Python 和 MSVC x64、Windows SDK，
+从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。
 """
 

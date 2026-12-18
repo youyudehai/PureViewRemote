@@ -16,6 +16,7 @@ from tkinter import messagebox, simpledialog
 
 from PIL import Image, ImageTk
 
+from access_keys import fingerprint, password_key, password_pin, public_key_hex, valid_public_key
 from client_tunnel import EasyTierClientTunnel
 from config import CONFIG_PATH, DEFAULT_EASYTIER_PEERS, AppConfig
 from monitors import detect_gpu_info, enable_dpi_awareness, list_monitors
@@ -66,6 +67,13 @@ def _apply_windows_dark_titlebar(win: tk.Tk | tk.Toplevel) -> None:
         pass
 
 
+def _strong_password(value: str) -> bool:
+    if not 12 <= len(value) <= 128 or value != value.strip() or not value.isprintable():
+        return False
+    kinds = {("letter" if c.isalpha() else "digit" if c.isdigit() else "symbol") for c in value}
+    return len(kinds) >= 2 and len(set(value)) >= 5
+
+
 class _HostEngine:
     """Runs PureViewServer + EasyTier host asynchronously inside a dedicated background loop thread."""
 
@@ -101,8 +109,11 @@ class _HostEngine:
     def save_settings(self, *, reload_network: bool = False, peers: list[str] | None = None) -> None:
         asyncio.run_coroutine_threadsafe(self._save_settings_async(reload_network, peers), self.loop)
 
-    def change_access(self, unattended: bool, pin: str = ""):
-        return asyncio.run_coroutine_threadsafe(self._change_access_async(unattended, pin), self.loop)
+    def change_access(self, unattended: bool, pin: str = "", password: str = ""):
+        return asyncio.run_coroutine_threadsafe(self._change_access_async(unattended, pin, password), self.loop)
+
+    def revoke_device(self, public_key: str):
+        return asyncio.run_coroutine_threadsafe(self._revoke_device_async(public_key), self.loop)
 
     def apply_video_preset(self, preset_name: str) -> None:
         asyncio.run_coroutine_threadsafe(self._apply_preset_async(preset_name), self.loop)
@@ -154,16 +165,57 @@ class _HostEngine:
             self.server = None
         self.on_state_change("offline", "被控服务已暂停")
 
-    async def _change_access_async(self, unattended: bool, pin: str = "") -> None:
-        """Revoke existing sessions and keys before accepting new connections."""
+    async def _trust_device_async(self, public_key: str, name: str) -> bool:
+        """Persist the verified controller key only after a local, explicit decision."""
         async with self._settings_lock:
-            if unattended and not self.config.unattended_active and self.server and self.server._has_any_client():
-                raise RuntimeError("请先断开所有远程连接，再在本机开启无人值守。")
+            if (not valid_public_key(public_key) or not self.running or not self.server
+                    or self.server._has_any_client() or self.server._stopping):
+                self.on_event("无法添加长期授权。请先断开其他远程连接。")
+                return False
+            if self.config.is_trusted(public_key):
+                return True
+            if len(self.config.trusted_devices) >= 32:
+                self.on_event("长期授权已达 32 台，请先移除不用的设备。")
+                return False
+            entry = {"public_key": public_key, "name": name[:48]}
+            try:
+                await asyncio.to_thread(self.config.save_trust, [*self.config.trusted_devices, entry], CONFIG_PATH)
+            except OSError:
+                self.on_event("长期授权保存失败，本次请求已拒绝。请检查配置目录权限。")
+                return False
+            self.on_event(f"已长期授权 {entry['name']}，可在「长期授权」中撤销。")
+            return True
+
+    async def _revoke_device_async(self, public_key: str) -> None:
+        async with self._settings_lock:
+            if not self.config.is_trusted(public_key):
+                return
+            # Stop existing streams so a revoked controller cannot retain its session.
             was_running = self.running
             await self._stop_locked()
-            # Save a separate snapshot. Never go live with unsaved credentials.
+            trusted = [d for d in self.config.trusted_devices if d["public_key"] != public_key]
+            await asyncio.to_thread(self.config.save_trust, trusted, CONFIG_PATH)
+            if was_running:
+                await self._start_locked()
+
+    async def _change_access_async(self, unattended: bool, pin: str = "", password: str = "") -> None:
+        """Revoke existing sessions and keys before accepting new connections."""
+        async with self._settings_lock:
+            if password and (not unattended or not _strong_password(password)):
+                raise ValueError("连接密码需为 12 至 128 个字符，含至少两类字符，首尾不能有空格。")
+            if unattended and self.server and self.server._has_any_client():
+                raise RuntimeError("请先断开所有远程连接，再在本机设置无人值守。")
+            was_running = self.running
+            await self._stop_locked()
             updated = deepcopy(self.config)
-            if unattended:
+            updated.password_public_key = ""
+            updated.trusted_devices = []
+            if password:
+                key = await asyncio.to_thread(password_key, password, updated.device_id)
+                updated.pin = password_pin(key)
+                updated.password_public_key = public_key_hex(key)
+            elif unattended:
+                # Preserve refresh for pre-v1.4 random-code unattended installations.
                 alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
                 updated.pin = "".join(secrets.choice(alphabet) for _ in range(16))
             else:
@@ -171,14 +223,16 @@ class _HostEngine:
                 while not pin and updated.pin == self.config.pin:
                     updated.pin = generate_auth_code()
             updated.token_secret = secrets.token_hex(32)
-            updated.require_approval = not unattended
-            updated.unattended_enabled = unattended
+            updated.require_approval = not unattended or bool(password)
+            updated.unattended_enabled = unattended and not password
             await asyncio.to_thread(updated.save, CONFIG_PATH)
             self.config.pin = updated.pin
             self.config.token_secret = updated.token_secret
             self.config.pair_token = updated.pair_token
             self.config.require_approval = updated.require_approval
             self.config.unattended_enabled = updated.unattended_enabled
+            self.config.password_public_key = updated.password_public_key
+            self.config.trusted_devices = []
             self.config.sync_easytier_from_pairing()
             if was_running:
                 await self._start_locked()
@@ -249,7 +303,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote · 2K/4K 原画远控")
+        self.root.title("PureView Remote v1.4 · 2K/4K 原画远控")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -278,7 +332,8 @@ class PureViewGUI:
         self.tray = TrayIcon(
             self.root, ico_path, on_show=self._show_window, on_toggle=self._toggle_host,
             on_exit=self._quit, is_running=lambda: self.host.running,
-            is_unattended=lambda: self.config.unattended_active, on_unavailable=self._tray_unavailable,
+            is_unattended=lambda: self.config.password_active or self.config.unattended_active
+            or bool(self.config.trusted_devices), on_unavailable=self._tray_unavailable,
         )
         if not self.tray.start():
             self.lbl_tray.configure(text="托盘不可用，点 × 最小化")
@@ -458,24 +513,20 @@ class PureViewGUI:
         )
         self.btn_copy_token.pack(fill="x", pady=(0, 12))
 
-        # Approval Mode Toggle
-        self.var_unattended = tk.BooleanVar(value=self.config.unattended_active)
+        access = tk.Frame(pad, bg=CARD)
+        access.pack(fill="x", pady=(0, 8))
+        self.var_unattended = tk.BooleanVar(value=False)
         self.chk_unattended = tk.Checkbutton(
-            pad,
-            text="无人值守（凭新授权码连接，免本机逐次确认）",
-            variable=self.var_unattended,
-            command=self._on_unattended_toggle,
-            bg=CARD,
-            fg="#cbd5e1",
-            selectcolor=INPUT_BG,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            font=(FONT_FAMILY, 9),
-            anchor="w",
-            wraplength=390,
-            justify="left",
+            access, variable=self.var_unattended, command=self._on_unattended_toggle,
+            bg=CARD, fg="#cbd5e1", selectcolor=INPUT_BG, activebackground=CARD,
+            activeforeground=TEXT, font=(FONT_FAMILY, 9), anchor="w",
         )
-        self.chk_unattended.pack(fill="x", pady=(0, 12))
+        self.chk_unattended.pack(side="left")
+        self.btn_trust = self._make_btn(access, "长期授权", self._show_trust_list, font_size=9, padx=7, pady=4)
+        self.btn_trust.pack(side="right")
+        self.btn_password = self._make_btn(access, "设置连接密码", self._set_password, font_size=9, padx=7, pady=4)
+        self.btn_password.pack(side="right", padx=5)
+        self._sync_access()
 
         # Default Quality Quick Presets
         tk.Label(pad, text="默认输出画质（连接后也可在画面内实时无上限调节）", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(2, 6))
@@ -494,7 +545,7 @@ class PureViewGUI:
         pad.pack(fill="both", expand=True, padx=22, pady=20)
 
         tk.Label(pad, text="🚀 远程控制其他电脑", bg=CARD, fg=TEXT, font=(FONT_FAMILY, 13, "bold")).pack(anchor="w")
-        tk.Label(pad, text="输入对方软件显示的设备码与授权码，或直接粘贴完整令牌", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 14))
+        tk.Label(pad, text="输入对方设备码，选择授权码或无人值守连接密码", bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9)).pack(anchor="w", pady=(4, 14))
 
         # Target Device ID / Token
         r1 = tk.Frame(pad, bg=CARD)
@@ -519,7 +570,15 @@ class PureViewGUI:
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
 
         # Target Auth Code
-        tk.Label(pad, text="对方连接授权码", bg=CARD, fg="#cbd5e1", font=(FONT_FAMILY, 9)).pack(anchor="w")
+        methods = tk.Frame(pad, bg=CARD)
+        methods.pack(fill="x")
+        self.var_method = tk.StringVar(value="code")
+        for method, name in (("code", "授权码"), ("password", "连接密码（无人值守）")):
+            tk.Radiobutton(
+                methods, text=name, variable=self.var_method, value=method,
+                command=self._change_login_method, bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
+                activebackground=CARD, activeforeground=TEXT, font=(FONT_FAMILY, 9), padx=4,
+            ).pack(side="left")
         self.var_target_pin = tk.StringVar()
         self.entry_target_pin = tk.Entry(
             pad,
@@ -539,7 +598,7 @@ class PureViewGUI:
 
         # Remember device checkbox
         self.var_remember = tk.BooleanVar(value=False)
-        tk.Checkbutton(
+        self.chk_remember = tk.Checkbutton(
             pad,
             text="在本机保存对方授权码（仅限私人电脑）",
             variable=self.var_remember,
@@ -549,7 +608,8 @@ class PureViewGUI:
             activebackground=CARD,
             activeforeground=TEXT,
             font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(0, 12))
+        )
+        self.chk_remember.pack(anchor="w", pady=(0, 12))
 
         # Main Connect CTA + Reopen button
         btn_bar = tk.Frame(pad, bg=CARD)
@@ -629,7 +689,7 @@ class PureViewGUI:
 
         self.root.after(0, _update)
 
-    async def _handle_approval_async(self, client_name: str, remote_ip: str) -> bool:
+    async def _handle_approval_async(self, client_name: str, remote_ip: str, public_key: str = "") -> bool:
         """Display one time-limited request. A cancelled connection closes its prompt."""
         loop = asyncio.get_running_loop()
         decision = loop.create_future()
@@ -637,7 +697,7 @@ class PureViewGUI:
 
         def resolve(approved):
             if not decision.done():
-                decision.set_result(approved and time.monotonic() < deadline)
+                decision.set_result(approved if time.monotonic() < deadline else False)
 
         def ask():
             if decision.done():
@@ -657,6 +717,11 @@ class PureViewGUI:
             tk.Label(dialog, bg=CARD, fg=TEXT, padx=24, pady=18, font=(FONT_FAMILY, 11),
                      text=f"允许此设备查看并控制你的电脑吗？\n\n设备名  {name}\n来源  {remote_ip}",
                      justify="left", wraplength=360).pack(anchor="w")
+            can_trust = valid_public_key(public_key)
+            if can_trust:
+                tk.Label(dialog, bg=CARD, fg=MUTED, padx=24, pady=6, font=(FONT_FAMILY, 9),
+                         text=f"设备指纹  {fingerprint(public_key)}\n长期授权后，此设备凭有效授权码重连时不再弹窗。",
+                         justify="left").pack(anchor="w")
             row = tk.Frame(dialog, bg=CARD)
             row.pack(fill="x", padx=20, pady=(0, 18))
 
@@ -677,6 +742,9 @@ class PureViewGUI:
 
             dialog.protocol("WM_DELETE_WINDOW", finish)
             dialog.bind("<Escape>", lambda _e: finish())
+            if can_trust:
+                self._make_btn(row, "允许并长期授权", lambda: finish("trust"), bg=PRIMARY,
+                               hover=PRIMARY_HOVER).pack(side="right", padx=(8, 0))
             self._make_btn(row, "允许本次连接", lambda: finish(True)).pack(side="right")
             deny = self._make_btn(row, "拒绝", finish, bg=DANGER, hover="#dc2626")
             deny.pack(side="right", padx=10)
@@ -684,7 +752,12 @@ class PureViewGUI:
             poll()
 
         self.root.after(0, ask)
-        return await asyncio.wait_for(decision, timeout=33)
+        result = await asyncio.wait_for(decision, timeout=33)
+        if result == "trust" and valid_public_key(public_key):
+            trusted = await self.host._trust_device_async(public_key, client_name)
+            self.root.after(0, self._sync_access)
+            return trusted
+        return result is True
 
     # ---------------- Host Actions ----------------
     def _toggle_host(self) -> None:
@@ -724,18 +797,66 @@ class PureViewGUI:
         self.show_pin = not self.show_pin
         self._render_pin()
 
+    def _sync_access(self) -> None:
+        legacy = self.config.unattended_active
+        password = self.config.password_active
+        self.var_unattended.set(password or legacy)
+        self.chk_unattended.configure(text="随机码直连" if legacy else "无人值守")
+        self.btn_password.configure(text="更改连接密码" if password else "设置连接密码")
+        self.btn_trust.configure(text=f"长期授权 ({len(self.config.trusted_devices)})")
+        for button in (self.btn_refresh, self.btn_custom):
+            button.configure(state="disabled" if password else "normal")
+
+    def _show_trust_list(self) -> None:
+        dlg = tk.Toplevel(self.root, bg=CARD)
+        dlg.title("管理长期授权")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        _apply_windows_dark_titlebar(dlg)
+        tk.Label(dlg, text="已长期授权的控制端", bg=CARD, fg=TEXT,
+                 font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=20, pady=(18, 6))
+        tk.Label(dlg, text="首次接入时选择「允许并长期授权」。重连仍需有效授权码或配对令牌。\n"
+                 "撤销后该设备需重新确认。已知连接密码的设备仍可以用密码登录。",
+                 bg=CARD, fg=MUTED, justify="left", font=(FONT_FAMILY, 9)).pack(anchor="w", padx=20)
+        entries = list(self.config.trusted_devices)
+        devices = tk.Listbox(dlg, height=7, width=56, bg=INPUT_BG, fg=TEXT, selectbackground=PRIMARY,
+                             relief="flat", font=(MONO_FAMILY, 10), exportselection=False)
+        devices.pack(fill="x", padx=20, pady=12)
+        for item in entries:
+            devices.insert(tk.END, f"  {fingerprint(item['public_key'])}    {item['name'][:20]}")
+        if not entries:
+            devices.insert(tk.END, "  暂无长期授权设备")
+
+        def revoke() -> None:
+            if not entries or not devices.curselection() or self._changing_access:
+                return
+            selected = entries[devices.curselection()[0]]
+            if not messagebox.askyesno("撤销长期授权",
+                    f"确定撤销 {selected['name']} 的长期授权？为立即生效，当前所有连接将断开。",
+                    parent=dlg, default="no"):
+                return
+            dlg.destroy()
+            self._request_access_change(False, revoke=selected["public_key"])
+
+        row = tk.Frame(dlg, bg=CARD)
+        row.pack(fill="x", padx=20, pady=(0, 16))
+        self._make_btn(row, "关闭", dlg.destroy).pack(side="right")
+        if entries:
+            self._make_btn(row, "撤销选中设备", revoke, bg=DANGER, hover="#dc2626").pack(side="left")
+
     def _refresh_pin(self) -> None:
-        if messagebox.askyesno("刷新授权码", "当前连接将断开，旧授权码和二维码将失效。继续刷新？",
+        if self.config.password_active:
+            return
+        if messagebox.askyesno("刷新授权码", "当前连接将断开，旧授权码、二维码和长期授权将失效。继续刷新？",
                                default="no", parent=self.root):
             self._request_access_change(self.config.unattended_active)
 
     def _set_custom_pin(self) -> None:
-        if self.config.unattended_active:
-            messagebox.showinfo("无人值守已开启", "可用「刷新」生成新随机码。自定义授权码前请先关闭无人值守。",
-                                parent=self.root)
+        if self.config.unattended_active or self.config.password_active:
+            messagebox.showinfo("无人值守已开启", "自定义授权码前请先关闭无人值守。", parent=self.root)
             return
         new_pin = simpledialog.askstring(
-            "设置本机授权码", "输入 4 至 24 位英文字母或数字。更改后会断开当前连接。",
+            "设置本机授权码", "输入 4 至 24 位英文字母或数字。更改后会断开连接，撤销所有长期授权。",
             show="•", parent=self.root,
         )
         if not new_pin:
@@ -747,31 +868,80 @@ class PureViewGUI:
         if cleaned != self.config.pin:
             self._request_access_change(False, cleaned)
 
+    def _set_password(self) -> None:
+        if self._changing_access or self._exiting:
+            return
+        if self.host.server and self.host.server._has_any_client():
+            messagebox.showwarning("正在远程连接", "请先断开所有远程连接，在被控电脑本机设置密码。",
+                                   parent=self.root)
+            return
+        dlg = tk.Toplevel(self.root, bg=CARD)
+        dlg.title("无人值守 · 连接密码")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        _apply_windows_dark_titlebar(dlg)
+        tk.Label(dlg, text="设置无人值守连接密码", bg=CARD, fg=TEXT,
+                 font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=22, pady=(18, 8))
+        tk.Label(dlg, text="持有设备码和密码的人可直接控制本机。请使用独立强密码。\n"
+                 "使用授权码连接的新设备仍需确认。保存会重置授权码、二维码和长期授权。",
+                 bg=CARD, fg=MUTED, justify="left", font=(FONT_FAMILY, 9)).pack(anchor="w", padx=22)
+        inputs = []
+        for label in ("连接密码", "再次输入"):
+            tk.Label(dlg, text=label, bg=CARD, fg=TEXT, font=(FONT_FAMILY, 9)).pack(anchor="w", padx=22, pady=(12, 4))
+            field = tk.Entry(dlg, bg=INPUT_BG, fg=TEXT, insertbackground=TEXT, show="•",
+                             font=(FONT_FAMILY, 11), relief="flat")
+            field.pack(fill="x", ipady=7, padx=22)
+            inputs.append(field)
+        hint = tk.Label(dlg, text="12 至 128 个字符，字母、数字和符号中至少两类，至少五种不同字符。",
+                        bg=CARD, fg=MUTED, font=(FONT_FAMILY, 9))
+        hint.pack(anchor="w", padx=22, pady=10)
+
+        def save():
+            first, second = (e.get() for e in inputs)
+            if not _strong_password(first):
+                hint.configure(fg=WARN, text="请使用 12 至 128 位、至少两类且五种不同字符，首尾不能有空格。")
+                return
+            if first != second:
+                hint.configure(fg=WARN, text="两次密码不一致，请重新输入。")
+                return
+            dlg.destroy()
+            self._request_access_change(True, password=first)
+
+        row = tk.Frame(dlg, bg=CARD)
+        row.pack(fill="x", padx=22, pady=(0, 18))
+        self._make_btn(row, "保存并开启无人值守", save, bg=PRIMARY, hover=PRIMARY_HOVER).pack(side="right")
+        self._make_btn(row, "取消", dlg.destroy).pack(side="right", padx=8)
+        dlg.bind("<Escape>", lambda _: dlg.destroy())
+        dlg.grab_set()
+        inputs[0].focus_set()
+
     def _on_unattended_toggle(self) -> None:
         enable = bool(self.var_unattended.get())
-        self.var_unattended.set(self.config.unattended_active)
+        self.var_unattended.set(self.config.unattended_active or self.config.password_active)
         prompt = (
-            "开启后，持有新授权码或配对令牌的人可直接控制本机，无需你逐次确认。\n"
-            "请仅在自己的电脑和可信网络上开启。系统将生成 16 位随机授权码，旧码立即失效。\n\n"
-            "是否开启无人值守？"
+            "设置连接密码后，持有密码的人可以直接控制本机。使用授权码的新设备仍需确认。\n\n继续设置？"
             if enable else
-            "关闭后会断开当前连接、作废旧授权码和二维码。以后每次连接都要在本机确认。\n\n"
+            "关闭后会断开当前连接、作废旧密码和授权码，清除全部长期授权。\n\n"
             "是否关闭无人值守？"
         )
         if messagebox.askyesno("本机远程访问权限", prompt, default="no", parent=self.root):
-            self._request_access_change(enable)
+            if enable:
+                self._set_password()
+            else:
+                self._request_access_change(False)
 
-    def _request_access_change(self, unattended: bool, pin: str = "") -> None:
+    def _request_access_change(self, unattended: bool, pin: str = "", *, password: str = "", revoke: str = "") -> None:
         if self._changing_access or self._exiting:
             return
         self._changing_access = True
-        controls = (self.chk_unattended, self.btn_custom, self.btn_refresh, self.btn_copy_token, self.btn_eye)
+        controls = (self.chk_unattended, self.btn_custom, self.btn_refresh, self.btn_copy_token,
+                    self.btn_eye, self.btn_trust, self.btn_password)
         for control in controls:
             control.configure(state="disabled")
         self.show_pin = False
         self._render_pin()
-        self._log_from_thread("正在更换授权码并更新本机连接权限…")
-        pending = self.host.change_access(unattended, pin)
+        self._log_from_thread("正在更新本机连接权限…")
+        pending = self.host.revoke_device(revoke) if revoke else self.host.change_access(unattended, pin, password)
 
         def finish():
             if self._exiting:
@@ -782,7 +952,7 @@ class PureViewGUI:
             self._changing_access = False
             for control in controls:
                 control.configure(state="normal")
-            self.var_unattended.set(self.config.unattended_active)
+            self._sync_access()
             self._render_pin()
             try:
                 pending.result()
@@ -790,16 +960,33 @@ class PureViewGUI:
                 messagebox.showerror("权限更新未完成", f"{exc}\n请检查服务状态和配置目录权限，重试前请勿离开本机。",
                                      parent=self.root)
                 return
-            mode = "已开启无人值守" if self.config.unattended_active else "新连接需本机确认"
-            self._log_from_thread(f"{mode}。已更换授权码，请点「显示」或「复制完整连接令牌」重新配对。")
+            if revoke:
+                self._log_from_thread("已撤销该设备的长期授权。")
+            elif self.config.password_active:
+                self._log_from_thread("已设置无人值守密码。控制端选择「连接密码」即可登录，授权码另需本机确认。")
+            else:
+                mode = "已开启随机码直连" if self.config.unattended_active else "新连接需本机确认"
+                self._log_from_thread(f"{mode}。已更换授权码，请重新配对。")
 
         self.root.after(80, finish)
 
     # ---------------- Client Actions ----------------
+    def _change_login_method(self) -> None:
+        use_password = self.var_method.get() == "password"
+        self.var_target_pin.set("")
+        self.var_remember.set(False)
+        self.chk_remember.configure(
+            state="disabled" if use_password else "normal",
+            text="连接密码不会保存在本机" if use_password else "在本机保存对方授权码（仅限私人电脑）",
+        )
+
     def _try_parse_token_into_fields(self, raw: str) -> bool:
         parsed = parse_connect_token(raw)
         if parsed:
             did, code = parsed
+            if self.var_method.get() != "code":
+                self.var_method.set("code")
+                self._change_login_method()
             self.var_target_id.set(format_device_id(did))
             self.var_target_pin.set(code)
             return True
@@ -825,7 +1012,8 @@ class PureViewGUI:
         self.lst_recent.delete(0, tk.END)
         for item in self.config.recent_devices:
             did = format_device_id(item.get("device_id", ""))
-            has_pin = "已存授权码" if item.get("auth_code") else "需手输授权码"
+            has_pin = ("使用连接密码" if item.get("method") == "password" else
+                       "已存授权码" if item.get("auth_code") else "需手输授权码")
             self.lst_recent.insert(tk.END, f"  🖥️  {did}   ({has_pin})")
 
     def _on_recent_select(self, _event=None) -> None:
@@ -833,6 +1021,9 @@ class PureViewGUI:
         if not sel:
             return
         item = self.config.recent_devices[sel[0]]
+        self.var_method.set("password" if item.get("method") == "password" else "code")
+        self._change_login_method()
+        self.var_remember.set(bool(item.get("auth_code")))
         self.var_target_id.set(format_device_id(item.get("device_id", "")))
         self.var_target_pin.set(item.get("auth_code", ""))
 
@@ -851,17 +1042,24 @@ class PureViewGUI:
         raw_after = self.var_target_id.get().strip()
         is_direct_addr = ("." in raw_after or ":" in raw_after) and " " not in raw_after
         did = raw_after if is_direct_addr else normalize_device_id(raw_after)
-        code = self.var_target_pin.get().strip()
+        use_password = self.var_method.get() == "password"
+        code = self.var_target_pin.get() if use_password else self.var_target_pin.get().strip()
 
         if len(did) < 4:
             messagebox.showwarning("请输入设备码", "请输入有效的对方设备码 / IP地址，或直接粘贴对方完整连接令牌。", parent=self.root)
+            return
+        if use_password and not _strong_password(code):
+            messagebox.showwarning("连接密码", "请输入在被控端设置的连接密码，或改选「授权码」。", parent=self.root)
             return
         if len(code) < 4:
             messagebox.showwarning("请输入授权码", "请输入对方软件显示的连接授权码。", parent=self.root)
             return
 
         if not is_direct_addr:
-            if self.var_remember.get():
+            if use_password:
+                self.config.remember_device(did, "")
+                self.config.recent_devices[0]["method"] = "password"
+            elif self.var_remember.get():
                 self.config.remember_device(did, code)
             else:
                 self.config.remember_device(did, "")
@@ -872,6 +1070,7 @@ class PureViewGUI:
         self.client_tunnel = EasyTierClientTunnel(
             device_id=did,
             auth_code=code,
+            password_mode=use_password,
             peers=self.config.easytier.peers,
             remote_ip=self.config.easytier.target_ip,
             remote_port=self.config.port,
@@ -880,6 +1079,8 @@ class PureViewGUI:
             latency_first=self.config.easytier.latency_first,
             on_status=self._client_status_from_thread,
         )
+        if use_password:
+            self.var_target_pin.set("")
         self.client_tunnel.start(auto_open_window=True)
 
     def _disconnect_client(self) -> None:
@@ -1097,6 +1298,7 @@ def _run_self_test() -> int:
 
         index_html = RESOURCE_DIR / "web" / "index.html"
         assert index_html.is_file(), f"Missing web/index.html at {index_html}"
+        assert (index_html.parent / "auth.js").is_file(), "Missing web/auth.js"
 
         ico = RESOURCE_DIR / "web" / "icon.ico"
         assert ico.is_file(), f"Missing web/icon.ico at {ico}"
@@ -1140,6 +1342,24 @@ def _run_self_test() -> int:
         assert _vdec is not None and sdl2.__version__
         checks.append(f"native_av_sdl2_ok=av-{av.__version__}+sdl2-{sdl2.__version__}")
 
+        if os.name == "nt":
+            import tempfile
+            from pathlib import Path
+            from access_keys import load_controller_key, sign_challenge, verify_signature
+            from client_tunnel import _launch_viewer
+
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "controller.key"
+                identity = load_controller_key(path)
+                assert identity is not None, "DPAPI storage failed"
+                nonce = secrets.token_hex(32)
+                proof = sign_challenge(identity, "device", "12345678", nonce)
+                assert verify_signature(public_key_hex(load_controller_key(path)), "device", "12345678", nonce, proof)
+            if is_frozen():
+                child = _launch_viewer([sys.executable, "--check-auth-pipe"], "test", True, "12345678")
+                assert child.wait(timeout=20) == 0, "Viewer could not read inherited pipe"
+            checks.append("auth_signing_ok=True")
+
         # Verify Tkinter & Pillow ImageTk instantiate cleanly
         root = tk.Tk()
         root.withdraw()
@@ -1161,6 +1381,11 @@ def _run_self_test() -> int:
 
 def main() -> None:
     import sys
+
+    if sys.argv[1:3] == ["--check-auth-pipe", "--auth-pipe"] and len(sys.argv) == 4:
+        from native_viewer import _read_viewer_auth
+        result = _read_viewer_auth(int(sys.argv[3]))
+        raise SystemExit(0 if result == ("test", True, "12345678") else 1)
 
     if "--viewer" in sys.argv:
         idx = sys.argv.index("--viewer")

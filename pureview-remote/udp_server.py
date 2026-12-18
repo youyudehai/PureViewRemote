@@ -57,9 +57,11 @@ from udp_proto import (
 )
 
 if TYPE_CHECKING:
-    from server import PureViewServer
+    from server import AuthChallenge, AuthGrant, PureViewServer
 
 log = logging.getLogger("pureview.udp_server")
+_MAX_CHALLENGES = 256
+_MAX_PENDING = 32
 
 
 @dataclass
@@ -71,6 +73,8 @@ class UdpClient:
     needs_keyframe: bool = True
     last_nack_time: float = 0.0
     seen_req_ids: set[int] = field(default_factory=set)
+    grant: AuthGrant | None = field(default=None, repr=False)
+    auth_retry_until: float = 0.0
 
 
 class _UdpPacer:
@@ -236,7 +240,8 @@ class PureViewUdpServer:
         self._cursor_task: asyncio.Task | None = None
         self._cursor_tracker = WindowsCursorTracker()
         self.clients: dict[tuple[str, int], UdpClient] = {}
-        self._pending_auth: set[tuple[str, int]] = set()
+        self._challenges: dict[tuple[str, int], AuthChallenge] = {}
+        self._pending_auth: dict[tuple[str, int], AuthGrant] = {}
         self._denied_until: dict[tuple[str, int], float] = {}
 
         self._stream_gen: int = 0
@@ -290,6 +295,7 @@ class PureViewUdpServer:
         self._cursor_task = None
         self._pacer.stop()
         self.clients.clear()
+        self._challenges.clear()
         self._pending_auth.clear()
         self._denied_until.clear()
         if self._transport is not None:
@@ -335,6 +341,7 @@ class PureViewUdpServer:
             while True:
                 await asyncio.sleep(3.0)
                 now = time.monotonic()
+                self._challenges = {addr: c for addr, c in self._challenges.items() if now < c.expires}
                 self._denied_until = {addr: until for addr, until in self._denied_until.items() if now < until}
                 stale = [addr for addr, c in self.clients.items() if (now - c.last_seen) > 12.0]
                 for addr in stale:
@@ -460,6 +467,9 @@ class PureViewUdpServer:
             asyncio.create_task(self._handle_auth(addr, body))
             return
 
+        if ptype == C_DISCONNECT:
+            self._challenges.pop(addr, None)
+            self._pending_auth.pop(addr, None)
         client = self.clients.get(addr)
         if client is None:
             return
@@ -515,6 +525,33 @@ class PureViewUdpServer:
                 client.seen_req_ids = set(list(client.seen_req_ids)[-64:])
             asyncio.create_task(self._handle_ctrl_json(client, body[4:]))
 
+    def _reject_auth(self, addr: tuple[str, int]) -> None:
+        self.parent._record_auth_fail(addr[0])
+        self._send_json(addr, S_AUTH_FAIL, {"reason": "连接凭据无效或已过期"})
+
+    def _retry_auth(self, addr: tuple[str, int], msg: dict) -> bool:
+        pending = self._pending_auth.get(addr)
+        client = self.clients.get(addr)
+        grant = pending or (client.grant if client else None)
+        if not grant:
+            return False
+        digest = self.parent._auth_hash(msg)
+        if digest != grant.response_hash:
+            # Ignore a delayed initial request. It must never receive AUTH_OK.
+            if digest != grant.request_hash:
+                self._reject_auth(addr)
+        elif not self.parent._auth_still_valid(msg, grant):
+            self._reject_auth(addr)
+        elif pending:
+            self._send_json(addr, S_AUTH_PENDING, {"message": "正在等待被控电脑确认连接"})
+        elif client and time.monotonic() < client.auth_retry_until:
+            # The original AUTH_OK may have been lost. Re-send it only to the
+            # existing endpoint; an AUTH replay cannot keep a session alive.
+            self._send_auth_state(addr)
+        else:
+            self._reject_auth(addr)
+        return True
+
     async def _handle_auth(self, addr: tuple[str, int], body: bytes) -> None:
         if self.parent._stopping:
             return
@@ -523,60 +560,89 @@ class PureViewUdpServer:
             self._send_json(addr, S_AUTH_FAIL, {"reason": "尝试次数过多，请 1 分钟后再试"})
             return
 
-        try:
-            msg = json.loads(body.decode("utf-8"))
-        except Exception:
-            self._send_json(addr, S_AUTH_FAIL, {"reason": "无效的认证消息"})
+        msg = self.parent._parse_auth(body)
+        if not msg:
+            self._reject_auth(addr)
             return
-
-        if not isinstance(msg, dict):
-            self._send_json(addr, S_AUTH_FAIL, {"reason": "无效的认证消息"})
-            return
-        pin = msg.get("pin", "")
-        token = msg.get("token", "")
-        if not self.parent.config.verify_pin_or_token(pin=pin, token=token):
-            self.parent._record_auth_fail(ip)
-            self._send_json(addr, S_AUTH_FAIL, {"reason": "连接授权码错误"})
-            return
-
-        # Native clients retry AUTH every 450 ms. Validate each retry, never
-        # display another prompt while waiting or after a recently denied request.
-        if addr in self.clients:
-            self.clients[addr].last_seen = time.monotonic()
-            self._send_auth_state(addr)
+        if self._retry_auth(addr, msg):
             return
         if self._denied_until.get(addr, 0) > time.monotonic():
             self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求"})
             return
-        pending = {"message": "授权码已通过，正在等待被控电脑确认"}
-        if addr in self._pending_auth:
-            self._send_json(addr, S_AUTH_PENDING, pending)
+
+        # The challenge is keyed by both IP and port. Initial AUTH retries
+        # return the same nonce without extending its lifetime.
+        challenge = self._challenges.get(addr)
+        if "proof_mode" in msg and "nonce" not in msg and "signature" not in msg:
+            if (challenge is None or time.monotonic() >= challenge.expires
+                    or self.parent._auth_hash(msg) != challenge.request_hash):
+                challenge = self.parent._issue_challenge(ip, msg)
+                if challenge is None:
+                    self._reject_auth(addr)
+                    return
+                if len(self._challenges) >= _MAX_CHALLENGES and addr not in self._challenges:
+                    self._challenges.pop(next(iter(self._challenges)))
+                self._challenges[addr] = challenge
+            self._send_json(addr, S_AUTH_PENDING, challenge.payload())
+            return
+
+        # Consume before verification, including on signature failure. There
+        # is no await between consumption and reserving a pending approval.
+        self._challenges.pop(addr, None)
+        grant = self.parent._verify_auth(msg, challenge)
+        if grant is None:
+            self._reject_auth(addr)
+            return
+        if len(self._pending_auth) >= _MAX_PENDING:
+            self._send_json(addr, S_AUTH_FAIL, {"reason": "等待确认的连接过多，请稍后重试"})
             return
 
         client_name = "".join(c for c in str(msg.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
-        unattended = self.parent.config.unattended_active
-        if not unattended:
-            self._pending_auth.add(addr)
-            try:
-                self._send_json(addr, S_AUTH_PENDING, pending)
-                approved = await self.parent._request_approval(client_name, ip)
-            finally:
-                self._pending_auth.discard(addr)
-            if not approved:
-                if not self.parent._stopping:
-                    self._denied_until[addr] = time.monotonic() + 2.0
-                    self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
+        self._pending_auth[addr] = grant
+        client = None
+        try:
+            if grant.policy == "approval":
+                self._send_json(addr, S_AUTH_PENDING, {"message": "授权码已通过，正在等待被控电脑确认"})
+                approved = await self.parent._request_approval(client_name, ip, public_key=grant.public_key)
+                if self._pending_auth.get(addr) is not grant:
+                    return
+                if not approved:
+                    if not self.parent._stopping:
+                        self._denied_until[addr] = time.monotonic() + 2.0
+                        self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
+                    return
+            if not self.parent._auth_still_valid(msg, grant):
+                self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
                 return
-        if not self.parent._auth_still_valid(pin, token, unattended):
-            self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
-            return
 
-        self.clients[addr] = UdpClient(addr=addr, client_name=client_name, audio_enabled=bool(msg.get("audio", True)))
+            client = UdpClient(addr, client_name, audio_enabled=bool(msg.get("audio", True)), grant=grant)
+            self.clients[addr] = client
+            try:
+                await self.parent._ensure_pipelines_started(single_cursor=bool(msg.get("single_cursor")))
+            except Exception:
+                log.exception("Unable to start native stream")
+                self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑无法启动画面传输"})
+                return
+            if self.clients.get(addr) is not client:
+                return
+            if not self.parent._auth_still_valid(msg, grant):
+                self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
+                return
+            client.auth_retry_until = time.monotonic() + 12.0
+        finally:
+            if self._pending_auth.get(addr) is grant:
+                self._pending_auth.pop(addr)
+            # Pipeline startup needs a registered client. Undo that reservation
+            # on revocation, cancellation or failure without dropping a reconnect.
+            if client and not client.auth_retry_until and self.clients.get(addr) is client:
+                self.clients.pop(addr)
+                self.parent.input_ctrl.release_all()
+                await self.parent._maybe_stop_pipelines_if_idle()
+
         log.info("Native UDP client authenticated: %s (%s)", client_name, addr)
         if self.parent.on_event:
             self.parent.on_event(f"原生远控窗口已接入：{client_name}")
 
-        await self.parent._ensure_pipelines_started(single_cursor=bool(msg.get("single_cursor")))
         self._send_auth_state(addr)
         if not self.parent.video.config.draw_mouse:
             cur = self._cursor_tracker.poll(force=True)

@@ -43,6 +43,7 @@ class VideoEncoderPipeline:
         self._proc: asyncio.subprocess.Process | None = None
         self._capture_proc: asyncio.subprocess.Process | None = None
         self._hdr_info = HdrInfo()
+        self._hdr_device: str | None = None
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._running = False
@@ -246,6 +247,13 @@ class VideoEncoderPipeline:
         self._task = asyncio.create_task(self._run_loop(), name="video-encoder")
 
     async def stop(self) -> None:
+        """End the viewing session. A later connection must probe its own display."""
+        await self._stop_stream()
+        self._hdr_device = None
+        self._hdr_info = HdrInfo()
+        self.config.hdr_mode = "off"
+
+    async def _stop_stream(self) -> None:
         self._running = False
         self._stop_event.set()
         await self._kill_proc()
@@ -257,12 +265,19 @@ class VideoEncoderPipeline:
                 pass
             self._task = None
         self.init_info = None
+        self.active_backend = ""
+        self.active_encoder = ""
 
     async def restart(self, new_config: VideoConfig | None = None) -> None:
-        if new_config is not None:
-            self.config = new_config.sanitize()
         was_running = self._running
-        await self.stop()
+        await self._stop_stream()
+        if new_config is not None:
+            new_config = new_config.sanitize()
+            # Re-read reference white on explicit activation. Keep the probe
+            # through bitrate, codec and resolution changes in this session.
+            if new_config.hdr_mode != "off" and new_config.hdr_mode != self.config.hdr_mode:
+                self._hdr_device = None
+            self.config = new_config
         if was_running:
             await self.start()
 
@@ -304,27 +319,58 @@ class VideoEncoderPipeline:
                 if fd is not None:
                     os.close(fd)
 
-    async def _read_hdr(self, mon: MonitorInfo) -> HdrInfo:
-        if self.config.capture_backend == "testsrc" or self.config.hdr_mode == "off":
-            return HdrInfo()
-        return await asyncio.to_thread(get_hdr_info, mon.device)
+    async def _read_hdr(self, mon: MonitorInfo) -> None:
+        """Probe once per selected display, independently of the conversion switch."""
+        if self.config.capture_backend == "testsrc" or not mon.device:
+            self._hdr_device = None
+            self._hdr_info = HdrInfo()
+        elif self._hdr_device != mon.device:
+            try:
+                self._hdr_info = await asyncio.to_thread(get_hdr_info, mon.device)
+            except Exception:
+                # A missing Windows display API must not block normal capture.
+                log.warning("Could not query display HDR state", exc_info=True)
+                self._hdr_info = HdrInfo()
+            self._hdr_device = mon.device
+
+    async def _publish_init(self, info: StreamInitInfo, backend: str, enc_label: str, mon: MonitorInfo) -> None:
+        self.init_info = info
+        self.active_backend = backend
+        self.active_encoder = enc_label
+        fallback = self.config.hdr_mode != "off" and not backend.startswith("hdr_")
+        if fallback:
+            # Don't retry a failed conversion on unrelated settings changes.
+            self.config.hdr_mode = "off"
+        await self.on_init(info, {
+            "backend": backend,
+            "hdr_fallback": fallback,
+            "hdr_detected": self._hdr_info.enabled,
+            "hdr_white_nits": float(self._hdr_info.sdr_white_nits),
+            "encoder": enc_label,
+            "monitor": mon.to_dict(),
+            "fps_target": self.config.fps,
+            "bitrate_mbps": self.config.bitrate_mbps,
+            "chroma": self.config.chroma,
+            "preset": self.config.preset,
+        })
 
     async def _run_loop(self) -> None:
         """Runs FFmpeg with automatic ddagrab -> gdigrab fallback and crash recovery."""
         mon = self.get_monitor()
         self.active_monitor = mon
         # A cold capability probe launches several subprocesses. Keep controls responsive.
-        enc_name, enc_label = await asyncio.to_thread(self._select_encoder)
-
-        self._hdr_info = await self._read_hdr(mon)
+        (enc_name, enc_label), _ = await asyncio.gather(
+            asyncio.to_thread(self._select_encoder), self._read_hdr(mon),
+        )
         backends = self._backends()
         backend_idx = 0
         consecutive_failures = 0
 
         while not self._stop_event.is_set():
             backend = backends[min(backend_idx, len(backends) - 1)]
-            self.active_backend = backend
-            self.active_encoder = enc_label
+            self.init_info = None
+            self.active_backend = ""
+            self.active_encoder = ""
             log.info("Starting video pipeline [%s -> %s] %s", backend, enc_name, mon.name)
 
             stderr_lines: list[str] = []
@@ -349,9 +395,8 @@ class VideoEncoderPipeline:
 
                 assert proc.stdout is not None
                 ftyp_raw: bytes | None = None
-                moov_raw: bytes | None = None
+                info: StreamInitInfo | None = None
                 pending_moof: bytes | None = None
-                init_sent = False
                 # A stuck driver must not leave the user waiting on a blank screen.
                 hdr_deadline = (asyncio.get_running_loop().time() + _HDR_STARTUP_TIMEOUT
                                 if backend.startswith("hdr_") else None)
@@ -368,32 +413,19 @@ class VideoEncoderPipeline:
 
                     if btype == b"ftyp":
                         ftyp_raw = raw
-                    elif btype == b"moov":
-                        moov_raw = raw
-                        if ftyp_raw is not None:
-                            info = parse_init_segment(ftyp_raw, moov_raw)
-                            self.init_info = info
-                            init_sent = True
-                            fallback = self.config.hdr_mode != "off" and not backend.startswith("hdr_")
-                            if fallback:
-                                # Revert the switch as well as the stream. Don't retry on unrelated changes.
-                                self.config.hdr_mode = "off"
-                            runtime_meta = {
-                                "backend": backend,
-                                "hdr_fallback": fallback,
-                                "encoder": enc_label,
-                                "monitor": mon.to_dict(),
-                                "fps_target": self.config.fps,
-                                "bitrate_mbps": self.config.bitrate_mbps,
-                                "chroma": self.config.chroma,
-                                "preset": self.config.preset,
-                            }
-                            await self.on_init(info, runtime_meta)
+                    elif btype == b"moov" and ftyp_raw is not None:
+                        info = parse_init_segment(ftyp_raw, raw)
                     elif btype == b"moof":
                         pending_moof = raw
-                    elif btype == b"mdat" and pending_moof is not None and init_sent and self.init_info is not None:
-                        sample = parse_moof_mdat(pending_moof, raw, self.init_info.timescale)
+                    elif btype == b"mdat" and pending_moof is not None and info is not None:
+                        sample = parse_moof_mdat(pending_moof, raw, info.timescale)
                         pending_moof = None
+                        # FFmpeg can write headers even when capture fails. Publish
+                        # only once a real sample can immediately follow the init.
+                        if self.init_info is not info:
+                            if not sample.sample_data:
+                                continue
+                            await self._publish_init(info, backend, enc_label, mon)
                         got_frame = True
                         consecutive_failures = 0
                         self.frame_count += 1
@@ -437,7 +469,7 @@ class VideoEncoderPipeline:
                 # Re-enumerate monitors in case resolution or display mode changed (e.g. fullscreen game!)
                 mon = self.get_monitor()
                 self.active_monitor = mon
-                self._hdr_info = await self._read_hdr(mon)
+                await self._read_hdr(mon)
                 backends = self._backends()
                 backend_idx = 0
             except asyncio.CancelledError:

@@ -14,7 +14,7 @@ from build_hdr import build_hdr
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
 DIST_DIR = ROOT / "dist"
-WEB_FILES = ("index.html", "app.js", "audio-worklet.js", "styles.css", "manifest.json", "icon.ico", "icon.svg")
+WEB_FILES = ("index.html", "app.js", "auth.js", "audio-worklet.js", "styles.css", "manifest.json", "icon.ico", "icon.svg")
 ET_BINARIES = ("easytier-core.exe", "easytier-cli.exe", "wintun.dll")
 
 

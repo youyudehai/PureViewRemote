@@ -7,6 +7,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import sys
@@ -17,6 +18,7 @@ import zlib
 from dataclasses import dataclass
 from tkinter import messagebox
 
+import access_keys
 from paths import DATA_DIR, RESOURCE_DIR
 
 _sdl2_bundled = RESOURCE_DIR / "bin" / "sdl2"
@@ -66,6 +68,50 @@ from udp_proto import (
 log = logging.getLogger("pureview.native_viewer")
 
 _HDR_MODES = ("off", "sdr", "software")
+_HDR_BANNER_SIZE = (550, 64)
+_HDR_ACTIONS = {"enable": (282, 12, 434, 52), "dismiss": (444, 12, 538, 52)}
+
+
+def _hdr_banner_texture(renderer):
+    """Draw once per viewer. The local overlay never opens a modal window."""
+    width, height = _HDR_BANNER_SIZE
+    image = Image.new("RGBA", (width, height))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, width - 1, height - 1), 12, "#101a30", "#587cb2")
+    try:
+        face = "C:/Windows/Fonts/msyh.ttc"
+        font, small = ImageFont.truetype(face, 16), ImageFont.truetype(face, 13)
+    except OSError:
+        font, small = ImageFont.load_default(16), ImageFont.load_default(13)
+    draw.text((16, 21), "检测到被控端开启 HDR", "#ffffff", font=font, anchor="lm")
+    draw.text((16, 43), "若画面发白，可仅在本次连接中转换。", "#cbd5e1", font=small, anchor="lm")
+    for key, box in _HDR_ACTIONS.items():
+        text, fill = ("开启 HDR → SDR", "#4f46e5") if key == "enable" else ("暂不开启", "#283956")
+        draw.rounded_rectangle(box, 8, fill)
+        draw.text(((box[0] + box[2]) // 2, 32), text, "#ffffff", font=font, anchor="mm")
+    texture = sdl2.SDL_CreateTexture(renderer, sdl2.SDL_PIXELFORMAT_ARGB8888,
+                                     sdl2.SDL_TEXTUREACCESS_STATIC, width, height)
+    if texture:
+        sdl2.SDL_SetTextureBlendMode(texture, sdl2.SDL_BLENDMODE_BLEND)
+        sdl2.SDL_UpdateTexture(texture, None, ctypes.c_char_p(image.tobytes("raw", "BGRA")), width * 4)
+    return texture
+
+
+def _hdr_rect(width, height):
+    bw, bh = _HDR_BANNER_SIZE
+    scale = max(0, min(1, (width - 16) / bw, (height - 20) / bh))
+    w, h = round(bw * scale), round(bh * scale)
+    return sdl2.SDL_Rect((width - w) // 2, 10, w, h)
+
+
+def _hdr_hit(rect, x, y):
+    if rect and rect.w and rect.h:
+        u = (x - rect.x) * _HDR_BANNER_SIZE[0] / rect.w
+        v = (y - rect.y) * _HDR_BANNER_SIZE[1] / rect.h
+        for action, (left, top, right, bottom) in _HDR_ACTIONS.items():
+            if left <= u <= right and top <= v <= bottom:
+                return action
+    return None
 
 
 # Canonical SYS_CURSOR_* IDs (0..11) -> SDL2 native system cursor enums
@@ -163,6 +209,10 @@ def _render_status_splash_bgra(status_text: str, link_label: str, w: int = 1280,
     return img.tobytes("raw", "BGRA")
 
 
+def _auth_packet(fields: dict) -> bytes:
+    return MAGIC + bytes([C_AUTH]) + json.dumps(fields, ensure_ascii=False).encode("utf-8")
+
+
 class NativeRemoteViewer:
     """Zero-browser Direct3D11 YUV hardware renderer + PyAV zero-buffer decoder + Native UDP client."""
 
@@ -174,10 +224,18 @@ class NativeRemoteViewer:
         client_name: str = "",
         link_label: str = "",
         is_relay: bool = False,
+        *,
+        device_id: str = "",
+        password: str | None = None,
+        controller_key: access_keys.Ed25519PrivateKey | None = None,
     ) -> None:
         self.host = host
         self.udp_port = int(udp_port)
-        self.pin = str(pin)
+        self._password_mode = password is not None
+        self.pin = "" if self._password_mode else str(pin)
+        self._password = password
+        self._expected_device_id = device_id
+        self._controller_key = controller_key if self.pin else None
         self.client_name = client_name or socket.gethostname()
         self.link_label = link_label
         self.is_relay = bool(is_relay)
@@ -235,6 +293,9 @@ class NativeRemoteViewer:
         self._last_decoded_ts = 0.0
         self._congestion_notice = ""
         self._hdr_status = ""
+        self._hdr_detail = "等待被控端报告实际转换状态"
+        self._hdr_seen: set[int] = set()
+        self._hdr_prompt: int | None = None
         self._hdr_pending_until = 0.0
         self._settings_notice = ""
 
@@ -427,14 +488,26 @@ class NativeRemoteViewer:
 
     # ---------------- Background UDP Receive & Decode Thread ----------------
     def _rx_loop(self) -> None:
+        # Resolve once on the network thread and only accept packets from that endpoint.
+        original_target = self.target
+        try:
+            self.target = (socket.gethostbyname(self.host), self.udp_port)
+        except OSError:
+            self.auth_error = "无法解析目标电脑地址。"
+            return
         next_auth_send = time.monotonic()
         auth_deadline = next_auth_send + 45.0
         approval_pending = False
         last_ping_send = 0.0
-        auth_pkt = MAGIC + bytes([C_AUTH]) + json.dumps(
-            {"pin": self.pin, "client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True},
-            ensure_ascii=False,
-        ).encode("utf-8")
+        auth = {"client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True}
+        if self._password_mode:
+            auth["proof_mode"] = "password"
+        else:
+            auth["pin"] = self.pin
+            if self._controller_key is not None:
+                auth.update(proof_mode="device", public_key=access_keys.public_key_hex(self._controller_key))
+        auth_pkt = _auth_packet(auth)
+        signed_challenge = None
 
         while not self._stop_evt.is_set():
             now = time.monotonic()
@@ -487,13 +560,16 @@ class NativeRemoteViewer:
             except OSError:
                 break
 
-            if len(data) < 3 or data[:2] != MAGIC:
+            if (_addr != self.target and _addr != original_target) or len(data) < 3 or data[:2] != MAGIC:
                 continue
 
             self._bytes_recv_win += len(data)
             ptype = data[2]
             body = data[3:]
 
+            if (self._password_mode and not self.authenticated
+                    and ptype not in (S_AUTH_PENDING, S_AUTH_OK, S_AUTH_FAIL)):
+                continue
             if ptype in (S_VIDEO_CHUNK, S_VIDEO_FEC):
                 prev_drops = self._reassembler.incomplete_drops
                 frame = self._reassembler.feed(data)
@@ -545,15 +621,14 @@ class NativeRemoteViewer:
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
                         self._hdr_pending_until = 0.0
-                    runtime = meta.get("runtime") or {}
-                    self._hdr_status = {
-                        "hdr_gpu": " [HDR→SDR]",
-                        "hdr_software": " [HDR→SDR 软转换]",
-                    }.get(runtime.get("backend"), " [HDR 校正不可用]" if runtime.get("hdr_fallback") else "")
+                    self._update_hdr_runtime(meta.get("runtime") or {})
                     self._ensure_video_decoder(cid, gen)
                 except Exception:
                     pass
             elif ptype == S_AUTH_OK:
+                if self._password_mode and signed_challenge is None:
+                    self.auth_error = "对方未完成密码验证，请确认双方都已升级。"
+                    return
                 try:
                     st = json.loads(body.decode("utf-8"))
                     self.monitors = st.get("monitors") or self.monitors
@@ -570,16 +645,47 @@ class NativeRemoteViewer:
                     self._relay_capped_once = True
                     self._limit_relay_startup(10, 60)
             elif ptype == S_AUTH_PENDING and not self.authenticated:
+                try:
+                    msg = json.loads(body)
+                    if not isinstance(msg, dict):
+                        continue
+                except (ValueError, RecursionError):
+                    continue
+                mode = auth.get("proof_mode")
+                if msg.get("type") == "auth_challenge":
+                    device_id, nonce = msg.get("device_id"), msg.get("nonce")
+                    if (not mode or msg.get("proof_mode") != mode
+                            or not isinstance(device_id, str) or not re.fullmatch("[A-Z0-9]{4,32}", device_id)
+                            or (self._expected_device_id and self._expected_device_id != device_id)
+                            or not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{64}", nonce)
+                            or (signed_challenge is not None and signed_challenge != (device_id, nonce))):
+                        self.auth_error = "身份验证请求无效或目标设备码不匹配。"
+                        return
+                    if signed_challenge is None:
+                        try:
+                            key = (access_keys.password_key(self._password, device_id)
+                                   if mode == "password" else self._controller_key)
+                            signature = access_keys.sign_challenge(key, mode, device_id, nonce)
+                        except (ValueError, TypeError):
+                            self.auth_error = "无法完成身份验证，请检查连接凭据。"
+                            return
+                        self._password = None
+                        del key
+                        signed_challenge = (device_id, nonce)
+                        auth_pkt = _auth_packet(dict(auth, nonce=nonce, signature=signature))
+                    # Both UDP retries and duplicate challenges replay the same proof.
+                    self._send(auth_pkt)
+                    next_auth_send = now + (2.0 if approval_pending else 0.45)
+                    continue
+                if self._password_mode and signed_challenge is None:
+                    self.auth_error = "对方未提供密码验证，请确认双方都已升级。"
+                    return
                 if not approval_pending:
                     # Allow the host's 35-second prompt once, even if UDP replies are duplicated.
                     approval_pending = True
                     auth_deadline = now + 40.0
                     next_auth_send = now + 2.0
-                try:
-                    msg = json.loads(body.decode("utf-8"))
-                    self.auth_status = msg.get("message") or "等待远端电脑弹窗点击允许..."
-                except Exception:
-                    self.auth_status = "等待远端电脑确认授权..."
+                self.auth_status = msg.get("message") or "等待远端电脑弹窗点击允许..."
             elif ptype == S_AUTH_FAIL:
                 try:
                     msg = json.loads(body.decode("utf-8"))
@@ -662,12 +768,48 @@ class NativeRemoteViewer:
         self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
+    def _update_hdr_runtime(self, runtime: dict) -> None:
+        """Use actual capture metadata, never infer conversion from the requested mode."""
+        monitor = (runtime.get("monitor") or {}).get("index", self.video_config.get("monitor_index", 0))
+        mode = self.video_config.get("hdr_mode")
+        path = {"hdr_gpu": "GPU", "hdr_software": "CPU"}.get(runtime.get("backend"))
+        detected = runtime.get("hdr_detected")
+        white = runtime.get("hdr_white_nits")
+        source = "未提供 HDR 检测结果" if detected is None else "未检测到 HDR"
+        if detected is True:
+            source = "检测到 HDR"
+            if isinstance(white, (float, int)) and 0 < white < 10000:
+                source += f" · SDR 参考白 {white:.0f} 尼特"
+        if path:
+            self._hdr_status = f" [HDR→SDR {path}]"
+            actual = f"{path} 正在将 HDR 转为 SDR"
+        elif runtime.get("hdr_fallback"):
+            self._hdr_status = " [HDR 转换失败，已回退]"
+            actual = "转换失败，已恢复普通画面"
+        else:
+            self._hdr_status = " [检测到 HDR · 未转换]" if detected is True else ""
+            actual = "未转换"
+        self._hdr_detail = f"{source} · {actual}"
+
+        # A fresh init is sent on bitrate/resolution changes too. A prompt
+        # already open stays open, while a dismissed prompt stays dismissed.
+        if path or runtime.get("hdr_fallback") or mode in ("sdr", "software"):
+            self._hdr_seen.add(monitor)
+            self._hdr_prompt = None
+        elif detected is not True or mode != "off":
+            self._hdr_prompt = None
+        elif self._hdr_prompt != monitor:
+            self._hdr_prompt = None if monitor in self._hdr_seen else monitor
+            self._hdr_seen.add(monitor)
+
     def _toggle_hdr(self, *, compatibility: bool = False) -> None:
         # This is an independent, session-only change. Keep relay adaptation and
         # unsaved edits in the dialog untouched until the normal Apply button.
         mode = self.video_config.get("hdr_mode")
         if mode not in _HDR_MODES or time.monotonic() < self._hdr_pending_until:
             return
+        self._hdr_seen.add(self.video_config.get("monitor_index", 0))
+        self._hdr_prompt = None
         if compatibility:
             target = "sdr" if mode == "software" else "software"
         else:
@@ -717,7 +859,8 @@ class NativeRemoteViewer:
             hdr_row = tk.Frame(pad, bg=BG)
             hdr_row.pack(fill="x")
             hdr_row.columnconfigure((0, 1), weight=1, uniform="hdr")
-            hdr_hint = tk.Label(pad, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left")
+            hdr_hint = tk.Label(pad, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
+                                wraplength=min(480, max(240, win.winfo_screenwidth() - 90)))
             hdr_hint.pack(anchor="w", pady=(4, 8))
 
             def _toggle(compatibility=False):
@@ -739,7 +882,7 @@ class NativeRemoteViewer:
                 action = "关闭" if mode in ("sdr", "software") else "开启"
                 hdr_button.configure(text="正在切换…" if pending else action + " HDR → SDR", state=state)
                 cpu_button.configure(text="改用 GPU 转换" if mode == "software" else "CPU 兼容转换", state=state)
-                hdr_hint.configure(text="画面发白或偏色时开启，仅本次连接有效。CPU 转换占用较高。"
+                hdr_hint.configure(text=(self._hdr_detail + "\n仅本次连接有效。CPU 兼容转换占用较高。")
                                    if supported else "请升级被控端后使用 HDR 转 SDR。")
 
             def _poll_hdr():
@@ -939,6 +1082,9 @@ class NativeRemoteViewer:
         window = None
         renderer = None
         texture = None
+        hdr_texture = None
+        hdr_rect = hdr_shown = hdr_press = None
+        over_hdr = False
         tex_w, tex_h, tex_kind = 0, 0, ""
         default_yuv = current_yuv = sdl2.SDL_GetYUVConversionMode()
 
@@ -1025,7 +1171,7 @@ class NativeRemoteViewer:
                 # Enforce single cursor: hide local OS cursor automatically if host bakes cursor into video (draw_mouse=True)
                 if not self.pointer_locked:
                     remote_draws_mouse = bool(self.video_config.get("draw_mouse", False))
-                    if self._settings_open or not mouse_inside or not has_video:
+                    if self._settings_open or over_hdr or not mouse_inside or not has_video:
                         want_show = True
                     elif remote_draws_mouse:
                         want_show = False
@@ -1084,6 +1230,7 @@ class NativeRemoteViewer:
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_LEAVE:
                             mouse_inside = False
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_FOCUS_LOST:
+                            hdr_press = None
                             local_keys.clear()  # key-up may go to the settings dialog
                             if self.authenticated:
                                 self.send_ctrl_reliable({"type": "release_all"})
@@ -1125,6 +1272,9 @@ class NativeRemoteViewer:
                     elif etype == sdl2.SDL_MOUSEMOTION:
                         if not self.authenticated:
                             continue
+                        over_hdr = bool(not self.pointer_locked and _hdr_hit(hdr_rect, ev.motion.x, ev.motion.y))
+                        if hdr_press or (over_hdr and not ev.motion.state):
+                            continue
                         if self.pointer_locked:
                             self._send_mouse_rel(int(ev.motion.xrel), int(ev.motion.yrel))
                         else:
@@ -1138,6 +1288,22 @@ class NativeRemoteViewer:
                         if not self.authenticated:
                             continue
                         down = etype == sdl2.SDL_MOUSEBUTTONDOWN
+                        if ev.button.button == sdl2.SDL_BUTTON_LEFT:
+                            hit = None if self.pointer_locked else _hdr_hit(hdr_rect, ev.button.x, ev.button.y)
+                            if down and hit:
+                                hdr_press = (hdr_shown, hit)
+                                continue
+                            if not down and hdr_press:
+                                # Consume only the matching local release. A remote
+                                # drag ending over a button must still reach the host.
+                                if (hit and hdr_press == (self._hdr_prompt, hit)
+                                        and self.video_config.get("hdr_mode") == "off"):
+                                    self._hdr_prompt = None
+                                    if hit == "enable":
+                                        self._toggle_hdr()
+                                    needs_redraw = True
+                                hdr_press = None
+                                continue
                         if not self.pointer_locked:
                             nx = (ev.button.x - wrx) / wrw
                             ny = (ev.button.y - wry) / wrh
@@ -1221,6 +1387,24 @@ class NativeRemoteViewer:
                     sdl2.SDL_RenderClear(renderer)
                     if texture is not None:
                         sdl2.SDL_RenderCopy(renderer, texture, None, ctypes.byref(dst_rect))
+                    # The small prompt is local to this viewer. It never takes
+                    # keyboard focus or unlocks a game mouse to ask for consent.
+                    hdr_shown = self._hdr_prompt
+                    hdr_rect = None
+                    if (hdr_shown is not None and has_video and self.authenticated
+                            and not self.pointer_locked and self.video_config.get("hdr_mode") == "off"):
+                        if hdr_texture is None:
+                            hdr_texture = _hdr_banner_texture(renderer)
+                        if hdr_texture:
+                            box = _hdr_rect(out_w.value, out_h.value)
+                            if sdl2.SDL_RenderCopy(renderer, hdr_texture, None, ctypes.byref(box)) == 0:
+                                # SDL input uses logical window coordinates on HiDPI displays.
+                                sx = win_w.value / max(1, out_w.value)
+                                sy = win_h.value / max(1, out_h.value)
+                                hdr_rect = sdl2.SDL_Rect(round(box.x * sx), round(box.y * sy),
+                                                         round(box.w * sx), round(box.h * sy))
+                    if hdr_rect is None:
+                        over_hdr = False
                     sdl2.SDL_RenderPresent(renderer)
                     needs_redraw = False
                     last_present_ts = now_p
@@ -1265,6 +1449,8 @@ class NativeRemoteViewer:
             for sc_cur in sys_cursors:
                 if sc_cur:
                     sdl2.SDL_FreeCursor(sc_cur)
+            if hdr_texture:
+                sdl2.SDL_DestroyTexture(hdr_texture)
             if texture is not None:
                 sdl2.SDL_DestroyTexture(texture)
             if renderer is not None:
@@ -1281,6 +1467,24 @@ class NativeRemoteViewer:
                     pass
 
 
+def _read_viewer_auth(handle: int) -> tuple[str, bool, str]:
+    """Read one bounded message from the launcher's anonymous pipe, including in --windowed."""
+    if os.name == "nt":
+        import msvcrt
+        handle = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    with os.fdopen(handle, "rb") as reader:
+        data = reader.read(2049)
+    if len(data) > 2048:
+        raise ValueError("连接凭据过长")
+    auth = json.loads(data)
+    if (not isinstance(auth, dict) or not isinstance(auth.get("auth_code"), str)
+            or not isinstance(auth.get("password_mode"), bool)
+            or not isinstance(auth.get("device_id"), str)
+            or (auth["password_mode"] and not auth["auth_code"])):
+        raise ValueError("无效的连接凭据")
+    return auth["auth_code"], auth["password_mode"], auth["device_id"]
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -1290,19 +1494,32 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PureView Native Direct3D11 Remote Viewer")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--pin", required=True)
+    credentials = parser.add_mutually_exclusive_group(required=True)
+    credentials.add_argument("--pin")
+    credentials.add_argument("--auth-pipe", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--name", default="")
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
     args = parser.parse_args(argv)
+    code, password_mode, device_id = args.pin, False, ""
+    if args.auth_pipe is not None:
+        try:
+            code, password_mode, device_id = _read_viewer_auth(args.auth_pipe)
+        except (ValueError, OSError, OverflowError, RecursionError):
+            log.error("无法读取连接凭据。")
+            return 2
     viewer = NativeRemoteViewer(
         host=args.host,
         udp_port=args.port,
-        pin=args.pin,
+        pin="" if password_mode else code,
+        password=code if password_mode else None,
+        device_id=device_id,
+        controller_key=access_keys.load_controller_key() if code and not password_mode else None,
         client_name=args.name,
         link_label=args.label,
         is_relay=args.relay,
     )
+    del code
     return viewer.run()
 
 

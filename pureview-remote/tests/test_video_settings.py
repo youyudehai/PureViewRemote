@@ -62,6 +62,14 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         data = json.dumps({"type": "set_video", **updates}).encode()
         await self.udp._handle_ctrl_json(self.client, data)
 
+    async def test_only_monitor_changes_clear_the_selected_conversion(self):
+        await self.host.apply_video_settings({"hdr_mode": "sdr"}, persist=False)
+        await self.host.apply_video_settings({"fps": 30, "monitor_index": 0})
+        self.assertEqual(self.video.config.hdr_mode, "sdr")
+        await self.host.apply_video_settings({"monitor_index": 1})
+        self.assertEqual(self.video.config.hdr_mode, "off")
+        self.assertNotIn("hdr_mode", json.loads(self.path.read_text("utf-8"))["video"])
+
     async def test_duplicate_gui_web_and_udp_settings_restart_once(self):
         ws = AsyncMock()
         session = server.ClientSession(ws=ws, remote_ip="127.0.0.1")

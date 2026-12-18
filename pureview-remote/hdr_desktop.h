@@ -5,6 +5,7 @@
 #include <dxgi1_5.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 
@@ -130,35 +131,62 @@ public:
     RECT desktopRect() const noexcept { return desktopRect_; }
     bool pointerVisible() const noexcept { return pointerVisible_; }
 
-    // Borrowed SRV remains valid until destruction. A timeout leaves the last
-    // image and separate hardware-pointer state intact for the next render.
-    ID3D11ShaderResourceView* acquire(UINT timeoutMs) {
-        if (!factory_->IsCurrent())
-            throw std::runtime_error("Display topology changed during HDR capture");
-        DXGI_OUTDUPL_FRAME_INFO info{};
-        ComPtr<IDXGIResource> resource;
-        const HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &info, resource.GetAddressOf());
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return nullptr;
-        check(hr, "AcquireNextFrame");
-        FrameLease frame{duplication_.Get()};
+    static bool hasDesktopImage(const DXGI_OUTDUPL_FRAME_INFO& info) noexcept {
+        return info.LastPresentTime.QuadPart != 0 && info.AccumulatedFrames != 0;
+    }
 
+    // Borrowed SRV remains valid until destruction. With a zero timeout the
+    // caller can immediately reuse the last image after a cursor-only update.
+    ID3D11ShaderResourceView* acquire(UINT timeoutMs) {
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            if (!factory_->IsCurrent())
+                throw std::runtime_error("Display topology changed during HDR capture");
+            DXGI_OUTDUPL_FRAME_INFO info{};
+            ComPtr<IDXGIResource> resource;
+            const HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &info, resource.GetAddressOf());
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return nullptr;
+            check(hr, "AcquireNextFrame");
+            FrameLease frame{duplication_.Get()};
+            if (drawMouse_ && info.LastMouseUpdateTime.QuadPart != 0)
+                pointerVisible_ = info.PointerPosition.Visible != FALSE;
+
+            // A pointer-only notification can carry a stale or even BGRA
+            // resource on an FP16 desktop. Never query or copy that texture.
+            if (hasDesktopImage(info)) {
+                copyDesktop(resource);
+                frame.release();
+                return view_.Get();
+            }
+            frame.release();
+            if (!timeoutMs) return nullptr;
+            // Pointer movement must not restart the first-frame timeout.
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+            if (remaining.count() <= 0) return nullptr;
+            timeoutMs = static_cast<UINT>(remaining.count());
+        }
+    }
+
+private:
+    void copyDesktop(const ComPtr<IDXGIResource>& resource) {
+        if (!resource) throw std::runtime_error("Missing DXGI desktop resource");
         ComPtr<ID3D11Texture2D> source;
         check(resource.As(&source), "Query desktop texture");
         D3D11_TEXTURE2D_DESC desc{};
         source->GetDesc(&desc);
         // Verify the actual resource on every frame. A driver may provide an
         // 8-bit surface even when FP16 was requested via DuplicateOutput1.
-        if (desc.Format != kFormat)
+        if (desc.Format != kFormat) {
+            std::fprintf(stderr, "Expected FP16 desktop, received DXGI format %u\n",
+                         static_cast<unsigned>(desc.Format));
             throw std::runtime_error("HDR duplication did not supply an FP16 scRGB texture");
+        }
         if (desc.Width != width_ || desc.Height != height_ ||
             desc.MipLevels != 1 || desc.ArraySize != 1 ||
             desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0)
             throw std::runtime_error("HDR desktop texture geometry changed");
 
         context_->CopyResource(texture_.Get(), source.Get());
-        frame.release();
-        if (drawMouse_ && info.LastMouseUpdateTime.QuadPart != 0)
-            pointerVisible_ = info.PointerPosition.Visible != FALSE;
-        return view_.Get();
     }
 };

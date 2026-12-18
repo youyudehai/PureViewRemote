@@ -156,6 +156,86 @@ class RelayAndSettingsTests(unittest.TestCase):
         v._apply_video_choice(preset, original, preset=True)
         v.send_ctrl_reliable.assert_called_with(preset)
 
+    def test_hdr_prompt_is_opt_in_once_per_monitor_and_reports_actual_path(self):
+        v = self.v
+        runtime = dict(backend="ddagrab", hdr_detected=True, hdr_white_nits=203.0, monitor={"index": 0})
+        v._update_hdr_runtime(runtime)
+        self.assertIsNone(v._hdr_prompt)  # Legacy host without a mode selector.
+        v.video_config["hdr_mode"] = "off"
+        v._update_hdr_runtime(dict(runtime, hdr_detected=False))
+        self.assertIsNone(v._hdr_prompt)
+        v._update_hdr_runtime(runtime)
+        v._update_hdr_runtime(runtime)  # Same display, e.g. a relay bitrate update.
+        self.assertEqual(v._hdr_prompt, 0)
+        self.assertIn("203", v._hdr_detail)
+        self.assertIn("未转换", v._hdr_detail)
+        v._hdr_prompt = None  # Dismiss.
+        v._update_hdr_runtime(dict(runtime, monitor={"index": 1}))
+        self.assertEqual(v._hdr_prompt, 1)
+        v._update_hdr_runtime(runtime)
+        self.assertIsNone(v._hdr_prompt)
+        v.send_ctrl_reliable.assert_not_called()
+        for backend, label in (("hdr_gpu", "GPU"), ("hdr_software", "CPU")):
+            v._update_hdr_runtime(dict(runtime, backend=backend))
+            self.assertIn(label, v._hdr_detail)
+            self.assertIsNone(v._hdr_prompt)
+        v._update_hdr_runtime(dict(runtime, hdr_fallback=True))
+        self.assertIn("转换失败", v._hdr_detail)
+        self.assertIsNone(v._hdr_prompt)
+        v.video_config.update(monitor_index=2, hdr_mode="sdr")
+        v._toggle_hdr()  # Manually stop even before receiving this display's first init.
+        v.video_config["hdr_mode"] = "off"
+        v._update_hdr_runtime(dict(runtime, monitor={"index": 2}))
+        self.assertIsNone(v._hdr_prompt)
+        v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "hdr_mode": "off", "persist": False})
+
+    def test_hdr_overlay_clicks_are_local_and_never_block_the_next_event(self):
+        v = self.v
+        v.authenticated = True
+        v.video_config["hdr_mode"] = "off"
+        v._init_audio = v._rx_loop = lambda: None
+        v._send_mouse_btn = Mock()
+        v._send_mouse_abs = Mock()
+        frame = viewer.av.VideoFrame(64, 48, "bgra")
+        v._latest_frame = viewer.DecodedFrameSlot(64, 48, "bgra", frame)
+        # First present the video, then exercise separate local and remote clicks.
+        for monitor, action in enumerate(("dismiss", "enable")):
+            v._frame_dirty = True
+            v._update_hdr_runtime({"hdr_detected": True, "monitor": {"index": monitor}})
+            box = viewer._hdr_rect(1440, 860)
+            left, _, right, _ = viewer._HDR_ACTIONS[action]
+            x = box.x + (left + right) // 2
+            clicks = iter([None, (True, x), (False, x), (True, 12), (False, 12)])
+
+            def next_event(ptr, _timeout):
+                ev = ctypes.cast(ptr, ctypes.POINTER(sdl2.SDL_Event)).contents
+                item = next(clicks, "quit")
+                if item is None:
+                    return 0
+                if item == "quit":
+                    ev.type = sdl2.SDL_QUIT
+                else:
+                    down, pos = item
+                    ev.type = sdl2.SDL_MOUSEBUTTONDOWN if down else sdl2.SDL_MOUSEBUTTONUP
+                    ev.button.button = sdl2.SDL_BUTTON_LEFT
+                    ev.button.x, ev.button.y = pos, box.y + 32
+                return 1
+
+            with (
+                patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+                patch.object(viewer, "enable_dpi_awareness"),
+                patch.object(sdl2, "SDL_WaitEventTimeout", next_event),
+                patch.object(sdl2, "SDL_PollEvent", return_value=0),
+            ):
+                self.assertEqual(v.run(), 0)
+            self.assertIsNone(v._hdr_prompt)
+            self.assertEqual(v._send_mouse_btn.call_count, 2)
+            v._send_mouse_btn.reset_mock()
+            if action == "dismiss":
+                v.send_ctrl_reliable.assert_not_called()
+            else:
+                v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "hdr_mode": "sdr", "persist": False})
+
     def test_yuv_conversion_follows_frame_metadata_through_presentation(self):
         from sdl2.surface import SDL_YUV_CONVERSION_BT601 as standard, SDL_YUV_CONVERSION_BT709 as hd
 

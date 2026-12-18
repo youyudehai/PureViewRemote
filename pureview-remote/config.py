@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from access_keys import valid_public_key
 from pairing import (
     derive_easytier_credentials,
     generate_auth_code,
@@ -21,7 +22,7 @@ from pairing import (
 )
 from paths import DATA_DIR, RESOURCE_DIR
 
-_SAVE_LOCK = threading.Lock()
+_SAVE_LOCK = threading.RLock()
 
 BASE_DIR = RESOURCE_DIR
 CONFIG_PATH = DATA_DIR / "config.json"
@@ -198,6 +199,9 @@ class AppConfig:
     pin: str = ""
     require_approval: bool = True
     unattended_enabled: bool = False  # Legacy require_approval=False was never explicit consent.
+    # Keep the PIN policy attended in password mode, also on older releases.
+    password_public_key: str = ""
+    trusted_devices: list[dict[str, str]] = field(default_factory=list)
     token_secret: str = ""
     pair_token: str = ""             # Synced automatically for QR & mobile auto-login
     cert_spki_pin: str = ""          # Host TLS SPKI SHA-256 fingerprint for Chromium cert pinning
@@ -208,10 +212,23 @@ class AppConfig:
     recent_devices: list[dict[str, str]] = field(default_factory=list)
 
     @property
+    def password_active(self) -> bool:
+        return (valid_public_key(self.password_public_key)
+                and isinstance(self.pin, str) and len(self.pin) == 16
+                and all(c in "0123456789abcdef" for c in self.pin)
+                and isinstance(self.token_secret, str) and len(self.token_secret.strip()) >= 32)
+
+    def is_trusted(self, public_key: str) -> bool:
+        return valid_public_key(public_key) and any(
+            d.get("public_key") == public_key for d in self.trusted_devices
+        )
+
+    @property
     def unattended_active(self) -> bool:
         """Only a local opt-in with a newly issued long code can skip the prompt."""
         return (
-            self.unattended_enabled is True
+            not self.password_public_key
+            and self.unattended_enabled is True
             and self.require_approval is False
             and isinstance(self.pin, str)
             and len(self.pin) >= 16
@@ -224,6 +241,9 @@ class AppConfig:
         if self.unattended_active:
             return False
         changed = self.require_approval is not True or self.unattended_enabled is not False
+        if self.password_public_key and not self.password_active:
+            self.password_public_key = ""
+            changed = True
         self.require_approval = True
         self.unattended_enabled = False
         return changed
@@ -239,6 +259,9 @@ class AppConfig:
     def ensure_secrets(self) -> bool:
         # Repairing a missing secret must never activate an old opt-in.
         changed = self._normalize_approval()
+        if not self.device_id or not self.pin or len(self.token_secret.strip()) < 32:
+            self.password_public_key = ""
+            self.trusted_devices = []
         if not self.device_id:
             self.device_id = generate_device_id()
             changed = True
@@ -313,6 +336,15 @@ class AppConfig:
             finally:
                 temp_path.unlink(missing_ok=True)
 
+    def save_trust(self, devices: list[dict[str, str]], path: Path = CONFIG_PATH) -> None:
+        # Serialize a prospective grant, exposing it in memory only after atomic replace.
+        from copy import deepcopy
+        with _SAVE_LOCK:
+            snapshot = deepcopy(self)
+            snapshot.trusted_devices = devices
+            snapshot.save(path)
+            self.trusted_devices = devices
+
     def remember_device(self, device_id: str, auth_code: str = "", label: str = "") -> None:
         did = normalize_device_id(device_id)
         if not did:
@@ -332,6 +364,14 @@ class AppConfig:
                 easytier = EasyTierConfig(**{k: v for k, v in et_raw.items() if k in EasyTierConfig.__dataclass_fields__}).sanitize()
                 recent_raw = raw.get("recent_devices")
                 recent = [d for d in recent_raw if isinstance(d, dict) and d.get("device_id")][:8] if isinstance(recent_raw, list) else []
+                trusted = []
+                raw_trust = raw.get("trusted_devices", [])
+                if isinstance(raw_trust, list):
+                    for d in raw_trust[:32]:
+                        if isinstance(d, dict) and valid_public_key(d.get("public_key")):
+                            name = "".join(c for c in str(d.get("name") or "") if c.isprintable())[:48]
+                            trusted.append({"public_key": d["public_key"], "name": name or "设备"})
+                password_key = raw.get("password_public_key", "")
                 cfg = cls(
                     host=str(raw.get("host", "0.0.0.0")),
                     port=int(raw.get("port", 8443)),
@@ -339,7 +379,9 @@ class AppConfig:
                     device_id=str(raw.get("device_id", "")),
                     pin=raw["pin"] if isinstance(raw.get("pin"), str) else "",
                     require_approval=raw.get("require_approval") is not False,
-                    unattended_enabled=raw.get("unattended_enabled") is True,
+                    unattended_enabled=raw.get("unattended_enabled") is True and password_key == "",
+                    password_public_key=password_key if valid_public_key(password_key) else "",
+                    trusted_devices=trusted,
                     token_secret=raw["token_secret"] if isinstance(raw.get("token_secret"), str) else "",
                     pair_token=str(raw.get("pair_token", "")),
                     cert_spki_pin=str(raw.get("cert_spki_pin", "")),

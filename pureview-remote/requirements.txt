@@ -6,3 +6,7 @@ PySDL2==0.9.17
 pysdl2-dll==2.32.10
 requests==2.34.2
 websockets==15.0.1
+
+cryptography==51.0.1
+cffi==2.1.1
+pycparser==3.12

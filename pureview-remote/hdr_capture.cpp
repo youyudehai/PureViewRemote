@@ -187,6 +187,15 @@ public:
 // WARP runs the production shader on the Windows CI runner without opening
 // a screen capture session. Use half-float scRGB levels 0, .5, 1, 2, 4, 8.
 int selfTest(bool stream) {
+    // A mouse update can occur alone or alongside a new desktop image.
+    DXGI_OUTDUPL_FRAME_INFO update{};
+    update.LastMouseUpdateTime.QuadPart = 1;
+    for (UINT mask = 0; mask < 4; ++mask) {
+        update.LastPresentTime.QuadPart = mask & 1;
+        update.AccumulatedFrames = mask >> 1;
+        if (HdrDesktop::hasDesktopImage(update) != (mask == 3))
+            throw std::runtime_error("Incorrect DXGI pointer-only frame handling");
+    }
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     requireOk(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
@@ -262,7 +271,7 @@ int capture(const wchar_t* name, UINT width, UINT height, UINT fps, bool full,
     using Clock = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(1000000000LL / fps);
     auto frame = display.acquire(2500);
-    if (!frame) throw std::runtime_error("No HDR frame");
+    if (!frame) throw std::runtime_error("Timed out waiting for the first HDR desktop image");
     timeBeginPeriod(1);
     auto next = Clock::now();
     while (true) {

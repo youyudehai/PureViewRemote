@@ -44,6 +44,8 @@ html, body {
   align-items: center;
   justify-content: center;
   padding: 20px;
+  overflow-y: auto;
+  touch-action: pan-y;
   background:
     radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.16), transparent 45%),
     radial-gradient(circle at 80% 80%, rgba(99, 102, 241, 0.18), transparent 48%),
@@ -52,6 +54,7 @@ html, body {
 }
 
 .login-card {
+  margin: auto;
   width: 100%;
   max-width: 420px;
   padding: 32px 28px;
@@ -101,6 +104,33 @@ html, body {
   background: rgba(56, 189, 248, 0.12);
   border: 1px solid rgba(56, 189, 248, 0.25);
   color: #bae6fd;
+}
+
+#auth-mode {
+  display: flex;
+  gap: 20px;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+  font-size: 15px;
+  accent-color: var(--accent);
+}
+
+#auth-mode label {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  padding-block: 6px;
+  cursor: pointer;
+}
+
+#password-input {
+  letter-spacing: 2px;
+}
+
+#connect-btn:disabled {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .field-label {
@@ -224,6 +254,52 @@ html, body {
 .fit-native #video-canvas, .fit-native #mse-video {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
+}
+
+/* Keep remote pointer and touch input available outside the two local actions. */
+#hdr-prompt {
+  position: fixed;
+  top: calc(max(10px, env(safe-area-inset-top)) + 56px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 42;
+  display: grid;
+  grid-template-columns: auto auto auto;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+  border: 1px solid #587cb2;
+  border-radius: 12px;
+  background: #101a30;
+  color: var(--text);
+  font-size: 14px;
+  pointer-events: none;
+}
+
+#hdr-prompt span {
+  display: block;
+  margin-top: 3px;
+  color: #cbd5e1;
+  font-size: 12px;
+}
+
+#hdr-prompt button {
+  min-width: 0;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+#hdr-status {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+@media (max-width: 520px) {
+  #hdr-prompt { grid-template-columns: 3fr 2fr; }
+  #hdr-prompt div { grid-column: 1 / -1; }
 }
 
 /* ---------------- Floating Toolbar ---------------- */

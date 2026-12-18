@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import mimetypes
@@ -20,6 +21,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+from access_keys import valid_public_key, verify_signature
 from audio import AudioStreamer
 from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, VideoConfig
 from easytier_mgr import EasyTierManager
@@ -50,16 +52,45 @@ IN_MOUSE_WHEEL = 0x13
 IN_FRAME_ACK = 0x14
 
 _ABR_LADDER = [3, 5, 8, 12, 18, 28, 40]
+_CHALLENGE_TTL = 15.0
+_AUTH_MAX_BYTES = 8192
+_AUTH_MAX_IPS = 1024
 
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/auth.js": ("auth.js", "application/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/audio-worklet.js": ("audio-worklet.js", "application/javascript; charset=utf-8"),
     "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
+
+
+@dataclass(frozen=True)
+class AuthChallenge:
+    mode: str
+    device_id: str
+    public_key: str
+    request_hash: bytes
+    nonce: str = field(default_factory=lambda: secrets.token_hex(32))
+    expires: float = field(default_factory=lambda: time.monotonic() + _CHALLENGE_TTL)
+
+    def payload(self) -> dict:
+        return {"type": "auth_challenge", "proof_mode": self.mode,
+                "device_id": self.device_id, "nonce": self.nonce}
+
+
+@dataclass(frozen=True)
+class AuthGrant:
+    # Keep the authority that granted this particular request. A policy change
+    # while awaiting local confirmation or a status probe must not upgrade it.
+    policy: str
+    device_id: str
+    public_key: str
+    request_hash: bytes
+    response_hash: bytes
 
 
 @dataclass
@@ -94,7 +125,7 @@ class PureViewServer:
         synthetic_audio: bool = False,
         config_path: Path | None = CONFIG_PATH,
         manage_easytier: bool = True,
-        approval_callback: Callable[[str, str], Awaitable[bool]] | None = None,
+        approval_callback: Callable[..., Awaitable[bool]] | None = None,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
@@ -112,6 +143,7 @@ class PureViewServer:
         self.clients: dict[ServerConnection, ClientSession] = {}
         self._sessions_by_id: dict[str, ClientSession] = {}
         self._failed_auth: dict[str, list[float]] = {}
+        self._issued_challenges: dict[str, list[float]] = {}
         self._pipeline_lock = asyncio.Lock()
         self._easytier_lock = asyncio.Lock()
         self._abr_task: asyncio.Task | None = None
@@ -151,21 +183,120 @@ class PureViewServer:
             return str(addr[0])
         return "unknown"
 
-    def _check_rate_limit(self, ip: str) -> bool:
+    @staticmethod
+    def _within_limit(table: dict[str, list[float]], ip: str, limit: int, *, record: bool) -> bool:
+        # Both transports share the limits. UDP sources can be spoofed, so
+        # bound the address table as well as the timestamps per address.
         now = time.monotonic()
-        attempts = [t for t in self._failed_auth.get(ip, []) if now - t < 60.0]
-        self._failed_auth[ip] = attempts
-        return len(attempts) < 8
+        attempts = [t for t in table.get(ip, []) if now - t < 60.0]
+        if len(attempts) >= limit:
+            return False
+        if record:
+            if ip not in table and len(table) >= _AUTH_MAX_IPS:
+                table.pop(next(iter(table)))
+            table[ip] = [*attempts, now]
+        return True
+
+    def _check_rate_limit(self, ip: str) -> bool:
+        return self._within_limit(self._failed_auth, ip, 8, record=False)
 
     def _record_auth_fail(self, ip: str) -> None:
-        self._failed_auth.setdefault(ip, []).append(time.monotonic())
+        self._within_limit(self._failed_auth, ip, 8, record=True)
 
-    async def _request_approval(self, name: str, ip: str, ws: ServerConnection | None = None) -> bool:
+    @staticmethod
+    def _parse_auth(raw: str | bytes) -> dict | None:
+        if len(raw) > _AUTH_MAX_BYTES:
+            return None
+        try:
+            msg = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(msg, dict) or any(isinstance(v, (dict, list)) for v in msg.values()):
+            return None
+        return msg
+
+    @staticmethod
+    def _auth_hash(msg: dict) -> bytes:
+        # Recognize identical UDP retries without retaining the PIN or token.
+        payload = json.dumps(msg, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("ascii")).digest()
+
+    def _issue_challenge(self, ip: str, msg: dict) -> AuthChallenge | None:
+        if self._stopping or "nonce" in msg or "signature" in msg:
+            return None
+        mode = msg.get("proof_mode")
+        cfg = self.config
+        if mode == "device":
+            key = msg.get("public_key")
+            if not valid_public_key(key) or not cfg.verify_pin_or_token(
+                    pin=msg.get("pin", ""), token=msg.get("token", "")):
+                return None
+        elif mode == "password":
+            # Never use a public key supplied by the password claimant.
+            if (not cfg.password_active or "public_key" in msg
+                    or msg.get("pin", "") != "" or msg.get("token", "") != ""):
+                return None
+            key = cfg.password_public_key
+        else:
+            return None
+        if not self._within_limit(self._issued_challenges, ip, 24, record=True):
+            return None
+        return AuthChallenge(mode, cfg.device_id, key, self._auth_hash(msg))
+
+    def _verify_auth(self, msg: dict, challenge: AuthChallenge | None) -> AuthGrant | None:
+        cfg = self.config
+        response_hash = self._auth_hash(msg)
+        if challenge is None:
+            # Old clients send only PIN/QR credentials. Never downgrade an
+            # incomplete proof to this path or trust an unsigned public key.
+            if any(k in msg for k in ("proof_mode", "public_key", "nonce", "signature")):
+                return None
+            key = ""
+            request_hash = response_hash
+        else:
+            initial = {k: v for k, v in msg.items() if k not in ("nonce", "signature")}
+            if (time.monotonic() >= challenge.expires or cfg.device_id != challenge.device_id
+                    or msg.get("nonce") != challenge.nonce
+                    or self._auth_hash(initial) != challenge.request_hash
+                    or not verify_signature(challenge.public_key, challenge.mode, challenge.device_id,
+                                            challenge.nonce, msg.get("signature"))):
+                return None
+            key = challenge.public_key
+            request_hash = challenge.request_hash
+
+        if challenge and challenge.mode == "password":
+            policy = "password"
+        elif key and cfg.is_trusted(key):
+            policy = "trusted"
+        elif cfg.unattended_active and not cfg.password_active:
+            policy = "unattended"
+        else:
+            policy = "approval"
+        grant = AuthGrant(policy, cfg.device_id, key, request_hash, response_hash)
+        return grant if self._auth_still_valid(msg, grant) else None
+
+    def _auth_still_valid(self, msg: dict, grant: AuthGrant) -> bool:
+        cfg = self.config
+        if self._stopping or grant.device_id != cfg.device_id:
+            return False
+        if grant.policy == "password":
+            return cfg.password_active and cfg.password_public_key == grant.public_key
+        if not cfg.verify_pin_or_token(pin=msg.get("pin", ""), token=msg.get("token", "")):
+            return False
+        if grant.policy == "trusted":
+            return cfg.is_trusted(grant.public_key)
+        if grant.policy == "unattended":
+            return cfg.unattended_active and not cfg.password_active
+        return grant.policy == "approval"
+
+    async def _request_approval(self, name: str, ip: str, ws: ServerConnection | None = None,
+                                public_key: str = "") -> bool:
         """Only a positive local decision grants access in attended mode."""
         if self._stopping or self.approval_callback is None:
             return False
         try:
-            decision = asyncio.ensure_future(self.approval_callback(name, ip))
+            args = (name, ip, public_key) if public_key else (name, ip)
+            decision = asyncio.ensure_future(self.approval_callback(*args))
             self._pending_approvals.add(decision)
             waiters = {decision}
             try:
@@ -187,14 +318,6 @@ class PureViewServer:
             return False
         except Exception:
             return False
-
-    def _auth_still_valid(self, pin: str, token: str, unattended: bool) -> bool:
-        # A prompt or status probe may outlive a credential change or host pause.
-        return (
-            not self._stopping
-            and (not unattended or self.config.unattended_active)
-            and self.config.verify_pin_or_token(pin=pin, token=token)
-        )
 
     def _build_http_response(self, status: int, reason: str, content_type: str, body: bytes) -> Response:
         hdrs = Headers([
@@ -306,6 +429,9 @@ class PureViewServer:
                 if key in updates
             }
             vc = replace(self.video.config, **changes).sanitize()
+            # Conversion is a choice for this display, not all future displays.
+            if vc.monitor_index != self.video.config.monitor_index and "hdr_mode" not in changes:
+                vc.hdr_mode = "off"
             if persist:
                 previous = self.config.video
                 persistent = {k: v for k, v in changes.items() if k != "hdr_mode"}
@@ -621,37 +747,32 @@ class PureViewServer:
         self._configure_low_latency_socket(ws, sndbuf=262_144)
         ip = self._remote_ip(ws)
 
-        # Wait for authentication message first
-        try:
-            raw_auth = await asyncio.wait_for(ws.recv(), timeout=15.0)
-        except Exception:
-            return
+        async def receive_auth() -> dict | None:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=_CHALLENGE_TTL)
+            except (asyncio.TimeoutError, ConnectionClosed):
+                return None
+            msg = self._parse_auth(raw) if isinstance(raw, str) else None
+            return msg if msg and msg.get("type") == "auth" else None
 
-        if not isinstance(raw_auth, str):
-            await ws.close(4001, "Expected auth JSON")
-            return
-
-        try:
-            auth = json.loads(raw_auth)
-        except Exception:
-            await ws.close(4001, "Invalid JSON")
-            return
-
-        if not isinstance(auth, dict) or auth.get("type") != "auth":
-            await ws.close(4001, "Auth required")
-            return
-
+        auth = await receive_auth()
         if not self._check_rate_limit(ip):
             await self._send_json(ws, {"type": "auth_fail", "reason": "尝试次数过多，请 1 分钟后再试"})
             await ws.close(4003, "Rate limited")
             return
 
-        pin = auth.get("pin", "")
-        token = auth.get("token", "")
-        if not self.config.verify_pin_or_token(pin=pin, token=token):
+        # Only this socket can answer its challenge, and only once.
+        challenge = None
+        if auth and "proof_mode" in auth:
+            challenge = self._issue_challenge(ip, auth)
+            if challenge:
+                await self._send_json(ws, challenge.payload())
+                auth = await receive_auth()
+        grant = self._verify_auth(auth, challenge) if auth and self._check_rate_limit(ip) else None
+        if grant is None:
             self._record_auth_fail(ip)
-            await self._send_json(ws, {"type": "auth_fail", "reason": "连接码 (PIN) 错误"})
-            await ws.close(4003, "Invalid PIN")
+            await self._send_json(ws, {"type": "auth_fail", "reason": "连接凭据无效或已过期"})
+            await ws.close(4003, "Invalid credentials")
             return
 
         if len(self.clients) >= self.config.max_clients:
@@ -660,15 +781,14 @@ class PureViewServer:
             return
 
         client_name = "".join(c for c in str(auth.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
-        unattended = self.config.unattended_active
-        if not unattended:
+        if grant.policy == "approval":
             await self._send_json(ws, {
                 "type": "auth_pending",
                 "message": "授权码已通过，正在等待被控电脑确认",
             })
             if self.on_event:
                 self.on_event(f"收到连接请求：{client_name} ({ip})，等待本机确认授权")
-            if not await self._request_approval(client_name, ip, ws):
+            if not await self._request_approval(client_name, ip, ws, grant.public_key):
                 await self._send_json(ws, {"type": "auth_fail", "reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
                 await ws.close(4004, "Denied by host")
                 if self.on_event:
@@ -676,8 +796,8 @@ class PureViewServer:
                 return
 
         # Finish the slow probe before registering this socket for broadcasts.
-        state = await self._get_state_payload()
-        if not self._auth_still_valid(pin, token, unattended):
+        state = await self._get_state_payload() if self._auth_still_valid(auth, grant) else None
+        if state is None or not self._auth_still_valid(auth, grant):
             await self._send_json(ws, {"type": "auth_fail", "reason": "授权已失效，请重新连接"})
             await ws.close(4003, "Authorization expired")
             return

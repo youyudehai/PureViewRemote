@@ -17,7 +17,10 @@
 
   const els = {
     loginScreen: $("login-screen"),
+    authMode: $("auth-mode"),
+    usePassword: $("use-password"),
     pinInput: $("pin-input"),
+    passwordInput: $("password-input"),
     connectBtn: $("connect-btn"),
     loginStatus: $("login-status"),
     stage: $("stage"),
@@ -64,6 +67,8 @@
     btnHdr: $("btn-hdr"),
     btnHdrCpu: $("btn-hdr-cpu"),
     hdrHint: $("hdr-hint"),
+    hdrStatus: $("hdr-status"),
+    hdrPrompt: $("hdr-prompt"),
     selPreset: $("sel-preset"),
     selFit: $("sel-fit"),
     selAudioCodec: $("sel-audio-codec"),
@@ -107,6 +112,8 @@
     serverVideo: null,
     hdrMode: null,
     hdrTimer: null,
+    hdrSeen: new Set(),
+    hdrPromptMonitor: null,
     decoder: null,
     waitingKey: true,
     ctx2d: null,
@@ -592,37 +599,90 @@
     };
   }
 
-  function connect(pin = "", token = "", clientName = "") {
+  function setLoginBusy(busy) {
+    const blocked = els.usePassword.checked && !browserAuth.secure;
+    els.authMode.disabled = busy;
+    els.connectBtn.disabled = busy || blocked;
+    els.pinInput.disabled = busy || els.usePassword.checked;
+    els.passwordInput.disabled = busy || !els.usePassword.checked || blocked;
+  }
+
+  async function connect({ pin = "", token = "", clientName = "", password = false } = {}) {
     // A pending local approval belongs to the existing connection.
-    if (state.ws && state.ws.readyState !== WebSocket.CLOSED) return;
+    if (els.connectBtn.disabled || (state.ws && state.ws.readyState !== WebSocket.CLOSED)) return;
     if (state.ctrlWs) {
       try { state.ctrlWs.close(); } catch (_) {}
       state.ctrlWs = null;
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/ws`;
+    setLoginBusy(true);
     setLoginStatus("正在连接电脑...");
-
-    const ws = new WebSocket(wsUrl);
+    let auth = { type: "auth", client_name: clientName, mode: state.mode, audio: state.audioWanted };
+    let proofKey = null;
+    let proofSent = false;
+    let ws;
+    try {
+      if (password) {
+        const pendingKey = browserAuth.passwordBase(els.passwordInput.value);
+        els.passwordInput.value = "";
+        proofKey = await pendingKey;
+        auth.proof_mode = "password";
+      } else {
+        els.pinInput.value = "";
+        Object.assign(auth, { pin, token });
+        const identity = await browserAuth.device();
+        if (identity) {
+          proofKey = identity.privateKey;
+          Object.assign(auth, { proof_mode: "device", public_key: identity.publicKey });
+        }
+      }
+      ws = new WebSocket(wsUrl);
+    } catch (_) {
+      els.passwordInput.value = "";
+      setLoginBusy(false);
+      setLoginStatus("无法建立连接，请检查浏览器版本和站点安全设置。", true);
+      return;
+    }
     ws.binaryType = "arraybuffer";
     state.ws = ws;
-    els.connectBtn.disabled = true;
 
     ws.onopen = () => {
       state.connected = true;
-      ws.send(JSON.stringify({
-        type: "auth",
-        pin,
-        token,
-        client_name: clientName || "",
-        mode: state.mode,
-        audio: state.audioWanted,
-      }));
+      ws.send(JSON.stringify(auth));
     };
 
     ws.onmessage = async (ev) => {
+      if (ws !== state.ws || ws.readyState !== WebSocket.OPEN) return;
       if (typeof ev.data === "string") {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "auth_challenge") {
+          // Sign only once and only for the socket and method chosen at login.
+          const request = auth;
+          auth = null;
+          try {
+            const signing = browserAuth.sign(proofKey, request?.proof_mode, msg);
+            proofKey = null;
+            const signature = await signing;
+            if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({ ...request, nonce: msg.nonce, signature }));
+            proofSent = true;
+          } catch (_) {
+            if (state.ws === ws && ws.readyState === WebSocket.OPEN) {
+              setLoginStatus("无法验证连接请求，请确认双方版本并使用支持 Ed25519 的浏览器。", true);
+              ws.close();
+            }
+          }
+          return;
+        }
+        if (msg.type === "auth_ok" || msg.type === "auth_fail" || msg.type === "auth_pending") {
+          auth = proofKey = null;
+          if (password && !proofSent && msg.type !== "auth_fail") {
+            setLoginStatus("被控电脑未完成密码验证，请检查服务端版本。", true);
+            ws.close();
+            return;
+          }
+        }
         await handleControlMessage(msg);
       } else {
         const bytes = new Uint8Array(ev.data);
@@ -640,14 +700,18 @@
     };
 
     ws.onclose = (ev) => {
+      auth = proofKey = null;
       if (ws !== state.ws) return;
-      els.connectBtn.disabled = false;
+      setLoginBusy(false);
       state.connected = false;
+      state.pairToken = "";
       if (state.ctrlWs) {
         try { state.ctrlWs.close(); } catch (_) {}
         state.ctrlWs = null;
       }
       clearInterval(state.pingTimer);
+      state.hdrSeen.clear();
+      els.hdrStatus.textContent = "";
       syncHdr(null);
       els.connDot.className = "dot err";
       els.miniStats.textContent = "已断开";
@@ -682,7 +746,7 @@
         state.authenticated = true;
         state.pairToken = msg.pair_token || "";
         if (msg.session_id) openControlChannel(msg.session_id);
-        if (els.pinInput.value) sessionStorage.setItem("pv_pin", els.pinInput.value);
+        setLoginStatus("");
         els.loginScreen.classList.add("hidden");
         els.stage.classList.remove("hidden");
         els.toolbarWrap.classList.remove("hidden");
@@ -693,6 +757,7 @@
         showToast("已连接！点击「声音」可开启电脑音频", 2800);
         break;
       case "video_init":
+        updateHdrRuntime(msg.runtime || {});
         if (state.mode === "webcodecs") {
           await configureWebCodecsVideo(msg.stream, msg.runtime);
         } else {
@@ -1005,6 +1070,7 @@
 
   document.addEventListener("pointerlockchange", () => {
     state.pointerLocked = Boolean(document.pointerLockElement);
+    renderHdrPrompt();
     els.btnPointerLock.classList.toggle("active", state.pointerLocked);
     els.lockBanner.classList.toggle("hidden", !state.pointerLocked);
     if (state.pointerLocked) {
@@ -1253,18 +1319,36 @@
   }
 
   // -------------------- UI Event Bindings --------------------
-  els.connectBtn.addEventListener("click", () => {
-    const pin = els.pinInput.value.trim();
-    if (!pin) {
-      setLoginStatus("请输入连接码 (PIN)", true);
+  function updateLoginMode() {
+    const password = els.usePassword.checked;
+    els.pinInput.value = els.passwordInput.value = "";
+    $("pin-field").hidden = password;
+    $("password-field").hidden = !password;
+    setLoginBusy(false);
+    if (password && !browserAuth.secure) {
+      setLoginStatus("连接密码需要安全环境，请使用受信任的 HTTPS 地址。", true);
       return;
     }
-    connect(pin, "");
+    setLoginStatus("");
+    (password ? els.passwordInput : els.pinInput).focus();
+  }
+
+  els.authMode.addEventListener("change", updateLoginMode);
+  els.connectBtn.addEventListener("click", () => {
+    const password = els.usePassword.checked;
+    const pin = password ? "" : els.pinInput.value.trim();
+    if (password ? !els.passwordInput.value : !pin) {
+      setLoginStatus(password ? "请输入连接密码" : "请输入连接码 (PIN)", true);
+      return;
+    }
+    connect({ pin, password });
   });
 
-  els.pinInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") els.connectBtn.click();
-  });
+  for (const field of [els.pinInput, els.passwordInput]) {
+    field.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) els.connectBtn.click();
+    });
+  }
 
   els.tbToggleHud.addEventListener("click", () => els.statsHud.classList.toggle("hidden"));
   els.btnPointerLock.addEventListener("click", togglePointerLock);
@@ -1394,10 +1478,43 @@
     }
   });
 
+  function renderHdrPrompt() {
+    const visible = state.authenticated && state.hdrMode === "off"
+      && state.hdrPromptMonitor !== null && !state.pointerLocked && !state.hdrTimer;
+    els.hdrPrompt.classList.toggle("hidden", !visible);
+  }
+
+  function updateHdrRuntime(runtime) {
+    const monitor = runtime.monitor?.index ?? state.serverVideo?.monitor_index ?? 0;
+    const path = runtime.backend === "hdr_gpu" ? "GPU" : runtime.backend === "hdr_software" ? "CPU" : "";
+    let source = typeof runtime.hdr_detected === "boolean" ? "未检测到 HDR" : "未提供 HDR 检测结果";
+    if (runtime.hdr_detected === true) {
+      source = "检测到 HDR";
+      const white = runtime.hdr_white_nits;
+      if (Number.isFinite(white) && white > 0 && white < 10000) source += ` · SDR 参考白 ${Math.round(white)} 尼特`;
+    }
+    const actual = path ? `${path} 正在将 HDR 转为 SDR`
+      : runtime.hdr_fallback ? "转换失败，已恢复普通画面" : "未转换";
+    els.hdrStatus.textContent = source + " · " + actual;
+
+    if (path || runtime.hdr_fallback || state.hdrMode === "sdr" || state.hdrMode === "software") {
+      state.hdrSeen.add(monitor);
+      state.hdrPromptMonitor = null;
+    } else if (runtime.hdr_detected !== true || state.hdrMode !== "off") {
+      state.hdrPromptMonitor = null;
+    } else if (state.hdrPromptMonitor !== monitor) {
+      state.hdrPromptMonitor = state.hdrSeen.has(monitor) ? null : monitor;
+      state.hdrSeen.add(monitor);
+    }
+    renderHdrPrompt();
+  }
+
   function syncHdr(mode) {
     clearTimeout(state.hdrTimer);
     state.hdrTimer = null;
     state.hdrMode = ["off", "sdr", "software"].includes(mode) ? mode : null;
+    if (state.hdrMode !== "off") state.hdrPromptMonitor = null;
+    renderHdrPrompt();
     els.btnHdr.disabled = els.btnHdrCpu.disabled = !state.hdrMode;
     els.btnHdr.textContent = mode === "sdr" || mode === "software" ? "关闭 HDR → SDR" : "开启 HDR → SDR";
     els.btnHdrCpu.textContent = mode === "software" ? "改用 GPU 转换" : "CPU 兼容转换";
@@ -1408,6 +1525,9 @@
 
   function toggleHdr(compatibility) {
     if (!state.authenticated || !state.hdrMode || state.hdrTimer) return;
+    state.hdrSeen.add(state.serverVideo?.monitor_index ?? 0);
+    state.hdrPromptMonitor = null;
+    renderHdrPrompt();
     const target = compatibility
       ? (state.hdrMode === "software" ? "sdr" : "software")
       : (state.hdrMode === "off" ? "sdr" : "off");
@@ -1422,6 +1542,13 @@
 
   els.btnHdr.addEventListener("click", () => toggleHdr(false));
   els.btnHdrCpu.addEventListener("click", () => toggleHdr(true));
+  $("hdr-enable").addEventListener("click", () => {
+    if (state.hdrPromptMonitor !== null && state.hdrMode === "off") toggleHdr(false);
+  });
+  $("hdr-dismiss").addEventListener("click", () => {
+    state.hdrPromptMonitor = null;
+    renderHdrPrompt();
+  });
 
   function readVideoForm() {
     const [w, h] = (els.selRes.value || "0x0").split("x").map(Number);
@@ -1517,21 +1644,19 @@
   window.addEventListener("touchstart", bumpToolbarVisibility);
 
   // Auto-pair from QR URL query (?pair=...) or Desktop EXE URL hash (#pin=...&name=...)
-  const params = new URLSearchParams(location.search);
-  const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
-  const urlPair = params.get("pair");
-  const hashPin = hashParams.get("pin");
-  const hashName = hashParams.get("name") || "";
-  if (hashPin) {
-    history.replaceState(null, "", "/");
-    els.pinInput.value = hashPin;
-    connect(hashPin, "", hashName);
-  } else if (urlPair) {
-    history.replaceState(null, "", "/");
-    connect("", urlPair, hashName);
-  } else {
-    const saved = sessionStorage.getItem("pv_pin");
-    if (saved) els.pinInput.value = saved;
-    els.pinInput.focus();
+  function initializeLogin() {
+    try { sessionStorage.removeItem("pv_pin"); } catch (_) {} // Clear older clients' cached PIN.
+    const params = new URLSearchParams(location.search);
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const pin = hash.get("pin") || "";
+    const token = pin ? "" : params.get("pair") || "";
+    if (pin || token) {
+      history.replaceState(null, "", "/");
+      document.querySelector('#auth-mode input[value="pin"]').checked = true;
+      connect({ pin, token, clientName: hash.get("name") || "" });
+    } else {
+      updateLoginMode();
+    }
   }
+  initializeLogin();
 })();

@@ -17,6 +17,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable
 
+import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
 from easytier_mgr import find_easytier_binaries
 from lan_discovery import discover_host_on_lan
@@ -27,6 +28,34 @@ from tls_cert import get_der_spki_pin
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 
 log = logging.getLogger("pureview.client_tunnel")
+
+
+def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str) -> subprocess.Popen:
+    """Give only the viewer a read handle. Windowed PyInstaller apps have no sys.stdin."""
+    payload = json.dumps({
+        "auth_code": auth_code, "password_mode": password_mode, "device_id": device_id,
+    }, ensure_ascii=False).encode("utf-8")
+    # Keep the entire message below the default pipe capacity, even before spawn.
+    if len(payload) > 2048:
+        raise ValueError("连接凭据过长")
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader:
+        with os.fdopen(write_fd, "wb") as writer:
+            writer.write(payload)
+        if os.name == "nt":
+            import msvcrt
+            handle = msvcrt.get_osfhandle(reader.fileno())
+            info = subprocess.STARTUPINFO()
+            info.lpAttributeList = {"handle_list": [handle]}
+            os.set_handle_inheritable(handle, True)
+            kwargs = {"startupinfo": info}
+        else:
+            handle = reader.fileno()
+            kwargs = {"pass_fds": (handle,)}
+        return subprocess.Popen(
+            [*cmd, "--auth-pipe", str(handle)], close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs,
+        )
 
 
 def _find_free_port(start: int, count: int = 80, udp: bool = False) -> int:
@@ -118,10 +147,12 @@ class EasyTierClientTunnel:
         enable_kcp: bool = False,
         latency_first: bool = True,
         on_status: Callable[[str, str], None] | None = None,
+        password_mode: bool = False,
     ) -> None:
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
-        self.auth_code = str(auth_code or "").strip()
+        self.password_mode = password_mode
+        self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
         self.remote_ip = remote_ip
         self.remote_port = remote_port
@@ -206,7 +237,6 @@ class EasyTierClientTunnel:
         base_args = [
             "--host", self.connect_host,
             "--port", str(self.local_udp_port),
-            "--pin", self.auth_code,
             "--name", socket.gethostname(),
             "--label", label,
         ]
@@ -217,21 +247,22 @@ class EasyTierClientTunnel:
         else:
             cmd = [sys.executable, str(RESOURCE_DIR / "native_viewer.py")] + base_args
 
-        self._viewer_proc = subprocess.Popen(
-            cmd,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        expected_id = "" if _parse_direct_address(self.raw_target, self.remote_port) else self.device_id
+        try:
+            self._viewer_proc = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id)
+        except (OSError, ValueError):
+            self._emit("error", "无法启动原生窗口或传递连接凭据，请重新连接。")
+            return False
         return True
 
     def open_browser_window(self) -> bool:
         """Optional fallback: open the web client in default browser."""
-        if not self.local_tcp_port:
+        if self.password_mode or not self.local_tcp_port:
             return False
         scheme = "https" if self.use_tls else "http"
         host_fmt = f"[{self.connect_host}]" if ":" in self.connect_host else self.connect_host
-        pin_enc = urllib.parse.quote(self.auth_code)
         host_name = urllib.parse.quote(socket.gethostname())
-        webbrowser.open(f"{scheme}://{host_fmt}:{self.local_tcp_port}/#pin={pin_enc}&name={host_name}")
+        webbrowser.open(f"{scheme}://{host_fmt}:{self.local_tcp_port}/#name={host_name}")
         return True
 
     def _query_cli_json(self, subcmd: str):
@@ -333,7 +364,15 @@ class EasyTierClientTunnel:
             self._emit("error", "未找到内置 EasyTier 核心文件")
             return
 
-        net_name, net_secret = derive_easytier_credentials(self.device_id, self.auth_code)
+        if self.password_mode:
+            try:
+                mesh_pin = access_keys.password_pin(access_keys.password_key(self.auth_code, self.device_id))
+            except ValueError:
+                self._emit("error", "无效的连接密码或设备码。")
+                return
+        else:
+            mesh_pin = self.auth_code
+        net_name, net_secret = derive_easytier_credentials(self.device_id, mesh_pin)
         self.connect_host = "127.0.0.1"
         self.local_tcp_port = _find_free_port(18443, udp=False)
         self.local_udp_port = _find_free_port(18444, udp=True)

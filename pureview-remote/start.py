@@ -33,7 +33,7 @@ def _enable_windows_ansi() -> None:
 _console_prompt = asyncio.Lock()
 
 
-async def _approve_in_console(client_name: str, remote_ip: str) -> bool:
+async def _approve_in_console(client_name: str, remote_ip: str, public_key: str = "") -> bool:
     """Poll the Windows console without blocking streaming or leaving a stale input thread."""
     if os.name != "nt" or not sys.stdin or not sys.stdin.isatty() or _console_prompt.locked():
         return False
@@ -73,7 +73,9 @@ def _print_banner(server: PureViewServer) -> None:
     print(f"  默认画质 : 原生分辨率 · {cfg.video.fps} FPS · {cfg.video.bitrate_mbps} Mbps · {cfg.video.codec.upper()} ({cfg.video.chroma})")
     print(f"  传输加密 : {'HTTPS + WSS (TLS)' if cfg.use_tls else 'HTTP + WS (纯内网调试)'}")
     print("-" * 68)
-    print("  访问方式  " + ("无人值守（仍需凭据）" if cfg.unattended_active else "凭据校验后需在本机按 Y 确认"))
+    mode = ("密码无人值守" if cfg.password_active else
+            "随机码无人值守" if cfg.unattended_active else "新设备需在本机按 Y 确认")
+    print(f"  访问方式  {mode}，长期授权设备 {len(cfg.trusted_devices)} 台")
     print(f"  本机设备码 {cfg.device_id}    连接码 (PIN) {cfg.pin}")
     print("-" * 68)
 
@@ -137,6 +139,8 @@ async def _run_server(args: argparse.Namespace) -> None:
         # Changing the host identity requires a new local opt-in from the GUI.
         cfg.require_approval = True
         cfg.unattended_enabled = False
+        cfg.password_public_key = ""
+        cfg.trusted_devices = []
         cfg.token_secret = secrets.token_hex(32)
     if args.reset_pin:
         cfg.pin = f"{secrets.randbelow(900000) + 100000}"
