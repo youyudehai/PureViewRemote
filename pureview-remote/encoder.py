@@ -17,6 +17,7 @@ from mp4_parser import MediaSample, StreamInitInfo, parse_init_segment, parse_mo
 from paths import get_ffmpeg_exe, get_hdr_helper
 
 log = logging.getLogger("pureview.encoder")
+_HDR_STARTUP_TIMEOUT = 8.0
 
 OnInitCallback = Callable[[StreamInitInfo, dict], Awaitable[None]]
 OnFrameCallback = Callable[[MediaSample, int], Awaitable[None]]
@@ -351,9 +352,16 @@ class VideoEncoderPipeline:
                 moov_raw: bytes | None = None
                 pending_moof: bytes | None = None
                 init_sent = False
+                # A stuck driver must not leave the user waiting on a blank screen.
+                hdr_deadline = (asyncio.get_running_loop().time() + _HDR_STARTUP_TIMEOUT
+                                if backend.startswith("hdr_") else None)
 
                 while not self._stop_event.is_set():
-                    box = await read_mp4_box(proc.stdout)
+                    if not got_frame and hdr_deadline is not None:
+                        async with asyncio.timeout_at(hdr_deadline):
+                            box = await read_mp4_box(proc.stdout)
+                    else:
+                        box = await read_mp4_box(proc.stdout)
                     if box is None:
                         break
                     btype, raw = box

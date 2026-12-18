@@ -104,6 +104,7 @@
     videoHeight: 1080,
     videoCodecLabel: "-",
     videoFormSnapshot: null,
+    serverVideo: null,
     hdrMode: null,
     hdrTimer: null,
     decoder: null,
@@ -706,16 +707,19 @@
         if (state.audioWanted) await setupAudioDecoderIfNeeded();
         break;
       case "config_updated":
+        if (msg.audio_config) syncAudioConfigUI(msg.audio_config);
         if (msg.video_config) {
           // HDR is independent of the main form. Its acknowledgement or capture
           // fallback must not reset edits the user hasn't applied yet.
-          if (state.hdrTimer || state.hdrMode !== (msg.video_config.hdr_mode ?? null)) {
-            syncHdr(msg.video_config.hdr_mode);
+          const vc = msg.video_config;
+          if (state.serverVideo && Object.keys(state.videoFormSnapshot).every(
+            key => !(key in vc) || vc[key] === state.serverVideo[key]
+          )) {
+            syncHdr(vc.hdr_mode);
             break;
           }
-          syncVideoConfigUI(msg.video_config);
+          syncVideoConfigUI(vc);
         }
-        if (msg.audio_config) syncAudioConfigUI(msg.audio_config);
         showToast("画质/音频配置已热更新");
         break;
       case "state":
@@ -789,6 +793,7 @@
     els.selChroma.value = vc.chroma || "420";
     syncHdr(vc.hdr_mode);
     els.selPreset.value = vc.preset || "ull";
+    state.serverVideo = vc;
     state.videoFormSnapshot = readVideoForm();
   }
 

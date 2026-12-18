@@ -120,6 +120,13 @@ class HdrPipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(p._proc)
 
     async def test_hdr_failure_restores_default_without_trying_software(self):
+        await self._verify_fallback("raise SystemExit(1)")
+
+    async def test_hung_driver_times_out_and_releases_capture(self):
+        with patch.object(encoder, "_HDR_STARTUP_TIMEOUT", 0.25), self.assertLogs(encoder.log, "ERROR"):
+            await self._verify_fallback("import time; time.sleep(30)")
+
+    async def _verify_fallback(self, failure):
         p = pipeline(hdr_mode="sdr", fps=30, width=320, height=240)
         p.get_monitor = lambda: MON
         p._select_encoder = lambda: ("libx264", "x264")
@@ -131,11 +138,11 @@ class HdrPipeTests(unittest.IsolatedAsyncioTestCase):
         def build(backend, name, monitor):
             tried.append(backend)
             if backend.startswith("hdr_"):
-                return [sys.executable, "-c", "raise SystemExit(1)"]
+                return [sys.executable, "-c", failure]
             return actual("testsrc", name, monitor)
 
         p._build_command = build
-        p._capture_command = lambda *args: [sys.executable, "-c", "pass"]
+        p._capture_command = lambda *args: [sys.executable, "-c", "import time; time.sleep(30)"]
         p.on_frame = AsyncMock(side_effect=lambda *_: first.set())
         with patch.object(encoder, "get_hdr_helper", return_value=Path(__file__)):
             try:
@@ -144,5 +151,6 @@ class HdrPipeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tried, ["hdr_gpu", "ddagrab"])
                 self.assertTrue(p.on_init.await_args.args[1]["hdr_fallback"])
                 self.assertEqual(p.config.hdr_mode, "off")
+                self.assertIsNone(p._capture_proc)
             finally:
                 await p.stop()

@@ -52,7 +52,6 @@ def get_ffmpeg_exe() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-
 def get_hdr_helper() -> Path:
     """The source build is optional. The Windows single-file release always includes it."""
     if is_frozen():

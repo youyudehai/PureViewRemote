@@ -1,4 +1,4 @@
-"""FFmpeg-only scRGB to SDR fallback for systems without the GPU mapper."""
+"""Optional FFmpeg-only scRGB to SDR conversion for systems without the GPU mapper."""
 
 from __future__ import annotations
 
