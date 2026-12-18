@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '留空仅测试打包，填写未发布的版本号（如 v1.5 或 v1.5.1）从 main 发布正式版'
+        description: '留空仅测试打包，填写未发布的版本号（如 v1.6 或 v1.5.2）从 main 发布正式版'
         type: string
         required: false
   push:
@@ -74,7 +74,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -207,6 +207,17 @@ jobs:
           - 关闭远控画面自动断开并重置主界面。关闭主窗口仍收至系统托盘。
           - 保留 P2P 优先。同跳数中继按 EasyTier 测得的累计延迟选路。两端可在「节点设置」勾选上海电信试用节点，或添加相同的可信中继。该公共节点没有带宽保证，默认不启用。持续传输平稳时尝试分档恢复画质。
           - 两端请从托盘退出旧版后再替换。保留连接密码设置和长期授权。
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.5.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本版更新
+
+          - 在「节点设置」点「节点测速」，分别查看本机到每个 TCP 或 UDP 入口的往返延迟及 EasyTier 心跳丢包率。可以勾选上海电信先测再保存。
+          - 优先读取当前会话和本机服务的统计。尚未连接的入口只在手动测速时建立临时连接，无需保存、重启或中断远控。没有有效样本时显示「—」。
+          - 远程窗口标题栏随实际出站路由显示「中继（上海电信 225284.xyz:11010）」「中继（默认 183.230.36.171:11010）」或自定义地址。直连时清除旧中继名，无法核实节点时不猜测。
+          - 使用 v1.5 的两端可只更新控制端。要让上海节点参与选路，请在两端勾选并保存后重新连接。单端测速不代表完整远控 RTT，公共节点未承诺带宽。
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

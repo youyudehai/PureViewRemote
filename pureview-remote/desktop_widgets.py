@@ -159,6 +159,11 @@ def _symbol(name, size, color):
             line(2, y, x - 3, y)
             line(x + 3, y, 22, y)
             d.ellipse((4 * x - 10, 4 * y - 10, 4 * x + 10, 4 * y + 10), outline=color, width=6)
+    elif name == "speed":
+        d.arc((6, 11, 90, 95), 146, 394, fill=color, width=7)
+        line(4, 19, 20, 19)
+        line(11, 15, 17, 9)
+        d.ellipse((36, 51, 52, 67), fill=color)
     elif name == "history":
         d.arc((9, 10, 87, 88), 218, 535, fill=color, width=7)
         line(2, 3, 2, 10, 8, 10)

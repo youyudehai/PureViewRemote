@@ -24,7 +24,8 @@ import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
 from easytier_mgr import _inspect_core_flags, find_easytier_binaries, mesh_listener
 from lan_discovery import discover_host_on_lan
-from link_route import UNKNOWN_ROUTE, active_relay_label, has_multiple_relays, inspect_peers
+from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
+from node_metrics import NodeMetric, measurements, relay_caption
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
 from pairing import derive_easytier_credentials, format_device_id, normalize_device_id
 from paths import RESOURCE_DIR, is_frozen
@@ -180,6 +181,7 @@ class EasyTierClientTunnel:
         self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
         self._active_nodes: list[str] = []
+        self._node_aliases: dict[str, str] = {}
         self._relay_label = ""
         self._next_label_check = 0.0
         self.remote_ip = remote_ip
@@ -381,6 +383,16 @@ class EasyTierClientTunnel:
             pass
         return None
 
+    def node_metrics(self) -> dict[str, NodeMetric]:
+        """Called by the diagnostics worker. Never block playback on an extra query."""
+        proc = self._proc
+        if not self.connected or not proc or proc.poll() is not None or self._stop_evt.is_set():
+            return {}
+        rows = self._query_cli_json("peer", timeout=1.2, verbose=True)
+        if proc is not self._proc or self._stop_evt.is_set():
+            return {}
+        return measurements(rows, self._node_aliases)
+
     def _run(self, auto_open_window: bool) -> None:
         # Path 0: Direct IP / Domain input (e.g. 192.168.1.5)
         direct = _parse_direct_address(self.raw_target, self.remote_port)
@@ -454,15 +466,16 @@ class EasyTierClientTunnel:
         if direct or not found or summary == UNKNOWN_ROUTE:
             self._relay_label = ""
             self._next_label_check = 0.0
-        elif self.connected and not check_connector and has_multiple_relays(self._active_nodes):
+        elif self.connected and not check_connector and self._active_nodes:
             # The normal peer table's latency-first estimate may be for a
             # different route. Identify the actual shortest-hop next hop,
             # only after launch. Never postpone a working initial connection.
             now = time.monotonic()
             if now >= self._next_label_check and deadline - now >= 0.1 and not self._stop_evt.is_set():
                 rows = self._query_cli_json("peer", timeout=min(0.6, deadline-now), verbose=True)
-                self._relay_label = active_relay_label(rows, self.remote_ip, self._active_nodes)
-                self._next_label_check = now + 7.0
+                actual = active_relay_label(rows, self.remote_ip, self._active_nodes)
+                self._relay_label = relay_caption(actual, self._node_aliases)
+                self._next_label_check = now + (5.0 if self._relay_label else 2.0)
             pieces = [p for p in summary.split(" · ") if not p.startswith("预估 ")]
             if self._relay_label:
                 pieces.insert(1, self._relay_label)
@@ -537,6 +550,8 @@ class EasyTierClientTunnel:
                 self._emit("connecting", "首轮未连通，改用已配置的 TCP 节点重试，仍优先直连…")
             deadline = start + MESH_TIMEOUT * (index + 1) / len(profiles)
             local_ip = _client_ip(self.remote_ip, local_ip)
+            self._node_aliases = {original: actual for original, actual in zip(self.peers, peers)
+                                  if actual in nodes}
             try:
                 self._start_mesh(core, name, secret, local_ip, phys_ip, proxy, nodes, bool(index), supported)
             except OSError:
@@ -605,7 +620,8 @@ class EasyTierClientTunnel:
         if auto_open and not self.open_window():
             return
         pending = ""
-        next_route_check = time.monotonic() + 2.5
+        next_route_check = time.monotonic() + (0.25 if mode == "relay" else 2.5)
+        published = True
         while self._viewer_active():
             if self._proc.poll() is not None:
                 self.connected = False
@@ -621,18 +637,28 @@ class EasyTierClientTunnel:
             next_route_check = time.monotonic() + 2.5
             candidate = self._route_mode(direct, summary) if found else ""
             if not candidate or self._stop_evt.is_set():
+                # Clear the last node on a failed snapshot. Preserve the video
+                # profile until a route change is confirmed by two samples.
+                if published:
+                    self._channel.publish("")
+                    published = False
                 pending = ""
                 continue
             # Require consecutive samples before changing the shared video profile.
             if candidate != self._mode and self._mode and pending != candidate:
+                self._channel.publish("")
+                published = False
                 pending = candidate
                 continue
             pending = ""
             if candidate != self._mode or summary != self.link_summary:
                 self._set_route(candidate, summary)
+            elif not published:
+                self._channel.publish(candidate, self._relay_label if candidate == "relay" else "")
+            published = True
 
     def _set_route(self, mode: str, summary: str) -> None:
         self._mode, self.link_summary = mode, summary
-        self._channel.publish(mode)
+        self._channel.publish(mode, self._relay_label if mode == "relay" else "")
         self.connected = True
         self._emit("connected", f"通道就绪 · {format_device_id(self.device_id)} · {summary}")

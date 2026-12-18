@@ -22,6 +22,7 @@ from access_keys import fingerprint, password_key, password_pin, public_key_hex,
 from client_tunnel import EasyTierClientTunnel
 from config import CONFIG_PATH, DEFAULT_EASYTIER_PEERS, SHANGHAI_RELAY, AppConfig
 from link_route import has_multiple_relays
+from node_diagnostics import NodeDiagnostics
 from desktop_widgets import (Action, Surface, icon, scale, HERO, BG, CARD, SOFT as CARD_ALT,
                              LINE as BORDER, FIELD as INPUT_BG, INK as TEXT, SECONDARY as MUTED, BLUE as ACCENT, PRIMARY)
 from monitors import detect_gpu_info, enable_dpi_awareness, list_monitors
@@ -312,7 +313,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.5")
+        self.root.title("PureView Remote v1.5.1")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -465,6 +466,7 @@ class PureViewGUI:
         self._pending_history = None
         self._saved_selection = None
         self._history_jobs = set()
+        self._diagnostics = None
         self._recent_page = 0
         header = tk.Frame(self.root, bg=BG)
         header.pack(fill="x", padx=p(26), pady=(p(18), p(16)))
@@ -478,7 +480,7 @@ class PureViewGUI:
             icon(header, "screen", size=32).pack(side="left", padx=(0, p(9)))
         self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
         self._caption(header, " Remote", size=16, fg="#b4c0de").pack(side="left")
-        self._caption(header, "v1.5", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
+        self._caption(header, "v1.5.1", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=34).pack(side="right")
         self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=34)
         self.btn_theme.pack(side="right", padx=p(9))
@@ -1467,7 +1469,7 @@ class PureViewGUI:
         self._section(body, "tune", "节点与线路")
         self._caption(
             body,
-            "两端请设置相同的节点。优先使用局域网或 P2P 直连。",
+            "两端请设置相同的节点。测速会联系列表中和已勾选的节点，无需保存。",
         ).pack(anchor="w", pady=(p(8), p(12)))
         dual_stack = tk.BooleanVar(value=current.dual_stack)
         shanghai = tk.BooleanVar(value=current.shanghai_relay)
@@ -1535,8 +1537,21 @@ class PureViewGUI:
                 )
             )
 
+        def selected():
+            return list(dict.fromkeys(addresses() + ([SHANGHAI_RELAY] if shanghai.get() else [])))
+
+        def test_nodes():
+            nodes = selected()
+            if not nodes:
+                messagebox.showwarning("节点为空", "请先填写节点地址或勾选上海电信。", parent=dlg)
+                return
+            if self._diagnostics and self._diagnostics.window.winfo_exists():
+                self._diagnostics.window.lift()
+                return
+            self._diagnostics = NodeDiagnostics(self, dlg, nodes)
+
         def show_count(*_):
-            nodes = addresses() + ([SHANGHAI_RELAY] if shanghai.get() else [])
+            nodes = selected()
             text = (
                 "多节点选路已就绪，同跳数中继优先走总延迟较低的线路"
                 if has_multiple_relays(nodes)
@@ -1587,6 +1602,9 @@ class PureViewGUI:
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(p(17), 0))
         self._action(buttons, "恢复默认节点", reset, pixels=36).pack(side="left")
+        self._action(buttons, "节点测速", test_nodes, symbol="speed", pixels=36, fg=ACCENT, bold=True).pack(
+            side="left", padx=p(10)
+        )
         self._action(
             buttons,
             "保存并生效",
@@ -1632,6 +1650,8 @@ class PureViewGUI:
         if self._exiting:
             return
         self._exiting = True
+        if getattr(self, "_diagnostics", None):
+            self._diagnostics.stop.set()
         self.tray.stop()
         self.root.protocol("WM_DELETE_WINDOW", lambda: None)
         self.root.withdraw()

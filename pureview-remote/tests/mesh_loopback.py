@@ -8,6 +8,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -15,7 +16,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Timer
 import time
 from uuid import uuid4
 
@@ -24,6 +25,8 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
+from node_metrics import measurements
+from relay_probe import probe_missing
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK
 
 BIN = ROOT / "bin" / "easytier"
@@ -279,6 +282,75 @@ def _wait_for_choice(work, nodes, jobs, client_rpc, host_rpc, client_ip, expecte
     raise RuntimeError(f"Expected two-hop routes via {expected}, last next hops and costs: {last}, edges: {edges}")
 
 
+def _metric_schema(pairs, urls):
+    """Report field names and our test URLs only. Verbose CLI data includes keys."""
+    if not isinstance(pairs, list):
+        return type(pairs).__name__
+    details = []
+    for pair in pairs:
+        peer = pair.get("peer") if isinstance(pair, dict) else None
+        if not isinstance(peer, dict) or not isinstance(peer.get("conns"), list):
+            continue
+        for conn in peer["conns"]:
+            if not isinstance(conn, dict):
+                continue
+            endpoints = []
+            tunnel = conn.get("tunnel")
+            for field in ("remote_addr", "resolved_remote_addr"):
+                value = tunnel.get(field) if isinstance(tunnel, dict) else None
+                url = value.get("url") if isinstance(value, dict) else value
+                if isinstance(url, str) and url.rstrip("/") in urls:
+                    endpoints.append(url)
+            stats = conn.get("stats")
+            keys = sorted(stats) if isinstance(stats, dict) else type(stats).__name__
+            details.append((endpoints, keys, "loss_rate" in conn))
+    return f"(matched URLs, stats keys, has loss_rate)={details}"
+
+
+def _check_metrics(samples, urls, pairs=None):
+    for url in urls:
+        metric = samples.get(url)
+        latency = getattr(metric, "latency_ms", None)
+        loss = getattr(metric, "loss_pct", None)
+        if not (type(latency) in (int, float) and math.isfinite(latency) and latency > 0
+                and type(loss) in (int, float) and 0 <= loss <= 100):
+            detail = f", CLI schema: {_metric_schema(pairs, urls)}" if pairs is not None else ""
+            raise RuntimeError(f"Expected positive RTT and 0–100% loss at {url}, "
+                               f"got {latency} ms, {loss}%{detail}")
+
+
+def _standalone_probe(work):
+    """Test the production probe against two temporary loopback-only shared nodes."""
+    work.mkdir()
+    with ExitStack() as stack:
+        *ports, tcp = _ports(socket.SOCK_STREAM, 3)
+        udp = next(port for port in _ports(socket.SOCK_DGRAM, 2) if port != tcp)
+        urls = [f"tcp://{LOCAL}:{tcp}", f"udp://{LOCAL}:{udp}"]
+        for index, (rpc, url) in enumerate(zip(ports, urls)):
+            # The probe creates its own random network. Leave the relay whitelist unset.
+            stack.enter_context(_node(
+                work / f"probe-{index}", "pv-shared-" + secrets.token_hex(8), secrets.token_hex(32),
+                f"10.127.{index}.1", rpc, ["-l", url], private=False,
+            ))
+        deadline = time.monotonic() + 8
+        for rpc in ports:
+            while _snapshot(work, rpc, "peer") is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Probe fixture RPC did not start on {LOCAL}:{rpc}")
+                time.sleep(0.2)
+        stop = Event()
+        watchdog = Timer(15, stop.set)
+        watchdog.start()
+        try:
+            samples = probe_missing(urls, stop)
+        finally:
+            watchdog.cancel()
+        if stop.is_set():
+            raise RuntimeError("Standalone relay probe exceeded 15 seconds")
+        _check_metrics(samples, urls)
+        print("EasyTier loopback: standalone probe returned RTT and loss for both relays")
+
+
 def _competing_relays(work):
     work.mkdir()
     with ExitStack() as stack:
@@ -328,7 +400,17 @@ def _competing_relays(work):
                     break
                 time.sleep(0.35)
             else:
-                raise RuntimeError(f"Verbose peer data did not identify the {expected} relay")
+                raise RuntimeError(f"Verbose peer data did not identify the {expected} relay. "
+                                   f"CLI schema: {_metric_schema(pairs, connectors.values())}")
+            if expected == "fast":
+                aliases = {url: url for url in connectors.values()}
+                samples = measurements(pairs, aliases)
+                _check_metrics(samples, aliases, pairs)
+                fast_ms = samples[connectors["fast"]].latency_ms
+                slow_ms = samples[connectors["slow"]].latency_ms
+                if not (fast_ms < slow_ms and 60 <= slow_ms < 2000):
+                    raise RuntimeError(f"Expected added delay on slow link, got fast={fast_ms} ms, slow={slow_ms} ms")
+                print(f"EasyTier loopback: measured fast={fast_ms:.2f} ms, slow={slow_ms:.2f} ms")
             _check_payloads(service, probe, counts[expected])
             print(f"EasyTier loopback: two-hop route and bidirectional UDP verified via {expected} relay")
 
@@ -350,6 +432,7 @@ def main():
         _round_trip(work / "relay", relayed=True)
         print("EasyTier v2.6.4 loopback: private endpoints, shared relay(2) and forwarded UDP HELLO verified")
         _competing_relays(work / "competing")
+        _standalone_probe(work / "probe")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from build_exe import DIST_DIR, build_single_exe
 
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
-USAGE = """PureView Remote v1.5 · Windows 64 位
+USAGE = """PureView Remote v1.5.1 · Windows 64 位
 
 1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
    替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。
@@ -25,6 +25,7 @@ USAGE = """PureView Remote v1.5 · Windows 64 位
 7. 仅在私人电脑上使用「记住密码」。成功后，点最近连接的「连接」即可重连。
    密码由当前 Windows 用户的 DPAPI 加密。点垃圾桶可移除记录和凭据。
 8. 关闭远程画面会断开连接。右上角可切换明暗模式，F8 设置面板跟随本机主题。
+9. 点击「节点设置 → 节点测速」查看各入口的 RTT 和心跳丢包率。实际出站中继见远控标题栏。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

@@ -33,6 +33,7 @@ from PIL import Image, ImageDraw, ImageFont
 from sdl2.surface import SDL_YUV_CONVERSION_BT709
 
 from monitors import enable_dpi_awareness
+from route_channel import RouteReader
 from udp_proto import (
     C_AUTH,
     C_CTRL,
@@ -205,7 +206,10 @@ def _render_status_splash_bgra(status_text: str, link_label: str, w: int = 1280,
     draw.text((cx, cy - 86), "PureView Remote · 2K/4K 原画独立窗口", fill=(241, 245, 249, 255), font=f_title, anchor="mm")
     draw.text((cx, cy - 22), status_text or "正在连接目标电脑...", fill=(56, 189, 248, 255), font=f_sub, anchor="mm")
     if link_label:
-        draw.text((cx, cy + 28), f"目标设备：{link_label}  （原生 Direct3D11 + UDP 零缓冲直出）", fill=(148, 163, 184, 255), font=f_hint, anchor="mm")
+        target = f"目标设备：{link_label}"
+        if draw.textlength(target, font=f_hint) > 700:
+            target = target[:30] + "…" + target[-10:]
+        draw.text((cx, cy + 28), target, fill=(148, 163, 184, 255), font=f_hint, anchor="mm")
     draw.text((cx, cy + 92), "快捷键：F8 实时调画质(免重连)   |   F11 全屏   |   Ctrl+Shift+L 锁FPS鼠标", fill=(100, 116, 139, 255), font=f_hint, anchor="mm")
     return img.tobytes("raw", "BGRA")
 
@@ -239,6 +243,7 @@ class NativeRemoteViewer:
         self._controller_key = controller_key if self.pin else None
         self.client_name = client_name or socket.gethostname()
         self.link_label = link_label
+        self._link_target = link_label.partition("·")[0] or self.host
         self.is_relay = bool(is_relay)
         self._read_route: Callable[[], str] | None = None
         self._session_pipe = None
@@ -505,15 +510,22 @@ class NativeRemoteViewer:
         if self._read_route is None:
             return
         try:
-            route = self._read_route()
+            if isinstance(self._read_route, RouteReader):
+                route, relay = self._read_route.snapshot()
+            else:
+                route, relay = self._read_route(), ""
         except (OSError, ValueError, BufferError):
             self._read_route = None
-            return
+            route, relay = "", ""
+        # A relay handoff changes the title only. Keep the last confirmed video
+        # policy while the launcher cannot identify the current path.
+        path = {"direct": "P2P直连", "relay": "中继"}.get(route, "路径待确认")
+        if route == "relay" and relay:
+            path += f"（{relay}）"
+        self.link_label = f"{self._link_target}·{path}"
         if route in ("direct", "relay") and route != self._route:
             self._route = route
             self.is_relay = route == "relay"
-            name = self.link_label.rpartition("·")[0] or self.link_label or self.host
-            self.link_label = name + ("·中继" if self.is_relay else "·P2P直连")
             self._rtt_baseline_ms = self._high_rtt_streak = 0
             with self._frame_lock:
                 self._rtt_samples.clear()
@@ -1404,6 +1416,8 @@ class NativeRemoteViewer:
         default_yuv = current_yuv = sdl2.SDL_GetYUVConversionMode()
 
         try:
+            if isinstance(self._read_route, RouteReader):
+                self._poll_route(time.monotonic())
             init_title = f"PureView Remote 原画 | 正在连接 {self.link_label or self.host} ...  [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
             flags = sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE | sdl2.SDL_WINDOW_ALLOW_HIGHDPI
             window = sdl2.SDL_CreateWindow(
@@ -1438,6 +1452,7 @@ class NativeRemoteViewer:
             local_keys: set[int] = set()
             dst_rect = sdl2.SDL_Rect(0, 0, 1440, 860)
             last_title_ts = 0.0
+            last_title_label = None
             next_launcher_check = 0.0
             last_present_ts = 0.0
             has_video = False
@@ -1742,7 +1757,8 @@ class NativeRemoteViewer:
                     next_launcher_check = now_t + 0.1
                     if self._launcher_requested_stop():
                         break
-                if (now_t - last_title_ts) >= 0.8:
+                refresh_stats = now_t - last_title_ts >= 0.8
+                if refresh_stats:
                     dt = now_t - self._last_stat_ts
                     if dt >= 0.8:
                         self.render_fps = int(round(self._frames_decoded_win / dt))
@@ -1751,17 +1767,19 @@ class NativeRemoteViewer:
                         self._bytes_recv_win = 0
                         self._last_stat_ts = now_t
                     last_title_ts = now_t
+                if refresh_stats or self.link_label != last_title_label:
+                    last_title_label = self.link_label
+                    mode_tag = f" · {last_title_label}" if last_title_label else ""
                     if self.authenticated:
                         lock_tag = " [🎮鼠标已锁定]" if self.pointer_locked else ""
                         mute_tag = "" if self.audio_enabled else " [🔇静音]"
-                        mode_tag = f" · {self.link_label}" if self.link_label else ""
                         title = (
                             f"PureView 原画{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
                             f"网络 RTT {self.rtt_ms}ms · {self.cur_mbps} Mbps · {self.codec_label}"
                             f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
-                        title = f"PureView 原画 | {self.auth_status}"
+                        title = f"PureView 原画{mode_tag} | {self.auth_status}"
                     sdl2.SDL_SetWindowTitle(window, title.encode("utf-8"))
 
             return 0

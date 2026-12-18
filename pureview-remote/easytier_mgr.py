@@ -20,6 +20,7 @@ import requests
 
 from config import DEFAULT_CHINA_STUN_SERVERS, EASYTIER_DIR, EasyTierConfig
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
+from node_metrics import NodeMetric, measurements
 
 log = logging.getLogger("pureview.easytier")
 
@@ -258,13 +259,16 @@ class EasyTierManager:
         self._last_error: str = ""
         self._external_running: bool = False
         self._active_rpc_port: int = self.config.rpc_port
+        self._node_aliases: dict[str, str] = {}
 
     def build_command(self, core_exe: Path) -> list[str]:
         cfg = self.config.sanitize()
         supported = _inspect_core_flags(core_exe)
         phys_ip = get_physical_lan_ip() or "0.0.0.0"
         proxy_tun = has_proxy_tun_adapter()
-        resolved_peers = rewrite_peer_urls_bypass_fakeip(cfg.active_peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        peers = cfg.active_peers
+        resolved_peers = rewrite_peer_urls_bypass_fakeip(peers, phys_ip=phys_ip if phys_ip != "0.0.0.0" else "")
+        self._node_aliases = dict(zip(peers, resolved_peers))
         self._active_rpc_port = _pick_free_port(cfg.rpc_port, 15888, host="127.0.0.1")
         bind_ip, private_args = mesh_listener(phys_ip, cfg.no_tun and cfg.dual_stack, proxy_tun, supported)
         listen_port = _pick_free_port(11010, 11020, host=bind_ip, udp=True, exclude=self._active_rpc_port)
@@ -313,20 +317,29 @@ class EasyTierManager:
             cmd += ["--hostname", "PureView-PC"]
         return cmd
 
-    def _query_cli_json(self, subcmd: str, rpc_port: int | None = None) -> dict | list | None:
+    def node_metrics(self) -> dict[str, NodeMetric]:
+        proc = self._proc
+        if not proc or proc.returncode is not None:
+            return {}
+        rows = self._query_cli_json("peer", verbose=True)
+        if proc is not self._proc or proc.returncode is not None:
+            return {}
+        return measurements(rows, self._node_aliases)
+
+    def _query_cli_json(self, subcmd: str, rpc_port: int | None = None, *, verbose=False) -> dict | list | None:
         _, cli_exe = find_easytier_binaries(self.bin_dir)
         if not cli_exe:
             return None
         port = rpc_port if rpc_port is not None else self._active_rpc_port
         try:
-            cmd = [str(cli_exe), "-p", f"127.0.0.1:{port}", "-o", "json", subcmd]
+            cmd = [str(cli_exe), "-p", f"127.0.0.1:{port}", *(["-v"] if verbose else []), "-o", "json", subcmd]
             r = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=2,
+                timeout=1.2 if verbose else 2,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if r.returncode == 0 and r.stdout.strip():
