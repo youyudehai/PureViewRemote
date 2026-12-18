@@ -1,0 +1,21 @@
+# Python and build output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Per-device data generated at runtime
+config.json
+certs/
+test_certs/
+*.key
+*.pem
+*.log
+.env
+.env.*
+self_test_*.txt
+PureViewRemote_Data/
