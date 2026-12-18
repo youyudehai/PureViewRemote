@@ -41,7 +41,19 @@ jobs:
       - name: Check the embedded files
         run: |
           python -c "from PyInstaller.archive.readers import CArchiveReader; files = {p.replace(chr(92), '/') for p in CArchiveReader('dist/PureViewRemote.exe').toc}; required = {'bin/easytier/easytier-core.exe', 'bin/easytier/easytier-cli.exe', 'bin/easytier/wintun.dll', 'bin/ffmpeg/ffmpeg.exe', 'bin/sdl2/SDL2.dll', 'web/index.html'}; assert required <= files, required - files; assert not ({'config.json', 'certs/server.key'} & files)"
-      - uses: actions/upload-artifact@v4
+      - name: Run packaged application self-test without starting a remote session
+        timeout-minutes: 2
+        run: |
+          $process = Start-Process -FilePath ".\dist\PureViewRemote.exe" -ArgumentList "--self-test" -PassThru -Wait
+          if ($process.ExitCode -ne 0) {
+            $report = Join-Path $env:APPDATA "PureViewRemote\self_test_err.txt"
+            if (Test-Path $report) { Get-Content $report }
+            throw "Packaged self-test failed with code $($process.ExitCode)"
+          }
+          $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
+          if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
+          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok)='
+      - uses: actions/upload-artifact@v6
         with:
           name: PureViewRemote-Windows-x64
           path: pureview-remote/dist/PureViewRemote.exe

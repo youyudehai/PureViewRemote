@@ -949,6 +949,8 @@ def _run_self_test() -> int:
         if _sdl_dir.is_dir():
             os.environ["PYSDL2_DLL_PATH"] = str(_sdl_dir)
         import sdl2
+        import native_viewer
+        assert native_viewer.NativeRemoteViewer is not None
         _vdec = av.CodecContext.create("h264", "r")
         assert _vdec is not None and sdl2.__version__
         checks.append(f"native_av_sdl2_ok=av-{av.__version__}+sdl2-{sdl2.__version__}")
