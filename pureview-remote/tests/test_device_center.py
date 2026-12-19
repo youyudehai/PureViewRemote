@@ -1,4 +1,5 @@
 """Real Tk interactions with temporary local profiles and a simulated OneDrive client."""
+import gc
 import os
 from pathlib import Path
 import sys
@@ -25,6 +26,9 @@ class DeviceCenterTests(unittest.TestCase):
         cls.module = gui_app
 
     def setUp(self):
+        # Earlier test cases can leave cycles holding a destroyed Tcl
+        # interpreter. Finalize them here, before any new sync thread starts.
+        gc.collect()
         module = self.module
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch("onedrive_folder.discover_roots", return_value=[self.folder]))
@@ -69,16 +73,19 @@ class DeviceCenterTests(unittest.TestCase):
         self.drain()
         self.assertEqual(dc.location.get(), str(self.folder))
         dc.label.set("书房")
-        dc.submit.invoke()
-        self.drain()
+        with patch("device_center.new_key", side_effect=AssertionError("account must not create a secret")):
+            dc.submit.invoke()
+            self.drain()
         self.assertEqual(dc.state.items, {FIRST: "书房"}, dc.error)
         self.assertTrue(dc.timer)
+        self.assertTrue(dc.state.uses_account)
+        self.assertNotIn("查看同步密钥", [button._text for button in dc.controls])
         dc._show_key()
         g.root.update()
         children = [c for c in dc.window.winfo_children() if isinstance(c, self.module.tk.Toplevel)]
-        children[0].destroy()
+        self.assertFalse(children)
         second = SyncService(OTHER, LocalProfile(self.folder / "other" / "onedrive.bin"))
-        second.setup("folder", str(self.folder), dc.service.key(), "公司", False)
+        second.setup_account("account_folder", str(self.folder), "公司")
         dc.refresh()
         self.drain()
         self.assertEqual(dc.state.items[OTHER], "公司")
@@ -106,12 +113,15 @@ class DeviceCenterTests(unittest.TestCase):
         g, dc = self.gui, self.center
         g.btn_devices.invoke()
         self.drain()
-        dc._mode("graph")
-        dc._switch(False)
+        dc._mode("account_graph")
         dc.submit.invoke()
         self.assertIn("ID", dc.error)
-        dc._mode("folder")
-        self.drain()
+        dc._mode("shared")
+        dc._switch(False)
+        dc.submit.invoke()
+        self.assertIn("目录", dc.error)
+        with patch("device_center.filedialog.askdirectory", return_value=str(self.folder)):
+            dc._select_directory()
         dc.secret.set("wrong")
         dc.submit.invoke()
         self.drain()
@@ -119,10 +129,19 @@ class DeviceCenterTests(unittest.TestCase):
         self.assertFalse(dc.state.mode)
         other = SyncService(OTHER, LocalProfile(self.folder / "other" / "onedrive.bin"))
         from cloud_directory import new_key
-        other.setup("folder", str(self.folder), new_key(), "备用机", True)
+        other.setup("shared", str(self.folder), new_key(), "备用机", True)
         dc.secret.set(other.key())
-        dc.submit.invoke()
-        self.drain()
+        self.roots.reset_mock()
+        with patch("onedrive_folder.discover_roots", side_effect=AssertionError("no OneDrive")):
+            dc.submit.invoke()
+            self.drain()
+        self.roots.assert_not_called()
+        self.assertEqual(dc.state.mode, "shared")
+        dc._show_key()
+        g.root.update()
+        children = [c for c in dc.window.winfo_children() if isinstance(c, self.module.tk.Toplevel)]
+        self.assertEqual(len(children), 1)
+        children[0].destroy()
         self.assertEqual(dc.state.items[OTHER], "备用机")
         self.assertFalse(dc.secret.get())
         g.var_target_pin.set("previous-device-secret")
@@ -140,6 +159,53 @@ class DeviceCenterTests(unittest.TestCase):
                 recall.assert_called_once_with(OTHER, "code")
                 click.assert_called_once_with()
                 self.assertEqual(g.var_target_pin.get(), "fixture")
+
+    def test_old_directory_migration_requires_confirmation_and_switch_does_not_change_host(self):
+        g, dc = self.gui, self.center
+        from cloud_directory import new_key
+        dc.service.setup("folder", str(self.folder), new_key(), "原电脑", True)
+        g.btn_devices.invoke()
+        self.drain()
+        self.assertTrue(dc.state.legacy)
+        self.assertIn("转为账号同步", [b._text for b in dc.controls])
+        account_dir = self.folder / "PureView Remote - Account"
+        with patch("device_center.messagebox.askyesno", return_value=False):
+            dc._migrate()
+        self.assertFalse(account_dir.exists())
+        self.assertTrue(dc.state.legacy)
+        with patch("device_center.messagebox.askyesno", return_value=True):
+            dc._migrate()
+            self.drain()
+            self.assertTrue(dc.state.uses_account, dc.error)
+            self.assertTrue(account_dir.exists())
+            self.assertNotIn("查看同步密钥", [b._text for b in dc.controls])
+            dc._unlink(switch=True)
+            self.drain()
+        self.assertEqual(dc.mode, "shared")
+        self.assertFalse(dc.state.mode)
+        self.assertFalse(dc.secret.get())
+        self.assertTrue(account_dir.exists())
+        g.host.change_access.assert_not_called()
+        g.host.stop.assert_not_called()
+
+    def test_key_setup_and_password_action_are_independent(self):
+        g, dc = self.gui, self.center
+        g.btn_devices.invoke()
+        self.drain()
+        dc._mode("shared")
+        dc._switch(False)
+        dc.secret.set("temporary-key")
+        dc._mode("account_folder")
+        self.drain()
+        self.assertEqual(dc.secret.get(), "")
+        with patch.object(g, "_set_password") as ask:
+            dc.submit.invoke()
+            self.drain()
+            self.assertTrue(dc.state.uses_account)
+            ask.assert_not_called()
+            dc._password()
+            ask.assert_called_once_with()
+        self.assertIsNone(dc.window)
 
     def test_directory_work_does_not_block_tk_or_spawn_parallel_operations(self):
         dc = self.center
@@ -178,3 +244,29 @@ class DeviceCenterTests(unittest.TestCase):
             self.center.about()
             g.root.update()
             external.assert_not_called()
+
+    def test_destroy_releases_images_and_fonts_even_when_old_controls_are_retained(self):
+        g, dc = self.gui, self.center
+        g.btn_devices.invoke()
+        self.drain()
+        from desktop_widgets import Action, Surface, _Icon
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+
+        for i in range(4):
+            old = list(walk(dc.body))
+            self.assertTrue(any(isinstance(w, _Icon) and w.image for w in old))
+            self.assertTrue(any(isinstance(w, Action) and w._font for w in old))
+            dc._mode("shared" if i % 2 == 0 else "account_folder")
+            self.drain()
+            for w in old:
+                if isinstance(w, _Icon):
+                    self.assertIsNone(w.image)
+                elif isinstance(w, Surface):
+                    self.assertIsNone(w._photo)
+                elif isinstance(w, Action):
+                    self.assertIsNone(w._bg)
+                    self.assertIsNone(w._img)
+                    self.assertIsNone(w._font)

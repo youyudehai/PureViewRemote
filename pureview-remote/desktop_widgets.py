@@ -109,6 +109,12 @@ class Surface(tk.Canvas):
     def _theme_changed(self):
         self._draw()
 
+    def destroy(self):
+        # Tcl images must be released on the UI thread, even if a callback
+        # still holds this widget when a background worker runs cyclic GC.
+        self._photo = None
+        super().destroy()
+
     def _draw(self, event=None):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 2 or h < 2:
@@ -200,18 +206,25 @@ def _symbol(name, size, color):
     return im.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def icon(parent, name, color=BLUE, size=18):
-    obj = tk.Label(parent, bg=parent["bg"], bd=0, padx=0, pady=0)
+class _Icon(tk.Label):
+    def __init__(self, parent, name, color, size):
+        super().__init__(parent, bg=parent["bg"], bd=0, padx=0, pady=0)
+        self._symbol, self._color, self._pixels = name, color, round(size * scale(parent))
+        self._theme_changed()
 
-    def refresh():
-        obj.image = ImageTk.PhotoImage(
-            _symbol(name, round(size * scale(parent)), themed(parent, color)), master=parent
+    def _theme_changed(self):
+        self.image = ImageTk.PhotoImage(
+            _symbol(self._symbol, self._pixels, themed(self, self._color)), master=self
         )
-        obj.configure(image=obj.image)
+        self.configure(image=self.image)
 
-    obj._theme_changed = refresh
-    refresh()
-    return obj
+    def destroy(self):
+        self.image = None
+        super().destroy()
+
+
+def icon(parent, name, color=BLUE, size=18):
+    return _Icon(parent, name, color, size)
 
 
 class Action(tk.Canvas):
@@ -258,6 +271,11 @@ class Action(tk.Canvas):
         self.bind("<FocusOut>", self._paint)
         for key in ("<Return>", "<space>"):
             self.bind(key, lambda e: self.invoke())
+
+    def destroy(self):
+        self._enabled = False
+        self._img = self._bg = self._font = self._command = None
+        super().destroy()
 
     def _content_width(self):
         return max(self._font.measure(line) for line in self._text.split("\n")) + (

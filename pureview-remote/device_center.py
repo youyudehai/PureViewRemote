@@ -1,4 +1,4 @@
-"""Optional, non-blocking OneDrive device directory for the Windows launcher."""
+"""Independent account and shared-key device lists for the Windows launcher."""
 from __future__ import annotations
 
 from functools import partial
@@ -7,13 +7,13 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog
 import webbrowser
 
 from appearance import apply_theme, color
 from cloud_directory import new_key
 from cloud_errors import UserSyncError
-from cloud_sync import Snapshot, SyncService, retry_delay
+from cloud_sync import ACCOUNT_MODES, KEY_MODES, Snapshot, SyncService, retry_delay
 from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface, icon
 from pairing import format_device_id
 from version_info import PRODUCT_NAME, VERSION
@@ -46,8 +46,9 @@ class DeviceCenter:
         self.error = self.progress = ""
         self.failures = self.page = 0
         self.roots = None
-        self.mode, self.create = "folder", True
+        self.mode, self.create = "account_folder", True
         self.location = tk.StringVar(self.root)
+        self.shared_dir = tk.StringVar(self.root)
         self.app_id = tk.StringVar(self.root)
         self.label = tk.StringVar(self.root, value=(os.environ.get("COMPUTERNAME") or "我的电脑")[:32])
         self.secret = tk.StringVar(self.root)
@@ -74,7 +75,7 @@ class DeviceCenter:
         self.busy, self.progress, self.error = True, progress, ""
         self._status()
         result = queue.SimpleQueue()
-        threading.Thread(target=_perform, args=(result, operation), name="OneDrive-" + job, daemon=True).start()
+        threading.Thread(target=_perform, args=(result, operation), name="Directory-" + job, daemon=True).start()
 
         def finish():
             self.poll = None
@@ -94,12 +95,17 @@ class DeviceCenter:
             if job == "roots":
                 self.roots = value or []
                 self.location.set(self.roots[0] if self.roots else "")
-            if job in ("setup", "unlink") and (self.state.mode or not error):
+            if job in ("setup", "unlink", "switch", "migrate") and (self.state.mode or not error):
                 self.secret.set("")
                 self.search.set("")
                 self.page = 0
-                self.create = job == "setup"
                 self.roots = None
+                if not self.state.mode:
+                    self.shared_dir.set("")
+                    self.location.set("")
+                    self.app_id.set("")
+                    self.mode = "shared" if job == "switch" and previous.uses_account else "account_folder"
+                    self.create = True
             if job == "refresh" and self.window and self.state.mode and previous == self.state:
                 self._status()
             else:
@@ -111,7 +117,7 @@ class DeviceCenter:
                 self.failures = self.failures + 1 if error else 0
                 if delay:
                     self.timer = self.root.after(min(delay, 86400) * 1000, self.refresh)
-            elif self.window and not self.state.recovery and self.roots is None and self.mode == "folder":
+            elif self.window and not self.state.recovery and self.roots is None and self.mode == "account_folder":
                 self._discover()
 
         self.poll = self.root.after(40, finish)
@@ -125,10 +131,12 @@ class DeviceCenter:
 
     def _status(self):
         active = bool(self.state.mode)
+        source = ("账号同步" if self.state.uses_account else "密钥同步" if active else "设备同步")
         status = ("检查中" if self.busy else "需处理" if self.error else
-                  "本机文件夹" if self.state.mode == "folder" else "已同步" if active else "未启用")
+                  "目录已读取" if self.state.mode in ("folder", "account_folder", "shared")
+                  else "已同步" if active else "未启用")
         fg = _WARN if self.error else BLUE if self.busy else _OK if active else SECONDARY
-        self.app.btn_sync.style(text="OneDrive  ·  " + status, fg=fg)
+        self.app.btn_sync.style(text=source + "  ·  " + status, fg=fg)
         self.app.btn_devices.style(text=f"我的设备  {len(self.state.items)}" if active else "我的设备")
         if not self.window:
             return
@@ -136,7 +144,9 @@ class DeviceCenter:
         if not note:
             if not active:
                 note = "只同步设备码和名称。连接密码、授权码和私钥保留在本机。"
-            elif self.state.mode == "folder":
+            elif self.state.mode == "shared":
+                note = "密钥保护设备列表。文件传输由所选的共享文件夹或同步工具负责。"
+            elif self.state.mode in ("folder", "account_folder"):
                 note = "上传和下载进度请查看 Windows 托盘中的 OneDrive。"
             else:
                 note = "仅访问应用文件夹。列表不代表设备实时在线。"
@@ -174,7 +184,6 @@ class DeviceCenter:
         header.pack(fill="x", padx=p(24), pady=(p(19), p(14)))
         icon(header, "cloud", size=28).pack(side="left", padx=(0, p(10)))
         self.caption(header, "我的设备", size=16, bold=True, fg=INK).pack(side="left")
-        self.caption(header, "OneDrive", fg=BLUE, size=11).pack(side="left", padx=p(12), pady=(p(4), 0))
         self.action(header, "使用指南", lambda: webbrowser.open(_HELP), fg=BLUE).pack(side="right")
         footer = tk.Frame(win, bg=BG)
         footer.pack(side="bottom", fill="x", padx=p(23), pady=p(12))
@@ -205,7 +214,7 @@ class DeviceCenter:
         self._render()
         if not self.started:
             self.start()
-        elif not self.state.mode and not self.state.recovery and self.mode == "folder":
+        elif not self.state.mode and not self.state.recovery and self.mode == "account_folder":
             self._discover()
 
     def _render(self):
@@ -254,99 +263,161 @@ class DeviceCenter:
                              side="left", fill="x", expand=True, padx=self.p(3), pady=self.p(3))
 
     def _mode(self, value):
+        if self.mode != value:
+            self.secret.set("")
         self.mode = value
         self.error = ""
         self._render()
-        if value == "folder":
+        if value == "account_folder":
             self._discover()
 
     def _switch(self, create):
         self.create, self.error = create, ""
+        self.secret.set("")
         self._render()
+
+    def _select_directory(self):
+        dest = filedialog.askdirectory(parent=self.window, title="选择双方能读写的共享或同步目录", mustexist=True)
+        if dest:
+            self.shared_dir.set(os.path.normpath(dest))
+            self.error = ""
+            self._render()
 
     def _setup(self):
         p = self.p
+        account = self.mode in ACCOUNT_MODES
+        shared = self.mode == "shared"
         first = self._panel()
         self.app._section(first, "cloud", "选择同步方式")
-        self._tabs(first, (("folder", "OneDrive 文件夹  ·  推荐"), ("graph", "应用内登录  ·  高级")),
-                   self.mode, self._mode)
-        if self.mode == "folder":
-            row = tk.Frame(first, bg=CARD)
-            row.pack(fill="x")
-            self._button(row, "重新检测", self._discover, fg=BLUE, fill=CARD, symbol="history").pack(side="right")
+        self._tabs(first, (("account_folder", "账号同步  ·  免密钥"), ("shared", "密钥同步  ·  免登录")),
+                   "account_folder" if account else "shared" if shared else None, self._mode)
+        row = tk.Frame(first, bg=CARD)
+        row.pack(fill="x")
+        if self.mode == "account_folder":
+            self.caption(row, "Windows OneDrive", bold=True, fg=INK, size=10).pack(side="left")
+            self._button(row, "应用内登录", lambda: self._mode("account_graph"),
+                         fg=BLUE, fill=CARD, pixels=28).pack(side="right")
+            self._button(row, "重新检测", self._discover, fg=BLUE, fill=CARD, pixels=28,
+                         symbol="history").pack(side="right")
             if self.roots:
                 if len(self.roots) > 1:
-                    menu = tk.OptionMenu(row, self.location, *self.roots)
+                    menu = tk.OptionMenu(first, self.location, *self.roots)
                     menu.configure(bg=SOFT, fg=INK, activebackground=SOFT, highlightthickness=0, bd=0, anchor="w")
                     menu["menu"].configure(bg=CARD, fg=INK)
-                    menu.pack(fill="x", expand=True, side="left")
+                    menu.pack(fill="x", pady=p(4))
                     self.edits.append(menu)
                 else:
-                    self.caption(row, self.location.get(), fg=INK, anchor="w", wraplength=p(415),
-                                 justify="left").pack(side="left", fill="x", expand=True)
-                self.caption(first, "两台电脑登录同一 OneDrive。文件由 Windows 客户端同步。").pack(anchor="w")
+                    self.caption(first, self.location.get(), fg=BLUE, wraplength=p(507),
+                                 justify="left").pack(anchor="w", pady=p(5))
+                hint = "两端选择同一个私人账号。程序会自动添加本机并读取已有设备。"
             else:
-                msg = "请先在 Windows 登录 OneDrive，再点「重新检测」。" if self.roots == [] else "正在检测文件夹…"
-                self.caption(row, msg, fg=_WARN).pack(side="left")
+                hint = "请先在 Windows 登录 OneDrive，再点「重新检测」。" if self.roots == [] else "正在检测文件夹…"
+            self.caption(first, hint, fg=SECONDARY if self.roots else _WARN, wraplength=p(502),
+                         justify="left").pack(anchor="w", pady=(p(2), 0))
+        elif shared:
+            self.caption(row, "共享文件夹或同步目录", size=10, fg=INK, bold=True).pack(side="left")
+            self._button(row, "选择目录", self._select_directory, fg=BLUE, pixels=30).pack(side="right")
+            self.caption(first, self.shared_dir.get() or "尚未选择目录", fg=BLUE, justify="left",
+                         wraplength=p(507)).pack(anchor="w", pady=p(6))
+            self.caption(first, "两端须能读写同一份目录。无需 OneDrive，密钥仅用于加密和解密。", justify="left",
+                         wraplength=p(507)).pack(anchor="w")
         else:
-            line = tk.Frame(first, bg=CARD)
-            line.pack(fill="x")
-            self.caption(line, "个人 Microsoft 账户  ·  请输入应用程序（客户端）ID").pack(side="left")
-            self.action(line, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
-                        pixels=26, fg=BLUE, fill=CARD).pack(side="right")
+            title = "个人 Microsoft 账号" if account else "恢复 v1.6 应用内列表"
+            self.caption(row, title, fg=INK, bold=True, size=10).pack(side="left")
+            self._button(row, "返回 OneDrive 文件夹", lambda: self._mode("account_folder"),
+                         fg=BLUE, pixels=28, fill=CARD).pack(side="right")
+            self.caption(first, "应用程序（客户端）ID  ·  两端须使用同一注册应用", justify="left",
+                         wraplength=p(507)).pack(anchor="w", pady=(p(4), p(5)))
             self._input(first, self.app_id)
-            self.caption(first, "两端须用同一应用 ID。与文件夹模式的列表分开存放。").pack(anchor="w", pady=(p(5), 0))
+            links = tk.Frame(first, bg=CARD)
+            links.pack(fill="x", pady=(p(4), 0))
+            self.action(links, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
+                        pixels=26, fg=BLUE, fill=CARD).pack(side="left")
+            if account:
+                self._button(links, "恢复 v1.6 应用内列表", lambda: self._mode("graph"), fg=BLUE,
+                             pixels=26, fill=CARD).pack(side="right")
 
         second = self._panel()
-        self.app._section(second, "shield", "加密设备列表")
-        self._tabs(second, ((True, "创建新列表"), (False, "加入已有列表")), self.create, self._switch)
-        self.caption(second, "本机名称  ·  其他设备将看到这个名称").pack(anchor="w", pady=(0, p(5)))
+        self.app._section(second, "screen" if account else "shield", "添加这台电脑" if account else "加密设备列表")
+        if shared:
+            self._tabs(second, ((True, "创建新列表"), (False, "加入已有列表")), self.create, self._switch)
+        self.caption(second, "本机名称  ·  其他设备将看到这个名称").pack(anchor="w", pady=(p(9), p(5)))
         self._input(second, self.label)
-        if self.create:
-            self.caption(second, "只在第一台电脑创建。随后用同步密钥添加其他电脑。").pack(anchor="w", pady=(p(9), 0))
+        if account:
+            self.caption(second, "设备码和名称以明文保存在 OneDrive，由账号和目录权限保护。请勿共享该目录。",
+                         wraplength=p(505), justify="left").pack(anchor="w", pady=(p(10), 0))
+            text = "启用账号同步" if self.mode == "account_folder" else "登录 Microsoft 并启用账号同步"
+        elif shared and self.create:
+            self.caption(second, "第一台电脑创建列表后，请保存同步密钥。").pack(anchor="w", pady=(p(10), 0))
+            text = "创建列表并添加本机"
         else:
-            self.caption(second, "同步密钥  ·  在第一台电脑的「我的设备」中查看").pack(anchor="w", pady=(p(9), p(5)))
+            self.caption(second, "同步密钥  ·  请输入已有加密列表的密钥").pack(anchor="w", pady=(p(9), p(5)))
             self._input(second, self.secret, secret=True)
-        text = ("创建列表并添加本机" if self.create else "加入列表并添加本机")
-        if self.mode == "graph":
-            text = "登录 Microsoft 并" + text
+            text = "加入列表并添加本机" if shared else "登录原账号并恢复旧列表"
         self.submit = self._button(second, text, self._submit, fill=PRIMARY, hover="#6579ff", fg="#fefeff",
                                    pixels=42, bold=True, size=10, symbol="arrow")
         self.submit.pack(fill="x", pady=(p(14), 0))
+        if account:
+            self.caption(second, "无人值守需要在被控电脑上预先设置连接密码。", fg=BLUE,
+                         wraplength=p(510), justify="left").pack(anchor="w", pady=(p(10), 0))
 
     def _submit(self):
-        folder = self.mode == "folder"
-        dest = self.location.get() if folder else self.app_id.get().strip()
+        if self.mode == "account_folder":
+            dest = self.location.get()
+            missing, progress = "请先在 Windows 登录 OneDrive 并重新检测。", "正在读取 OneDrive 文件夹…"
+        elif self.mode == "shared":
+            dest = self.shared_dir.get()
+            missing, progress = "请选择双方都能读写的目录。", "正在检查共享目录…"
+        else:
+            dest = self.app_id.get().strip()
+            missing, progress = "请先填写公开的应用程序（客户端）ID。", "请在系统浏览器中登录个人 Microsoft 账号…"
         if not dest:
-            self.error = "请先在 Windows 登录 OneDrive 并重新检测。" if folder else "请先填写公开的应用程序（客户端）ID。"
+            self.error = missing
             self._status()
             return
-        key = new_key() if self.create else self.secret.get()
-        self._run("setup", partial(self.service.setup, self.mode, dest, key, self.label.get().strip(), self.create),
-                  "正在读取 OneDrive 文件夹…" if folder else "请在系统浏览器中登录个人 Microsoft 账户…")
+        label = self.label.get().strip()
+        if self.mode in ACCOUNT_MODES:
+            operation = partial(self.service.setup_account, self.mode, dest, label)
+        else:
+            create = self.mode == "shared" and self.create
+            operation = partial(self.service.setup, self.mode, dest, new_key() if create else self.secret.get(),
+                                label, create)
+        self._run("setup", operation, progress)
 
     def _list(self):
         p, state = self.p, self.state
         top = self._panel()
-        title = self.app._section(top, "shield", "加密设备列表")
+        heading = "账号同步" if state.uses_account else "密钥同步" + ("  ·  v1.6" if state.legacy else "")
+        title = self.app._section(top, "cloud" if state.uses_account else "shield", heading)
         self._button(title, "刷新", self.refresh, symbol="history", fg=BLUE).pack(side="right")
-        if state.mode == "graph":
+        if state.mode in ("graph", "account_graph"):
             self._button(title, "重新登录", lambda: self.refresh(True), fg=BLUE, fill=CARD).pack(side="right", padx=p(7))
         checked = time.strftime("%m-%d %H:%M", time.localtime(state.checked)) if state.checked else "尚未完成"
-        folder = state.mode == "folder"
-        what = "本机文件夹检查" if folder else "云端检查"
-        self.caption(top, f"{what}  {checked}    ·    {state.account}", justify="left",
-                     wraplength=p(512)).pack(anchor="w", pady=(p(5), p(12)))
+        what = "应用内 OneDrive" if state.mode in ("graph", "account_graph") else (
+            "共享目录" if state.mode == "shared" else "Windows OneDrive")
+        self.caption(top, f"{what}    ·    {state.account}    ·    检查于 {checked}",
+                     wraplength=p(512), justify="left").pack(anchor="w", pady=(p(5), p(12)))
         actions = tk.Frame(top, bg=CARD)
         actions.pack(fill="x")
-        self._button(actions, "查看同步密钥", self._show_key, symbol="shield", fg=BLUE).pack(side="left")
-        if self.did not in state.items:
-            self._button(actions, "添加本机", lambda: self._rename(self.did), fill=PRIMARY, hover="#6579ff",
-                         fg="#fefeff").pack(side="left", padx=p(8))
+        if state.uses_account:
+            if self.app.config.password_active:
+                self.caption(actions, "本机已设置连接密码", fg=_OK).pack(side="left", pady=p(6))
+            else:
+                self.action(actions, "设置连接密码", self._password, symbol="shield", fg=BLUE).pack(side="left")
+        else:
+            self._button(actions, "查看同步密钥", self._show_key, symbol="shield", fg=BLUE).pack(side="left")
         self._button(actions, "断开同步", self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
-        if list(state.items) == [self.did]:
-            self.caption(top, "下一步，在另一台电脑选择「加入已有列表」，输入这台电脑的同步密钥。",
-                         fg=BLUE, wraplength=p(500), justify="left").pack(anchor="w", pady=(p(12), 0))
+        self._button(actions, "切换同步方式", lambda: self._unlink(switch=True),
+                     fill=CARD, fg=BLUE).pack(side="right")
+        if state.legacy:
+            self._button(actions, "转为账号同步", self._migrate, fg=BLUE).pack(side="left", padx=p(7))
+        if self.did not in state.items:
+            self._button(top, "添加本机", lambda: self._rename(self.did), fill=PRIMARY, hover="#6579ff",
+                         fg="#fefeff").pack(anchor="w", pady=(p(9), 0))
+        elif list(state.items) == [self.did]:
+            hint = ("其他电脑选择同一 OneDrive 账号和入口，启用账号同步即可看到本机。"
+                    if state.uses_account else "其他电脑选择相同的同步目录和「加入已有列表」，输入本机的同步密钥。")
+            self.caption(top, hint, fg=BLUE, wraplength=p(500), justify="left").pack(anchor="w", pady=(p(12), 0))
 
         head = tk.Frame(self.body, bg=BG)
         head.pack(fill="x", padx=p(6), pady=(p(4), p(10)))
@@ -444,12 +515,36 @@ class DeviceCenter:
                               "此操作会保留远控权限和最近连接记录。", parent=self.window):
             self._run("edit", partial(self.service.refresh, target=did, label=None), "正在移除设备…")
 
-    def _unlink(self):
-        if messagebox.askyesno("断开本机同步", "请先备份同步密钥。断开后将清除本机的密钥、登录缓存和离线列表。\n"
-                              "OneDrive 文件和远程访问权限会保留。", parent=self.window):
-            self._run("unlink", self.service.unlink, "正在清除本机同步资料…")
+    def _password(self):
+        self.close()
+        self.app._set_password()
+
+    def _migrate(self):
+        if not self.state.legacy:
+            return
+        confirmed = self.state
+        if messagebox.askyesno("转为账号同步",
+                              f"将当前可见的 {len(self.state.items)} 台设备转入原 OneDrive 账号吗？\n"
+                              f"{self.state.account}\n\n"
+                              "设备名称和设备码将以明文保存在账号目录中，请确认目录未共享。不会转移连接密码或远控权限。\n\n"
+                              "已有的账号记录和移除标记会保留。原加密文件不变，请先备份原密钥。"
+                              "切换后，本机将不再保存该密钥。", parent=self.window):
+            if self.busy or self.state != confirmed:
+                messagebox.showinfo("请重新核对", "设备列表刚刚刷新，请核对后重新确认。", parent=self.window)
+                return
+            self._run("migrate", self.service.migrate_account, "正在核对原列表并转入账号同步…")
+
+    def _unlink(self, *, switch=False):
+        title = "切换同步方式" if switch else "断开本机同步"
+        warning = "" if self.state.uses_account else "若使用密钥，请先备份同步密钥。"
+        extra = "之后可重新选择同步方式。两份列表独立保存。" if switch else ""
+        if messagebox.askyesno(title, warning + "确认清除本机同步资料、登录缓存和离线列表吗？\n"
+                              "原目录文件和远程访问权限会保留。" + extra, parent=self.window):
+            self._run("switch" if switch else "unlink", self.service.unlink, "正在清除本机同步资料…")
 
     def _show_key(self):
+        if self.state.mode not in KEY_MODES:
+            return
         p = self.p
         dialog = tk.Toplevel(self.window, bg=CARD)
         dialog.title("同步密钥")
@@ -498,7 +593,7 @@ class DeviceCenter:
                 anchor="w", pady=(p(11), 0))
         for line in ("远程窗口按 F8 调整画质、HDR 和连接线路。",
                      "主窗口点 × 可收至托盘。关闭远程画面会结束当前连接。",
-                     "设备列表可选用 OneDrive 同步。首次连接仍需独立验证。"):
+                     "账号同步免密钥，密钥同步免登录。远控权限单独验证。"):
             self.caption(body, line).pack(anchor="w", pady=(p(11), 0))
         tk.Frame(body, height=1, bg=LINE).pack(fill="x", pady=p(18))
         self.action(body, "同步指南", lambda: webbrowser.open(_HELP), symbol="cloud").pack(side="left")

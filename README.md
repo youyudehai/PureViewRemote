@@ -4,15 +4,19 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.6 我的设备
+## v1.7 我的设备
 
-在家里和办公室使用同一份设备列表，给电脑取一个容易辨认的名字，连接时从列表选择即可。**OneDrive 同步默认关闭**。不启用同步也可以继续用设备码和「最近连接」。
+**账号同步免取密钥，密钥同步免登录微软账号。** 两种方式独立，首次设置默认选中账号同步，点击启用后才开始同步。也可以继续只用设备码和「最近连接」。
 
-1. 在两台电脑上从系统托盘退出旧版，换用 v1.6。确认 Windows 的 OneDrive 已登录同一账户。
-2. 在第一台电脑打开 **我的设备**，选择 OneDrive 文件夹，创建同步密钥并保存到密码管理器。等 OneDrive 完成上传。
-3. 在第二台电脑选择相同的同步方式，用第一台的密钥加入。刷新列表后，核对目标电脑的设备码，再按原方式授权连接。
+| 使用场景 | 在「我的设备」中操作 |
+| --- | --- |
+| 在外面换了台电脑，不方便回家取密钥 | 在家里的电脑上预先启用「账号同步」。新电脑的 Windows OneDrive 登录同一私人账号，选择相同方式，点击「启用账号同步」。程序会添加本机并读取已有列表。 |
+| 不想登录微软账号 | 选择「密钥同步」。两台电脑选取同一份共享文件夹或同步目录，第一台创建列表，第二台用密钥加入。 |
+| 已在用 v1.6 | 旧加密列表继续可用。希望用账号时，在已解锁列表的电脑上确认「转为账号同步」，也可以切换方式并重新添加设备。 |
 
-只同步加密的设备目录。列表不显示实时在线状态，加入列表也不会授予远控权限。若需要直接在应用内登录个人 Microsoft 账户，请先准备公共客户端 ID。[查看两种同步方式、权限和退出步骤](pureview-remote/ONEDRIVE.md)
+账号列表由 OneDrive 和文件权限保护，设备名称和设备码以明文 JSON 存储。请勿共享该目录。密钥列表则由客户端加密。**两种方式都不上传远控密码，也不授予远程访问权限。**
+
+要在外面直接连接，请提前在被控电脑上[设置连接密码并开启无人值守](pureview-remote/README.md#连接密码与无人值守)，保持开机联网并运行被控服务。新电脑首次连接输入这个密码即可，无需被控端现场确认。[查看两种同步方式、旧版迁移和隐私说明](pureview-remote/ONEDRIVE.md)
 
 ## 自动选路兼顾画面流畅度
 
@@ -60,13 +64,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.6.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.6.1`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.7.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.7.1`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.6.1
-git push origin refs/tags/v1.6.1
+git tag v1.7.1
+git push origin refs/tags/v1.7.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

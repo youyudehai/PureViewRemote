@@ -26,5 +26,6 @@ appearance.txt
 
 # Private OneDrive directory and local protected profile
 *.pvault
+*.pvlist
 onedrive.bin
 onedrive.lock

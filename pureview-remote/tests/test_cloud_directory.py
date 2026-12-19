@@ -1,6 +1,7 @@
 """Offline integrity, schema and convergence checks for the device directory."""
 
 import itertools
+import json
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,102 @@ HOME, OFFICE = "12345678", "98765432"
 
 def filename(writer):
     return f"pv1-{writer}.pvault"
+
+
+def account_name(writer):
+    return f"pva1-{writer}.pvlist"
+
+
+class AccountDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.home = directory.change({}, HOME, "家里的电脑")
+        self.file = directory.account_seal(A, self.home)
+
+    def test_plain_metadata_only_and_no_key_handling(self):
+        with (patch.object(directory, "new_key", side_effect=AssertionError),
+              patch.object(directory, "_cipher", side_effect=AssertionError),
+              patch.object(directory, "clean_key", side_effect=AssertionError)):
+            blob = directory.account_seal(A, self.home)
+            self.assertEqual(json.loads(blob.decode("utf-8")), {
+                "schema": "PureViewRemote/account-directory", "version": 1,
+                "writer": A, "records": {HOME: {"seq": 1, "label": "家里的电脑"}},
+            })
+            self.assertEqual(directory.account_merge({account_name(A): blob}), self.home)
+            self.assertEqual(directory.account_merge({}), {})
+
+    def test_merge_prefers_deletions_then_writer_then_later_edits(self):
+        edits = {A: None, B: "书房", C: "客厅"}
+        files = {account_name(w): directory.account_seal(w, directory.change(self.home, HOME, label))
+                 for w, label in edits.items()}
+        for order in itertools.permutations(files):
+            merged = directory.account_merge({name: files[name] for name in order})
+            self.assertEqual(merged, {HOME: {"seq": 2, "label": None}})
+        del files[account_name(A)]
+        self.assertEqual(directory.devices(directory.account_merge(files)), {HOME: "客厅"})
+        later = directory.change(merged, HOME, "办公室")
+        files[account_name(A)] = directory.account_seal(A, later)
+        self.assertEqual(directory.account_merge(files), later)
+
+    def test_reject_mixed_namespaces_and_wrong_writer(self):
+        key = directory.new_key()
+        encrypted = directory.seal(key, B, self.home)
+        both = {account_name(A): self.file, filename(B): encrypted}
+        with self.assertRaises(UserSyncError):
+            directory.merge(key, both)
+        with self.assertRaises(UserSyncError):
+            directory.merge(key, {filename(A): self.file})
+        for files in (both, {account_name(B): self.file}, {account_name(B): encrypted},
+                      {filename(A): self.file}, {account_name(A).upper(): self.file},
+                      {account_name(A): self.file, account_name(B): None}):
+            with self.assertRaises(UserSyncError):
+                directory.account_merge(files)
+
+    def test_reject_extra_fields_bad_values_and_duplicate_keys(self):
+        doc = json.loads(self.file)
+        bad_rows = [
+            {HOME: {"seq": True, "label": "电脑"}},
+            {HOME: {"seq": 2**63, "label": None}},
+            {HOME: {"seq": 1, "label": "A\u202eB"}},
+            {HOME: {"seq": 1, "label": " 电脑"}},
+            {"PV-12345678-111111": self.home[HOME]},
+            [], None,
+        ]
+        secret = "must-not-sync"
+        for field in ("key", "cache", "password", "auth_code", "protected_credential", "private_key", "token"):
+            bad_rows.append({HOME: {**self.home[HOME], field: secret}})
+        invalid = [dict(doc, records=rows) for rows in bad_rows]
+        for rows in bad_rows:
+            with self.assertRaises(UserSyncError):
+                directory.account_seal(A, rows)
+        invalid.extend([{}, {**doc, "password": secret}, dict(doc, version=True), dict(doc, version=1.0),
+                        dict(doc, version=2), dict(doc, schema="unexpected"), dict(doc, writer=B)])
+        malformed = [json.dumps(obj).encode() for obj in invalid]
+        malformed += [b"\xff", b"[]", self.file[:-1], b"[" * 2000 + b"]" * 2000,
+                      self.file.replace(b'"writer":', b'"writer":"must-not-sync","writer":'),
+                      self.file.replace(b'"seq":', b'"seq":8,"seq":'),
+                      self.file.replace(b'"label":', b'"label":"must-not-sync","label":')]
+        for blob in malformed:
+            with self.assertRaises(UserSyncError) as error:
+                directory.account_merge({account_name(A): blob})
+            self.assertNotIn(secret, str(error.exception))
+
+    def test_writer_file_and_byte_limits(self):
+        for writer in (None, A.upper(), A + "0", "../" + A, "z" * 32):
+            with self.assertRaises(UserSyncError):
+                directory.account_seal(writer, self.home)
+        huge = {f"{i:08d}": {"seq": i + 1, "label": "家" * 32} for i in range(600)}
+        with self.assertRaises(UserSyncError):
+            directory.account_seal(A, huge)
+        at_limit = self.file.ljust(65536)
+        self.assertEqual(directory.account_merge({account_name(A): at_limit}), self.home)
+        with self.assertRaises(UserSyncError):
+            directory.account_merge({account_name(A): at_limit + b" "})
+        files = {account_name(w): directory.account_seal(w, self.home)
+                 for w in (f"{n:032x}" for n in range(64))}
+        self.assertEqual(directory.account_merge(files), self.home)
+        files[account_name(A)] = self.file
+        with self.assertRaises(UserSyncError):
+            directory.account_merge(files)
 
 
 class DirectoryTests(unittest.TestCase):

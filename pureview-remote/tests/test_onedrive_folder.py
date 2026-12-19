@@ -1,7 +1,7 @@
 """Only temporary local folders, synthetic registry values and encrypted-record stand-ins."""
 from contextlib import nullcontext
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +14,7 @@ import onedrive_folder as folder
 
 
 NAME = "pv1-" + "ab" * 16 + ".pvault"
+ACCOUNT_NAME = "pva1-" + "ab" * 16 + ".pvlist"
 
 
 class DiscoverTests(unittest.TestCase):
@@ -83,6 +84,48 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(self.store.read_all(), {NAME: b"z" * 65536})
         self.assertEqual(unrelated.read_bytes(), b"unchanged")
         self.assertEqual(len(list(self.records.iterdir())), 3)
+
+    def test_account_writes_stay_out_of_legacy_shared_folder(self):
+        account = folder.FolderStore(self.root, account=True)
+        own = self.root / "PureView Remote - Account"
+        self.assertEqual(account.read_all(), {})
+        self.assertFalse(own.exists())
+        account.put(ACCOUNT_NAME, b"account")
+        self.assertEqual((own / ACCOUNT_NAME).read_bytes(), b"account")
+        self.assertFalse(self.records.exists())
+        self.store.put(NAME, b"encrypted legacy")
+        with self.assertRaises(UserSyncError):
+            self.store.put(ACCOUNT_NAME, b"wrong mode")
+        with self.assertRaises(UserSyncError):
+            account.put(NAME, b"wrong mode")
+        (own / NAME).write_bytes(b"unrelated")
+        (self.records / ACCOUNT_NAME).write_bytes(b"unrelated")
+        self.assertEqual(account.read_all(), {ACCOUNT_NAME: b"account"})
+        self.assertEqual(self.store.read_all(), {NAME: b"encrypted legacy"})
+        self.discover.return_value = []
+        with self.assertRaises(UserSyncError):
+            account.put(ACCOUNT_NAME, b"unlinked")
+        self.assertEqual((own / ACCOUNT_NAME).read_bytes(), b"account")
+
+    def test_account_rejects_conflict_malformed_names_and_stale_overwrite(self):
+        account = folder.FolderStore(self.root, account=True)
+        own = self.root / "PureView Remote - Account"
+        for name in (ACCOUNT_NAME.upper(), ACCOUNT_NAME + ".backup", "../" + ACCOUNT_NAME, NAME):
+            with self.assertRaises(UserSyncError):
+                account.put(name, b"invalid")
+        self.assertFalse(own.exists())
+        account.put(ACCOUNT_NAME, b"initial")
+        account.read_all()
+        (own / ACCOUNT_NAME).write_bytes(b"other writer")
+        with self.assertRaises(UserSyncError):
+            account.put(ACCOUNT_NAME, b"new")
+        copy = own / ACCOUNT_NAME.replace(".pvlist", " (1).pvlist")
+        copy.write_bytes(b"conflict")
+        with self.assertRaisesRegex(UserSyncError, "冲突"):
+            account.read_all()
+        with self.assertRaisesRegex(UserSyncError, "冲突"):
+            account.put(ACCOUNT_NAME, b"new")
+        self.assertEqual((own / ACCOUNT_NAME).read_bytes(), b"other writer")
 
     def test_only_recognized_existing_roots_and_no_recreation_after_unlink(self):
         with self.assertRaises(UserSyncError):
@@ -226,3 +269,62 @@ class FolderTests(unittest.TestCase):
                 self.store.read_all()
         self.assertTrue(exc.exception.retryable)
         self.assertNotIn("private", str(exc.exception))
+
+
+class KeyFolderTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.share = self.home / "shared"
+        self.share.mkdir()
+        self.discover = self.enterContext(patch.object(folder, "discover_roots",
+                                                       side_effect=AssertionError("No account discovery")))
+
+    def test_two_writers_without_account_read_only_encrypted_records(self):
+        first = folder.KeyFolderStore(self.share)
+        second = folder.KeyFolderStore(str(self.share))
+        self.assertEqual(first.read_all(), {})
+        self.assertFalse(any(self.share.iterdir()))
+        with self.assertRaises(UserSyncError):
+            first.put(ACCOUNT_NAME, b"account")
+        first.put(NAME, b"first")
+        self.assertEqual(second.read_all(), {NAME: b"first"})
+        other = "pv1-" + "43" * 16 + ".pvault"
+        second.put(other, b"second")
+        first.put(NAME, b"changed")
+        self.assertEqual(second.read_all(), {NAME: b"changed", other: b"second"})
+        self.assertEqual((self.share / "PureView Remote" / NAME).read_bytes(), b"changed")
+        self.discover.assert_not_called()
+
+    def test_selected_folder_must_exist_and_cannot_be_traversed(self):
+        for path in (self.home / "missing", self.share / "..", Path("relative")):
+            with self.assertRaises(UserSyncError):
+                folder.KeyFolderStore(path)
+        store = folder.KeyFolderStore(self.share)
+        self.share.rmdir()
+        for operation in (store.read_all, lambda: store.put(NAME, b"private")):
+            with self.assertRaises(UserSyncError) as exc:
+                operation()
+            self.assertTrue(exc.exception.retryable)
+            self.assertNotIn(str(self.share), str(exc.exception))
+        self.assertFalse(self.share.exists())
+
+    def test_ancestor_link_replacement_does_not_redirect_writes(self):
+        root = self.share / "team"
+        root.mkdir()
+        store = folder.KeyFolderStore(root)
+        elsewhere = self.home / "elsewhere"
+        self.share.rename(elsewhere)
+        try:
+            self.share.symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            self.skipTest("Creating a symlink requires developer mode on this host")
+        with self.assertRaises(UserSyncError):
+            store.put(NAME, b"private")
+        self.assertFalse((elsewhere / "team" / "PureView Remote").exists())
+
+    def test_windows_path_validation_does_not_open_unc_or_device_paths(self):
+        for path in (r"C:\family", r"\\server\family", r"\\server\folder\team"):
+            self.assertTrue(folder._valid_key_root(PureWindowsPath(path)))
+        for path in (r"C:relative", r"\\.\pipe\name", r"\\?\C:\team", r"C:\team:stream",
+                     r"C:\team\..", r"C:\team.\other", r"\\server\folder\..\secret"):
+            self.assertFalse(folder._valid_key_root(PureWindowsPath(path)))

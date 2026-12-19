@@ -1,8 +1,8 @@
-"""Read and publish already-encrypted device records through the local OneDrive client."""
+"""Separate account and encrypted device directories in user-selected folders."""
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 import re
 import stat
 import tempfile
@@ -14,14 +14,16 @@ _RECORD = re.compile(r"pv1-[0-9a-f]{32}\.pvault")
 # OneDrive may add a computer name or " (1)" before the extension. Treat case
 # variants as conflicts too, since Windows can replace them case-insensitively.
 _COPY = re.compile(r"pv1-[0-9a-f]{32}(?:[- _.(].*)?\.pvault", re.IGNORECASE | re.ASCII)
+_ACCOUNT_RECORD = re.compile(r"pva1-[0-9a-f]{32}\.pvlist")
+_ACCOUNT_COPY = re.compile(r"pva1-[0-9a-f]{32}(?:[- _.(].*)?\.pvlist", re.IGNORECASE | re.ASCII)
 _LIMIT = 64
 _MAX_BYTES = 65536
 _UNLINKED = "未找到已登录的 OneDrive 文件夹。请检查登录状态并重新选择账户。"
-_UNSAFE = "OneDrive 目录中存在不安全的链接或文件类型。请检查后重试。"
-_CONFLICT = "OneDrive 存在设备目录冲突副本。请先备份并处理冲突，再重新同步。"
-_CHANGED = "OneDrive 文件正在变化，请稍后重新同步。"
-_OVERSIZE = "OneDrive 中的设备目录文件超过 64 KiB，已停止同步。"
-_TOO_MANY = "OneDrive 中的设备目录文件超过 64 个，已停止同步。"
+_UNSAFE = "同步目录中存在不安全的链接或文件类型。请检查后重试。"
+_CONFLICT = "同步目录存在设备列表冲突副本。请先备份并处理冲突，再重新同步。"
+_CHANGED = "设备列表文件正在变化，请稍后重新同步。"
+_OVERSIZE = "设备列表文件超过 64 KiB，已停止同步。"
+_TOO_MANY = "设备列表文件超过 64 个，已停止同步。"
 
 
 def _redirect(info: os.stat_result) -> bool:
@@ -89,16 +91,16 @@ def _record_info(path: Path) -> os.stat_result:
     return info
 
 
-def _inventory(folder: Path) -> dict[str, os.stat_result]:
+def _inventory(folder: Path, record: re.Pattern, copy: re.Pattern) -> dict[str, os.stat_result]:
     files = {}
     with os.scandir(folder) as entries:
         for entry in entries:
             name = entry.name
-            if _RECORD.fullmatch(name):
+            if record.fullmatch(name):
                 if len(files) >= _LIMIT:
                     raise UserSyncError(_TOO_MANY)
                 files[name] = _record_info(folder / name)
-            elif _COPY.fullmatch(name):
+            elif copy.fullmatch(name):
                 raise UserSyncError(_CONFLICT)
     return files
 
@@ -111,20 +113,21 @@ def _check_stable(before: os.stat_result | None, after: os.stat_result | None) -
         raise UserSyncError(_CHANGED, retryable=True)
 
 
-class FolderStore:
-    def __init__(self, root: str | Path):
+class _RecordFolder:
+    def __init__(self, root: str | Path, *, account: bool):
+        self._record, self._copy = (_ACCOUNT_RECORD, _ACCOUNT_COPY) if account else (_RECORD, _COPY)
         self.root = Path(root)
-        self._folder = self.root / "PureView Remote"
+        # A user may have shared their existing encrypted subfolder. Never put
+        # the account-only directory inside that legacy sharing boundary.
+        self._folder = self.root / ("PureView Remote - Account" if account else "PureView Remote")
         self._seen: dict[str, os.stat_result] | None = None
         self._check_root()
 
     def _check_root(self) -> None:
-        if not self.root.is_absolute() or ".." in self.root.parts or self.root not in discover_roots():
-            raise UserSyncError(_UNLINKED)
-        try:
-            _directory(self.root)
-        except (OSError, ValueError):
-            raise UserSyncError(_UNLINKED) from None
+        raise NotImplementedError
+
+    def _inventory(self):
+        return _inventory(self._folder, self._record, self._copy)
 
     def _verify_folder(self, original: os.stat_result) -> None:
         if not os.path.samestat(original, _directory(self._folder)):
@@ -138,7 +141,7 @@ class FolderStore:
             except FileNotFoundError:
                 self._seen = {}
                 return {}
-            files = _inventory(self._folder)
+            files = self._inventory()
             self._verify_folder(original)
             records = {}
             for name, info in files.items():
@@ -157,10 +160,10 @@ class FolderStore:
             self._seen = files
             return records
         except OSError:
-            raise UserSyncError("无法读取 OneDrive 设备目录，请检查网络和文件下载状态。", retryable=True) from None
+            raise UserSyncError("无法读取设备目录，请检查网络、权限和文件下载状态。", retryable=True) from None
 
     def put(self, name: str, data: bytes) -> None:
-        if not isinstance(name, str) or not _RECORD.fullmatch(name) or not isinstance(data, bytes) or not data:
+        if not isinstance(name, str) or not self._record.fullmatch(name) or not isinstance(data, bytes) or not data:
             raise UserSyncError("设备目录文件名或内容格式无效。")
         if len(data) > _MAX_BYTES:
             raise UserSyncError(_OVERSIZE)
@@ -172,7 +175,7 @@ class FolderStore:
             except FileNotFoundError:
                 self._folder.mkdir()
                 original = _directory(self._folder)
-            files = _inventory(self._folder)
+            files = self._inventory()
             # Different writers own different files. Only this writer must
             # still match what was read before the user edited the directory.
             if self._seen is not None:
@@ -190,7 +193,7 @@ class FolderStore:
                     written = os.fstat(temp.fileno())
                 self._check_root()
                 self._verify_folder(original)
-                current = _inventory(self._folder)
+                current = self._inventory()
                 if name not in current and len(current) >= _LIMIT:
                     raise UserSyncError(_TOO_MANY)
                 _check_stable(files.get(name), current.get(name))
@@ -207,4 +210,49 @@ class FolderStore:
                     pass
                 raise
         except OSError:
-            raise UserSyncError("无法写入 OneDrive 设备目录，请检查空间和同步状态。", retryable=True) from None
+            raise UserSyncError("无法写入设备目录，请检查权限、空间和同步状态。", retryable=True) from None
+
+
+class FolderStore(_RecordFolder):
+    """Registered Windows OneDrive roots. Preserve the v1.6 namespace by default."""
+    def __init__(self, root: str | Path, *, account: bool = False):
+        super().__init__(root, account=account)
+
+    def _check_root(self) -> None:
+        if not self.root.is_absolute() or ".." in self.root.parts or self.root not in discover_roots():
+            raise UserSyncError(_UNLINKED)
+        try:
+            _directory(self.root)
+        except (OSError, ValueError):
+            raise UserSyncError(_UNLINKED) from None
+
+
+def _valid_key_root(root: PurePath) -> bool:
+    if not root.is_absolute() or ".." in root.parts:
+        return False
+    if isinstance(root, PureWindowsPath):
+        if root.drive.startswith(("\\\\?\\", "\\\\.\\")):
+            return False
+        if any(":" in part or part.endswith((" ", ".")) for part in root.parts[1:]):
+            return False
+    return True
+
+
+class KeyFolderStore(_RecordFolder):
+    """An explicitly selected existing local or SMB folder, without OneDrive discovery."""
+    def __init__(self, root: str | Path):
+        super().__init__(root, account=False)
+
+    def _check_root(self) -> None:
+        # User selection is local configuration. Never resolve a path from a synced record.
+        if not _valid_key_root(self.root):
+            raise UserSyncError("请选择有效的本机或共享文件夹。")
+        try:
+            for part in (*reversed(self.root.parents), self.root):
+                _directory(part)
+        except (OSError, ValueError):
+            raise UserSyncError("无法访问所选文件夹，请检查网络、路径和权限。", retryable=True) from None
+
+    def _verify_folder(self, original: os.stat_result) -> None:
+        self._check_root()
+        super()._verify_folder(original)

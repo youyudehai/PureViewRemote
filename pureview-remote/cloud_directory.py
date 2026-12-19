@@ -1,13 +1,15 @@
-"""Encrypted, per-installation change sets for the OneDrive device directory.
+"""Per-installation changes for account and separately keyed device lists.
 
 Keep one record per edited device in each writer's file, including removals.
 Only publish local edits. Re-publishing the entire merged view would give
 other writers' edits a new tie-breaker every time a replica synchronized.
+Account lists trust OneDrive permissions. Only keyed lists use AES-GCM.
 """
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import json
 import re
 import secrets
@@ -27,6 +29,8 @@ _MAX_BYTES = 65536
 _MAX_FILES = 64
 _MAX_SEQ = (1 << 63) - 1
 _NAME = re.compile(r"pv1-[0-9a-f]{32}\.pvault")
+_ACCOUNT_NAME = re.compile(r"pva1-[0-9a-f]{32}\.pvlist")
+_ACCOUNT_SCHEMA = "PureViewRemote/account-directory"
 _INVALID = "设备列表格式无效，请检查文件和软件版本。"
 _BAD_KEY = "请输入完整的 32 位同步密钥。"
 Records = dict[str, dict]
@@ -88,14 +92,29 @@ def devices(records: Records) -> dict[str, str]:
     return {did: row["label"] for did, row in sorted(records.items()) if row["label"] is not None}
 
 
-def seal(key: str, writer: str, records: Records) -> bytes:
-    """Serialize only allowlisted fields and authenticate the original filename."""
+def _check_writer(writer: str, records: Records) -> None:
     if not isinstance(writer, str) or not re.fullmatch(r"[0-9a-f]{32}", writer):
         raise UserSyncError(_INVALID)
     _check(records)
-    plain = json.dumps(records, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(_HEADER) + _NONCE + len(plain) + 16 > _MAX_BYTES:
+
+
+def _encode(document: dict, overhead: int = 0) -> bytes:
+    plain = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plain) + overhead > _MAX_BYTES:
         raise UserSyncError("设备列表文件超过 64 KiB，无法写入。")
+    return plain
+
+
+def account_seal(writer: str, records: Records) -> bytes:
+    """Serialize public metadata only. The account file is readable JSON."""
+    _check_writer(writer, records)
+    return _encode({"schema": _ACCOUNT_SCHEMA, "version": 1, "writer": writer, "records": records})
+
+
+def seal(key: str, writer: str, records: Records) -> bytes:
+    """Serialize only allowlisted fields and authenticate the original filename."""
+    _check_writer(writer, records)
+    plain = _encode(records, overhead=len(_HEADER) + _NONCE + 16)
     nonce = secrets.token_bytes(_NONCE)
     aad = _HEADER + f"pv1-{writer}.pvault".encode("ascii")
     return _HEADER + nonce + _cipher(key).encrypt(nonce, plain, aad)
@@ -108,34 +127,62 @@ def _unique(pairs: list) -> dict:
     return result
 
 
+def _decode(plain: bytes) -> dict:
+    try:
+        doc = json.loads(plain.decode("utf-8"), object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        raise UserSyncError(_INVALID) from None
+    if not isinstance(doc, dict):
+        raise UserSyncError(_INVALID)
+    return doc
+
+
+def _account_open(name: str, blob: bytes) -> Records:
+    doc = _decode(blob)
+    if (doc.keys() != {"schema", "version", "writer", "records"}
+            or doc["schema"] != _ACCOUNT_SCHEMA
+            or type(doc["version"]) is not int or doc["version"] != 1
+            or doc["writer"] != name.removeprefix("pva1-").removesuffix(".pvlist")):
+        raise UserSyncError(_INVALID)
+    return doc["records"]
+
+
 def _open(cipher: AESGCM, name: str, blob: bytes) -> Records:
     start = len(_HEADER) + _NONCE
-    if (not isinstance(blob, bytes) or not start + 16 < len(blob) <= _MAX_BYTES
-            or not blob.startswith(_HEADER)):
+    if len(blob) <= start + 16 or not blob.startswith(_HEADER):
         raise UserSyncError(_INVALID)
     try:
         plain = cipher.decrypt(blob[len(_HEADER):start], blob[start:], _HEADER + name.encode("ascii"))
-        records = json.loads(plain.decode("utf-8"), object_pairs_hook=_unique)
     except InvalidTag:
         raise UserSyncError("无法验证设备列表，请检查同步密钥是否一致，或文件是否损坏。") from None
-    except (ValueError, RecursionError):
-        raise UserSyncError(_INVALID) from None
-    _check(records)
-    return records
+    return _decode(plain)
 
 
-def merge(key: str, blobs: dict[str, bytes]) -> Records:
+def _merge(blobs: dict[str, bytes], pattern: re.Pattern, decode: Callable[[str, bytes], Records]) -> Records:
     """Newest counter wins. Ties prefer deletion, then the larger writer ID."""
     if not isinstance(blobs, dict) or len(blobs) > _MAX_FILES:
         raise UserSyncError("设备列表文件无效或超过 64 个。")
-    if any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in blobs):
+    if any(not isinstance(name, str) or not pattern.fullmatch(name)
+           or not isinstance(blob, bytes) or not 0 < len(blob) <= _MAX_BYTES for name, blob in blobs.items()):
         raise UserSyncError(_INVALID)
-    cipher = _cipher(key)
     merged = {}
     # Ascending writer ID and >= resolve ties independently of OneDrive order.
     for name in sorted(blobs):
-        for did, row in _open(cipher, name, blobs[name]).items():
+        records = decode(name, blobs[name])
+        _check(records)
+        for did, row in records.items():
             prev = merged.get(did)
             if prev is None or (row["seq"], row["label"] is None) >= (prev["seq"], prev["label"] is None):
                 merged[did] = row
     return merged
+
+
+def account_merge(blobs: dict[str, bytes]) -> Records:
+    """Read only the account namespace, without generating or asking for a key."""
+    return _merge(blobs, _ACCOUNT_NAME, _account_open)
+
+
+def merge(key: str, blobs: dict[str, bytes]) -> Records:
+    """Read only authenticated, independently keyed changes."""
+    cipher = _cipher(key)
+    return _merge(blobs, _NAME, lambda name, blob: _open(cipher, name, blob))

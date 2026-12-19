@@ -1,7 +1,7 @@
-"""Microsoft Graph storage for encrypted records in a personal OneDrive app folder.
+"""Microsoft Graph storage for device records in a personal OneDrive app folder.
 
 Use one GraphStore per signed-in account with delegated Files.ReadWrite.AppFolder.
-Only encrypted records and their version tags are cached in memory. The caller
+Only the selected namespace and its version tags are cached in memory. The caller
 owns the retry budget and must repeat the complete read/merge/write on conflicts.
 """
 from __future__ import annotations
@@ -21,7 +21,6 @@ from cloud_errors import UserSyncError
 
 _DRIVE = "https://graph.microsoft.com/v1.0/me/drive"
 _ITEMS = _DRIVE + "/items/"
-_NAME = re.compile(r"pv1-[0-9a-f]{32}\.pvault")
 _MAX_FILE = 65536
 _MAX_FILES = 64
 _INVALID = "OneDrive 返回的设备目录信息无效，已停止同步。"
@@ -147,7 +146,25 @@ class _File:
         return cls(_id(item), size, tag, content_tag)
 
 
-def _inventory(session, token, folder):
+@dataclass(frozen=True)
+class _Namespace:
+    prefix: str
+    suffix: str
+
+    def matches(self, name: str) -> bool:
+        return (name.startswith(self.prefix) and name.endswith(self.suffix)
+                and re.fullmatch(r"[0-9a-f]{32}", name[len(self.prefix):-len(self.suffix)]) is not None)
+
+    def conflict(self, name: str) -> bool:
+        normalized = name.lower()
+        return normalized.startswith(self.prefix) or normalized.endswith(self.suffix)
+
+
+_VAULT = _Namespace("pv1-", ".pvault")
+_ACCOUNT = _Namespace("pva1-", ".pvlist")
+
+
+def _inventory(session, token, folder, namespace):
     children = _ITEMS + folder + "/children"
     url = children + "?$select=id,name,size,file,eTag,cTag,folder,remoteItem,deleted&$top=100"
     files, ids, visited = {}, set(), set()
@@ -166,8 +183,8 @@ def _inventory(session, token, folder):
             name = item.get("name")
             if not isinstance(name, str):
                 raise UserSyncError(_INVALID)
-            if not _NAME.fullmatch(name):
-                if name.lower().startswith("pv1-") or name.lower().endswith(".pvault"):
+            if not namespace.matches(name):
+                if namespace.conflict(name):
                     raise UserSyncError(_CONFLICT)
                 continue
             record = _File.parse(item)
@@ -186,8 +203,9 @@ def _inventory(session, token, folder):
 
 
 class GraphStore:
-    def __init__(self, access_token: Callable[[], str]):
+    def __init__(self, access_token: Callable[[], str], *, account: bool = False):
         self._access_token = access_token
+        self._namespace = _ACCOUNT if account else _VAULT
         self._folder = None
         self._cache: dict[str, tuple[_File, bytes]] = {}
 
@@ -212,7 +230,7 @@ class GraphStore:
             if not isinstance(root.get("folder"), dict) or root.get("remoteItem") is not None:
                 raise UserSyncError(_INVALID)
             folder = _id(root)
-            files = _inventory(session, token, folder)
+            files = _inventory(session, token, folder, self._namespace)
             records = {}
             for name, meta in files.items():
                 cached = self._cache.get(name) if previous == folder else None
@@ -228,7 +246,7 @@ class GraphStore:
         return {name: data for name, (_, data) in records.items()}
 
     def put(self, name: str, data: bytes) -> None:
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or not isinstance(data, bytes) or not data:
+        if not isinstance(name, str) or not self._namespace.matches(name) or not isinstance(data, bytes) or not data:
             raise UserSyncError("设备目录文件名或内容格式无效。")
         if len(data) > _MAX_FILE:
             raise UserSyncError(_OVERSIZE)

@@ -12,6 +12,7 @@ from onedrive_graph import GraphStore
 DRIVE = "https://graph.microsoft.com/v1.0/me/drive"
 CHILDREN = DRIVE + "/items/A1!100/children"
 NAME = "pv1-" + "a" * 32 + ".pvault"
+ACCOUNT = "pva1-" + "a" * 32 + ".pvlist"
 TOKEN = "synthetic-token"
 CDN = "https://b0mpua-by3301.files.1drv.com/test?sig=mock-signature"
 
@@ -55,6 +56,53 @@ class GraphStoreTests(unittest.TestCase):
         else:
             self.assertNotIn("Authorization", options["headers"])
         return method, url, options
+
+    def test_independent_account_and_vault_inventories(self):
+        account = GraphStore(lambda: TOKEN, account=True)
+        for store, selected, ignored in ((account, ACCOUNT, NAME), (self.store, NAME, ACCOUNT)):
+            with self.subTest(selected=selected):
+                self.request.reset_mock()
+                self.request.side_effect = [
+                    root(), page(record(name=ignored, size=65537), record(name=ignored.upper()),
+                                 record(name=selected, id="A1!102")), response(b"abc")]
+                self.assertEqual(store.read_all(), {selected: b"abc"})
+                self.assertEqual(self.call(2)[:2], ("GET", DRIVE + "/items/A1!102/content"))
+                with self.assertRaises(UserSyncError):
+                    store.put(ignored, b"xyz")
+                self.assertEqual(self.request.call_count, 3)
+
+    def test_account_create_and_update_do_not_touch_vault(self):
+        store = GraphStore(lambda: TOKEN, account=True)
+        item = record(name=ACCOUNT, id="A1!102")
+        self.request.side_effect = [root(), page(record()), response(item, 201),
+                                    response(item), response(dict(item, eTag='"new"'))]
+        store.put(ACCOUNT, b"abc")
+        method, url, opts = self.call(2)
+        self.assertEqual((method, url), ("PUT", DRIVE + "/items/A1!100:/" + ACCOUNT +
+                                       ":/content?@microsoft.graph.conflictBehavior=fail"))
+        self.assertEqual(opts["headers"]["If-None-Match"], "*")
+        store.put(ACCOUNT, b"xyz")
+        method, url, opts = self.call(4)
+        self.assertEqual((method, url), ("PUT", DRIVE + "/items/A1!102/content"))
+        self.assertEqual(opts["headers"]["If-Match"], item["eTag"])
+
+    def test_account_filename_validation_conflicts_and_limits(self):
+        store = GraphStore(lambda: TOKEN, account=True)
+        for name in (ACCOUNT.upper(), ACCOUNT.replace(".pvlist", " (1).pvlist"),
+                     "pva1-wrong.pvlist", "../" + ACCOUNT, ACCOUNT + "\n"):
+            with self.subTest(name=name):
+                self.request.side_effect = [root(), page(record(name=name))]
+                with self.assertRaisesRegex(UserSyncError, "冲突"):
+                    store.read_all()
+                with self.assertRaises(UserSyncError):
+                    store.put(name, b"abc")
+        self.request.side_effect = [root(), page(*(record(name=f"pva1-{n:032x}.pvlist", id=f"ID!{n}")
+                                                  for n in range(65)))]
+        with self.assertRaisesRegex(UserSyncError, "64 个"):
+            store.read_all()
+        self.request.side_effect = [root(), page(record(name=ACCOUNT, size=65537))]
+        with self.assertRaisesRegex(UserSyncError, "64 KiB"):
+            store.read_all()
 
     def test_private_folder_pagination_cdn_and_ciphertext_cache(self):
         item = record()

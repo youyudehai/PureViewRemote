@@ -506,7 +506,7 @@ class PureViewGUI:
         self._action(footer, "退出程序", self._quit, fill=BG, fg=MUTED, pixels=28).pack(side="right")
         self.lbl_tray = self._caption(footer, "主窗口 × 收至托盘")
         self.lbl_tray.pack(side="right", padx=p(12))
-        self.btn_sync = self._action(footer, "OneDrive  ·  未启用", lambda: self._devices().show(),
+        self.btn_sync = self._action(footer, "设备同步  ·  未启用", lambda: self._devices().show(),
                                      fill=BG, fg=MUTED, pixels=28, padx=6)
         self.btn_sync.pack(side="left", padx=(0, p(12)))
         self._action(footer, "关于与帮助", lambda: self._devices().about(), fill=BG, fg=MUTED,
@@ -555,7 +555,12 @@ class PureViewGUI:
                 apply_theme(event.widget, self._theme)
 
         self.root.bind_class("Toplevel", "<Map>", theme_dialog, add="+")
+        self.root.bind("<Destroy>", self._dispose_images, add="+")
         self._paint_theme()
+
+    def _dispose_images(self, event):
+        if event.widget is self.root:
+            self._brand = self._qr_photo = None
 
     def _build_host_card(self, parent) -> None:
         p = self._px
@@ -1742,14 +1747,15 @@ def _run_self_test() -> int:
         checks.append(f"data_dir={DATA_DIR}")
         # Exercise the frozen sync stack without accessing a user's profile or cloud.
         import certifi
-        from cloud_directory import new_key, merge, seal, change
+        from cloud_directory import new_key, merge, seal, change, account_merge, account_seal
         from onedrive_auth import MicrosoftLogin
         from onedrive_graph import GraphStore
-        from onedrive_folder import FolderStore
+        from onedrive_folder import FolderStore, KeyFolderStore
         from device_center import DeviceCenter
         sync_key, writer = new_key(), "a" * 32
         sample = change({}, "12345678", "设备")
         assert merge(sync_key, {f"pv1-{writer}.pvault": seal(sync_key, writer, sample)}) == sample
+        assert account_merge({f"pva1-{writer}.pvlist": account_seal(writer, sample)}) == sample
         assert os.path.isfile(certifi.where()) and MicrosoftLogin and GraphStore and FolderStore and DeviceCenter
         checks.append("onedrive_offline_ok=True")
 
@@ -1806,6 +1812,10 @@ def _run_self_test() -> int:
             from client_tunnel import _launch_viewer
 
             with tempfile.TemporaryDirectory() as folder:
+                shared = KeyFolderStore(folder)
+                assert shared.read_all() == {}
+                shared.put(f"pv1-{writer}.pvault", seal(sync_key, writer, sample))
+                assert merge(sync_key, shared.read_all()) == sample
                 from cloud_sync import LocalProfile
                 profile = LocalProfile(Path(folder) / "onedrive.bin")
                 profile.write({"key": sync_key})

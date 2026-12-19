@@ -1,4 +1,4 @@
-"""Single-worker OneDrive address book. No host, control or viewer dependencies."""
+"""Separate account and shared-key address books. No remote access credentials."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -14,11 +14,14 @@ import uuid
 from access_keys import _dpapi
 import cloud_directory as directory
 from cloud_errors import UserSyncError
-from onedrive_folder import FolderStore, discover_roots
+from onedrive_folder import FolderStore, KeyFolderStore, discover_roots
 
+ACCOUNT_MODES = ("account_folder", "account_graph")
+LEGACY_MODES = ("folder", "graph")
+KEY_MODES = (*LEGACY_MODES, "shared")
 _NAMESPACE = b"PureViewRemote/OneDrive/v1\0"
-_LOCAL_ERROR = "本机同步资料无法读取。请使用原 Windows 账户，或断开同步后用同步密钥重新加入。"
-_MISSING = "同步文件尚未全部到达，已保留本机列表。请检查 OneDrive 同步状态后刷新。"
+_LOCAL_ERROR = "本机同步资料无法读取。请使用原 Windows 账户，或断开同步后重新设置。"
+_MISSING = "同步文件尚未全部到达，已保留本机列表。请检查目录同步状态后刷新。"
 _CHANGED = "另一窗口已更改本机同步资料。已重新读取，请确认后重试。"
 
 
@@ -37,6 +40,14 @@ class Snapshot:
     items: dict[str, str] = field(default_factory=dict)
     checked: float = 0
     recovery: bool = False
+
+    @property
+    def uses_account(self):
+        return self.mode in ACCOUNT_MODES
+
+    @property
+    def legacy(self):
+        return self.mode in LEGACY_MODES
 
 
 class LocalProfile:
@@ -151,8 +162,14 @@ class SyncService:
             data = self.local.read()
             if data is None:
                 return
-            if (data["mode"] not in ("graph", "folder") or directory.clean_key(data["key"]) != data["key"]
-                    or uuid.UUID(data["writer"]).hex != data["writer"] or not isinstance(data["sources"], list)):
+            mode = data["mode"]
+            if mode in KEY_MODES:
+                if directory.clean_key(data["key"]) != data["key"]:
+                    raise ValueError
+            elif mode not in ACCOUNT_MODES or "key" in data:
+                raise ValueError
+            if (uuid.UUID(data["writer"]).hex != data["writer"] or not isinstance(data["sources"], list)
+                    or not isinstance(data["location"], str) or not data["location"]):
                 raise ValueError
             self.state = self._snapshot(data)
             self._data = data
@@ -190,16 +207,27 @@ class SyncService:
             self.state = Snapshot()
 
     def key(self):
+        if not self._data or self.state.mode not in KEY_MODES:
+            raise UserSyncError("此同步方式没有同步密钥。")
         return self._data["key"]
 
     def _open(self, data, interactive=False):
-        if data["mode"] == "folder":
+        mode = data["mode"]
+        if mode == "shared":
+            return KeyFolderStore(data["location"]), None
+        if mode == "account_folder":
+            return FolderStore(data["location"], account=True), None
+        if mode == "folder":
             return FolderStore(data["location"]), None
+        if mode not in ("graph", "account_graph"):
+            raise UserSyncError("请选择同步方式。")
         from onedrive_auth import MicrosoftLogin
         from onedrive_graph import GraphStore
         login = MicrosoftLogin(data["location"], data["cache"], data["identity"])
         if interactive:
             login.sign_in()
+        if mode == "account_graph":
+            return GraphStore(login.token, account=True), login
         return GraphStore(login.token), login
 
     def _save(self, data, login):
@@ -212,32 +240,77 @@ class SyncService:
             self._data = data
         self.state = state
 
+    def setup_account(self, mode, location, label):
+        """An explicit enrollment does not require a second machine or any pairing secret."""
+        if mode not in ACCOUNT_MODES:
+            raise UserSyncError("请选择 OneDrive 账号来源。")
+        self._enroll(mode, location, label)
+
     def setup(self, mode, location, key, label, create):
-        if self._data or self.state.recovery or mode not in ("folder", "graph"):
+        if mode not in KEY_MODES:
+            raise UserSyncError("请选择密钥同步目录。")
+        self._enroll(mode, location, label, key, create)
+
+    def _enroll(self, mode, location, label, key=None, create=False):
+        if self._data or self.state.recovery:
             raise UserSyncError("请先断开当前同步。")
         with self.local.lock():
             self._check_current()
             self._setup(mode, location, key, label, create)
 
     def _setup(self, mode, location, key, label, create):
-        data = dict(mode=mode, location=location, account=location if mode == "folder" else "",
-                    key=directory.clean_key(key), writer=uuid.uuid4().hex, cache="", identity="",
+        if not location:
+            raise UserSyncError("请选择同步目录或填写客户端 ID。")
+        location = str(location)
+        data = dict(mode=mode, location=location, account=location if mode not in ("graph", "account_graph") else "",
+                    writer=uuid.uuid4().hex, cache="", identity="",
                     records={}, sources=[], checked=0)
+        if mode in KEY_MODES:
+            data["key"] = directory.clean_key(key)
         if label is None:
             raise UserSyncError("请设置本机名称。")
-        directory.change({}, self.did, label)
+        label = directory.change({}, self.did, label)[self.did]["label"]
         store, login = self._open(data, interactive=True)
         blobs = store.read_all()
-        if create and blobs:
-            raise UserSyncError("已有加密列表。请选「加入已有列表」，输入第一台电脑上的同步密钥。")
-        if not create and not blobs:
-            raise UserSyncError("还没找到列表。请确认两端账户和方式一致，等 OneDrive 同步完成再加入。")
-        records = directory.merge(data["key"], blobs)
-        # Persist the only local copy of the key BEFORE publishing anything.
+        if mode in KEY_MODES:
+            if create and blobs:
+                raise UserSyncError("已有加密列表。请选「加入已有列表」，输入原同步密钥。")
+            if not create and not blobs:
+                raise UserSyncError("还没找到加密列表。请确认两端选择了同一目录并等待文件同步完成。")
+        records = self._merge(data, blobs)
+        # Persist the protected profile (including any new key) before the first write.
         data.update(records=records, sources=sorted(blobs))
         self._save(data, login)
         self._store, self._login = store, login
-        self._apply(blobs, records, self.did, label)
+        # A re-login must not replace an existing friendly name with the Windows hostname.
+        existing = records.get(self.did, {}).get("label")
+        self._apply(blobs, records, self.did, existing if mode in ACCOUNT_MODES and existing else label)
+
+    def migrate_account(self):
+        """Explicit, one-way v1.6 upgrade on the original provider. Leave encrypted files untouched."""
+        if not self.state.legacy:
+            raise UserSyncError("仅能从已解锁的 v1.6 列表转入原 OneDrive 账号。")
+        with self.local.lock():
+            self._check_current()
+            confirmed = self.state.items
+            self._refresh(False, None, None)
+            if self.state.items != confirmed:
+                raise UserSyncError("原列表已有变更，请核对设备后重新确认。", retryable=True)
+            old = self._data
+            data = dict(mode="account_" + old["mode"], writer=uuid.uuid4().hex,
+                        location=old["location"], account=old["account"],
+                        cache=old["cache"], identity=old["identity"])
+            store, login = self._open(data)
+            blobs = store.read_all()
+            records = directory.account_merge(blobs)
+            # Preserve newer account-side choices, including explicit removals.
+            missing = {did: label for did, label in confirmed.items() if did not in records}
+            self._publish(data, store, blobs, records, missing)
+            try:
+                self._save(data, login)
+            except UserSyncError:
+                raise UserSyncError("账号目录已更新，但本机切换失败，仍保留原加密列表。请检查存储空间后重试。") from None
+            self._store, self._login = store, login
 
     def refresh(self, *, sign_in=False, target=None, label=None):
         if not self._data:
@@ -253,7 +326,7 @@ class SyncService:
         previous = self._data["records"]
         if not set(self._data["sources"]).issubset(blobs):
             raise UserSyncError(_MISSING, retryable=True)
-        records = directory.merge(self.key(), blobs)
+        records = self._merge(self._data, blobs)
         for did, old in previous.items():
             new = records.get(did)
             if (not new or new["seq"] < old["seq"] or
@@ -269,17 +342,29 @@ class SyncService:
 
     def _apply(self, blobs, records, target=None, label=None):
         data = dict(self._data)
-        if target is not None and records.get(target, {}).get("label") != label:
-            records = directory.change(records, target, label)
+        edits = {target: label} if target is not None and records.get(target, {}).get("label") != label else {}
+        self._publish(data, self._store, blobs, records, edits)
+        self._save(data, self._login)
+
+    @staticmethod
+    def _merge(data, blobs):
+        if data["mode"] in ACCOUNT_MODES:
+            return directory.account_merge(blobs)
+        return directory.merge(data["key"], blobs)
+
+    def _publish(self, data, store, blobs, records, edits):
+        if edits:
+            account = data["mode"] in ACCOUNT_MODES
             writer = data["writer"]
-            name = f"pv1-{writer}.pvault"
+            name = f"pva1-{writer}.pvlist" if account else f"pv1-{writer}.pvault"
             if name not in blobs and len(blobs) >= 64:
                 raise UserSyncError("同步文件已达 64 个，不能再添加设备。")
-            # Never republish another writer's entries under a new identifier.
-            own = directory.merge(data["key"], {name: blobs[name]}) if name in blobs else {}
-            own[target] = records[target]
-            payload = directory.seal(data["key"], writer, own)
-            self._store.put(name, payload)
+            own = self._merge(data, {name: blobs[name]}) if name in blobs else {}
+            for did, label in edits.items():
+                records = directory.change(records, did, label)
+                own[did] = records[did]
+            payload = (directory.account_seal(writer, own) if account
+                       else directory.seal(data["key"], writer, own))
+            store.put(name, payload)
             blobs[name] = payload
         data.update(records=records, sources=sorted(blobs), checked=time.time())
-        self._save(data, self._login)
