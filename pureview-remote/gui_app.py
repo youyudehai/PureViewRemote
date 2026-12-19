@@ -37,6 +37,7 @@ from pairing import (
 from paths import RESOURCE_DIR
 from server import PureViewServer
 from tray_icon import TrayIcon
+from version_info import PRODUCT_NAME, VERSION
 
 log = logging.getLogger("pureview.gui")
 
@@ -313,7 +314,7 @@ class PureViewGUI:
         self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
-        self.root.title("PureView Remote v1.5.3")
+        self.root.title(f"{PRODUCT_NAME} v{VERSION}")
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
@@ -331,6 +332,7 @@ class PureViewGUI:
         _apply_windows_dark_titlebar(self.root)
 
         self._build_ui()
+        self._devices().start()
 
         self.host = _HostEngine(
             config=self.config,
@@ -459,6 +461,12 @@ class PureViewGUI:
         dark = self._theme == "dark"
         self.btn_theme.style(text="浅色模式" if dark else "暗黑模式", symbol="sun" if dark else "moon")
 
+    def _devices(self):
+        if getattr(self, "_device_center", None) is None:
+            from device_center import DeviceCenter
+            self._device_center = DeviceCenter(self)
+        return self._device_center
+
     def _build_ui(self) -> None:
         self._theme = read_theme()
         factor = scale(self.root)
@@ -480,18 +488,29 @@ class PureViewGUI:
             icon(header, "screen", size=32).pack(side="left", padx=(0, p(9)))
         self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
         self._caption(header, " Remote", size=16, fg="#b4c0de").pack(side="left")
-        self._caption(header, "v1.5.3", size=9).pack(side="left", padx=p(10), pady=(p(5), 0))
+        self._action(header, f"v{VERSION}", lambda: self._devices().about(), fg=ACCENT,
+                     pixels=24, size=8, padx=8).pack(side="left", padx=p(10), pady=(p(5), 0))
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=34).pack(side="right")
         self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=34)
         self.btn_theme.pack(side="right", padx=p(9))
+        self.btn_devices = self._action(header, "我的设备", lambda: self._devices().show(),
+                                        symbol="cloud", pixels=34, fg=ACCENT, fill="#283b70", bold=True)
+        self.btn_devices.pack(side="right")
         self.lbl_hw = self._caption(header, "正在读取显示设备…", anchor="e", width=1)
-        self.lbl_hw.pack(side="right", fill="x", expand=True, padx=p(18))
+        self.lbl_hw.pack(side="right", fill="x", expand=True, padx=p(10))
+        self._hardware = ()
+        self.lbl_hw.bind("<Configure>", lambda event: self._fit_hardware())
 
         footer = tk.Frame(self.root, bg=BG)
         footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
         self._action(footer, "退出程序", self._quit, fill=BG, fg=MUTED, pixels=28).pack(side="right")
         self.lbl_tray = self._caption(footer, "主窗口 × 收至托盘")
         self.lbl_tray.pack(side="right", padx=p(12))
+        self.btn_sync = self._action(footer, "OneDrive  ·  未启用", lambda: self._devices().show(),
+                                     fill=BG, fg=MUTED, pixels=28, padx=6)
+        self.btn_sync.pack(side="left", padx=(0, p(12)))
+        self._action(footer, "关于与帮助", lambda: self._devices().about(), fill=BG, fg=MUTED,
+                     pixels=28, padx=6).pack(side="right")
         self.lbl_log = self._caption(footer, "就绪", anchor="w", width=1)
         self.lbl_log.pack(side="left", fill="x", expand=True)
 
@@ -778,16 +797,30 @@ class PureViewGUI:
         self._refresh_recent_list()
 
     # ---------------- Background / Callback Bridges ----------------
+    def _fit_hardware(self, details=None):
+        if details:
+            self._hardware = details
+        if self._hardware:
+            width = self.lbl_hw.winfo_width()
+            font = self.lbl_hw["font"]
+            text = next((value for value in self._hardware
+                         if self.root.tk.call("font", "measure", font, value) <= width), "")
+            if text != self.lbl_hw["text"]:
+                self.lbl_hw.configure(text=text)
+
     def _probe_hardware_bg(self) -> None:
         try:
             gpu = detect_gpu_info()
             mons = list_monitors()
             m0 = mons[0]
             nv = [k.upper() for k, ok in gpu.get("nvenc", {}).items() if ok]
-            txt = f"{gpu.get('gpu_name')} ({'/'.join(nv) or 'CPU'}) · {m0.width}×{m0.height} @{m0.refresh_hz}Hz"
-            self.root.after(0, lambda: self.lbl_hw.configure(text=txt))
+            name = gpu.get("gpu_name") or "CPU"
+            display = f"{m0.width}×{m0.height} @{m0.refresh_hz}Hz"
+            details = (f"{name} ({'/'.join(nv) or 'CPU'}) · {display}", f"{name} · {display}", display)
+            self.root.after(0, self._fit_hardware, details)
         except Exception:
-            pass
+            if not self._exiting:
+                self.root.after(0, self._fit_hardware, ("显示信息暂不可用",))
 
     def _log_from_thread(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -1210,7 +1243,11 @@ class PureViewGUI:
             kind = "密码" if method == "password" else "授权码"
             note = self._caption(row, ("已存" if item.get("protected_credential") else "需输入") + kind, size=8)
             note.pack(side="left", padx=p(11))
-            for part in (row, pc, label, note):
+            center = getattr(self, "_device_center", None)
+            title = center.state.items.get(did, "") if center else ""
+            alias = self._caption(row, title, size=8, fg=ACCENT, anchor="w", width=1)
+            alias.pack(side="left", expand=True, fill="x")
+            for part in (row, pc, label, note, alias):
                 part.configure(cursor="hand2")
                 part.bind("<Button-1>", lambda ev, entry=item: self._on_recent_select(entry))
                 part.bind("<Double-Button-1>", lambda ev, callback=connect: callback())
@@ -1230,7 +1267,7 @@ class PureViewGUI:
         if not credential:
             kind = "连接密码" if method == "password" else "授权码"
             self.lbl_client_status.configure(
-                text=f"请重新输入{kind}，勾选记住后可直接重连", fg=themed(self.root, WARN)
+                text=f"请输入{kind}，勾选记住后可直接重连", fg=themed(self.root, WARN)
             )
             self.entry_target_pin.focus_set()
             return
@@ -1658,6 +1695,8 @@ class PureViewGUI:
         if self._exiting:
             return
         self._exiting = True
+        if getattr(self, "_device_center", None):
+            self._device_center.stop()
         if getattr(self, "_diagnostics", None):
             self._diagnostics.stop.set()
         self.tray.stop()
@@ -1701,6 +1740,18 @@ def _run_self_test() -> int:
         checks.append(f"frozen={is_frozen()}")
         checks.append(f"resource_dir={RESOURCE_DIR}")
         checks.append(f"data_dir={DATA_DIR}")
+        # Exercise the frozen sync stack without accessing a user's profile or cloud.
+        import certifi
+        from cloud_directory import new_key, merge, seal, change
+        from onedrive_auth import MicrosoftLogin
+        from onedrive_graph import GraphStore
+        from onedrive_folder import FolderStore
+        from device_center import DeviceCenter
+        sync_key, writer = new_key(), "a" * 32
+        sample = change({}, "12345678", "设备")
+        assert merge(sync_key, {f"pv1-{writer}.pvault": seal(sync_key, writer, sample)}) == sample
+        assert os.path.isfile(certifi.where()) and MicrosoftLogin and GraphStore and FolderStore and DeviceCenter
+        checks.append("onedrive_offline_ok=True")
 
         index_html = RESOURCE_DIR / "web" / "index.html"
         assert index_html.is_file(), f"Missing web/index.html at {index_html}"
@@ -1755,6 +1806,11 @@ def _run_self_test() -> int:
             from client_tunnel import _launch_viewer
 
             with tempfile.TemporaryDirectory() as folder:
+                from cloud_sync import LocalProfile
+                profile = LocalProfile(Path(folder) / "onedrive.bin")
+                profile.write({"key": sync_key})
+                assert profile.read() == {"key": sync_key}
+                profile.clear()
                 path = Path(folder) / "controller.key"
                 identity = load_controller_key(path)
                 assert identity is not None, "DPAPI storage failed"

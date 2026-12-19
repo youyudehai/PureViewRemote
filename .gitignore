@@ -23,3 +23,8 @@ PureViewRemote_Data/
 
 # Local launcher / F8 theme
 appearance.txt
+
+# Private OneDrive directory and local protected profile
+*.pvault
+onedrive.bin
+onedrive.lock

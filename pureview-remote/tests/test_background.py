@@ -86,7 +86,7 @@ class WindowTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows Tk")
     def test_windows_main_window_closes_to_tray_and_restores_without_network(self):
-        with (patch.object(gui_app.AppConfig, "load", return_value=self.gui.config),
+        with (patch("device_center.DeviceCenter.start"), patch.object(gui_app.AppConfig, "load", return_value=self.gui.config),
               patch.object(gui_app, "_HostEngine"),
               patch.object(gui_app, "TrayIcon"),
               patch.object(gui_app.PureViewGUI, "_probe_hardware_bg")):

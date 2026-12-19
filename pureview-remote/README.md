@@ -6,7 +6,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 - **请在被控电脑旁升级。** 从托盘退出两端程序，替换 EXE 后原配置会保留。先验证能重新连接，再离开被控电脑。
 - v1.2、v1.3 主动开启的 16 位随机码仍可免确认直连，界面显示「随机码直连」。取消勾选可恢复逐次确认，也可点「设置连接密码」切换模式。v1.1 及更早版本的默认直连会恢复为逐次确认。
-- 单文件版通常将数据保存在 `%APPDATA%\PureViewRemote`。若目录不可写，依次检查 EXE 同级的 `PureViewRemote_Data` 和 `%USERPROFILE%\PureViewRemote`。源码版使用本目录。
+- 单文件版通常将数据保存在 `%APPDATA%\PureViewRemote`。若目录不可写，依次检查 EXE 同级的 `PureViewRemote_Data` 和 `%USERPROFILE%\PureViewRemote`。源码版使用本目录。可选的 OneDrive 同步状态另存于 `%LOCALAPPDATA%\PureViewRemote\onedrive.bin`，请勿复制到别的电脑或上传。
 - 若配置或密钥曾外泄，先退出程序，将数据目录中的 `config.json`、`certs` 和 `controller.key` 移到安全的离线位置。在其他被控电脑上撤销该控制端的长期授权。重新打开后使用新设备码、授权码、组网密钥和证书配对，重新设置独立密码。不要恢复旧凭据或上传配置、证书、密钥和日志。
 
 ## 使用成品
@@ -22,6 +22,20 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 | F11 或 Alt+Enter | 切换全屏 |
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
+
+### 我的设备
+
+从 v1.6 起，可以选择用 OneDrive 同步设备目录。两台电脑各自启用，使用同一 OneDrive 账户、同一种同步方式和同一把同步密钥。每台电脑只在主动加入时添加本机。已登录 Windows OneDrive 的用户可直接选择本机同步文件夹，无需注册 Microsoft 应用。
+
+| 功能 | 保存内容 | 适用范围 |
+| --- | --- | --- |
+| 我的设备 | 设备名称、设备码和移除记录 | 主动加入同一加密目录的电脑 |
+| 最近连接 | 本机的连接历史及明确选择记住的凭据 | 当前 Windows 用户 |
+| 长期授权 | 被控端批准的设备身份 | 作出授权的被控电脑 |
+
+同步后可以重命名、移除设备或选择目标发起连接。列表中的设备可能已关机。首次连接仍要通过授权码或连接密码验证，同步密钥不能用于登录远程电脑。移除设备或断开同步不会撤销远控权限。
+
+请参阅 [OneDrive 设置、同步密钥与隐私](ONEDRIVE.md)。如需在应用内登录个人 Microsoft 账户，另见 [注册公共客户端](ONEDRIVE.md#client-id)。
 
 ### 最近连接
 
@@ -88,7 +102,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 ### 自动选择更稳定的中继
 
-控制端使用 v1.5.3，被控端至少使用 v1.5.2。通过设备码跨网连接，在 **F8 → 连接线路** 保持「自动（P2P 直连优先）」。若已手动指定节点，选回自动并点「切换线路」。
+控制端使用 v1.5.3 或更新版本，被控端至少使用 v1.5.2。通过设备码跨网连接，在 **F8 → 连接线路** 保持「自动（P2P 直连优先）」。若已手动指定节点，选回自动并点「切换线路」。
 
 - **准备备用中继**。在两端「节点设置」保存至少两个不同的、允许中继的 TCP 或 UDP 节点。默认节点的 TCP 和 UDP 共用一个地址和端口，只算一个。若希望自动尝试上海电信，请在两端勾选、保存并重新连接。单独在 F8 中手动试用过的公共节点不会因此加入自动候选。
 - **识别卡顿**。在已确认中继的桌面会话中，控制端每秒统计窗口实际显示的新帧、停顿、被控端输出帧率、解码耗时、视频补传和 RTT。只在本机传递汇总数据。窗口最小化、切换编码器、明显的本机解码或显示过载等情形会暂停评估或重新采样。
@@ -128,6 +142,12 @@ py -3.12 -m venv .venv
 开发时先运行 `python build_hdr.py` 构建并自检显卡转换组件，再用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。可选的下载与防火墙脚本不属于正常启动步骤。
 
 ## 离线回归测试
+
+在 Windows 构建环境中可单独检查 v1.6 的设备目录和 EXE 版本信息。这里使用临时文件和模拟的 Microsoft 服务响应，不要求登录 OneDrive，也不验证实际账户的云端读写。完整测试清单见 [Windows 构建工作流](../.github/workflows/windows.yml) 的 `Offline regression tests` 步骤。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_exe_metadata
+```
 
 安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 

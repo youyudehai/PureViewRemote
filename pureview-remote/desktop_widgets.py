@@ -139,6 +139,11 @@ def _symbol(name, size, color):
         rect(2, 3, 22, 17)
         line(12, 16, 12, 21)
         line(7, 21, 17, 21)
+    elif name == "cloud":
+        d.arc((4, 32, 50, 79), 88, 267, fill=color, width=7)
+        d.arc((21, 15, 78, 72), 188, 348, fill=color, width=7)
+        d.arc((51, 37, 93, 79), 265, 452, fill=color, width=7)
+        line(6, 19, 18, 19)
     elif name == "link":
         line(3, 8, 20, 8, 15, 3)
         line(21, 16, 4, 16, 9, 21)

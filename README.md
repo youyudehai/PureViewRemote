@@ -4,9 +4,19 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.5.3 自动选路兼顾画面流畅度
+## v1.6 我的设备
 
-控制端升级到 v1.5.3，被控端至少使用 v1.5.2。要在默认中继和上海电信之间自动切换，请在**两端**的「节点设置」启用并保存上海电信，重新连接后保持 **F8 → 连接线路 → 自动**。默认节点的 TCP 和 UDP 入口合计只算一个中继。上海电信是可选的第三方公共服务。
+在家里和办公室使用同一份设备列表，给电脑取一个容易辨认的名字，连接时从列表选择即可。**OneDrive 同步默认关闭**。不启用同步也可以继续用设备码和「最近连接」。
+
+1. 在两台电脑上从系统托盘退出旧版，换用 v1.6。确认 Windows 的 OneDrive 已登录同一账户。
+2. 在第一台电脑打开 **我的设备**，选择 OneDrive 文件夹，创建同步密钥并保存到密码管理器。等 OneDrive 完成上传。
+3. 在第二台电脑选择相同的同步方式，用第一台的密钥加入。刷新列表后，核对目标电脑的设备码，再按原方式授权连接。
+
+只同步加密的设备目录。列表不显示实时在线状态，加入列表也不会授予远控权限。若需要直接在应用内登录个人 Microsoft 账户，请先准备公共客户端 ID。[查看两种同步方式、权限和退出步骤](pureview-remote/ONEDRIVE.md)
+
+## 自动选路兼顾画面流畅度
+
+控制端使用 v1.5.3 或更新版本，被控端至少使用 v1.5.2。要在默认中继和上海电信之间自动切换，请在**两端**的「节点设置」启用并保存上海电信，重新连接后保持 **F8 → 连接线路 → 自动**。默认节点的 TCP 和 UDP 入口合计只算一个中继。上海电信是可选的第三方公共服务。
 
 优先直连。通过中继连接时，即使 RTT 很低，反复停帧也会触发备用中继评估。程序综合实际显示间隔、视频补传、节点心跳丢包率和延迟，验证新线路后再切换，随后检查画面是否改善。换中继本身不修改画质，也无需重新登录。[查看自动选路条件和回退规则](pureview-remote/README.md#自动选择更稳定的中继)
 
@@ -42,15 +52,21 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 - [源码与测试](pureview-remote/)
 - [Windows 一键打包脚本](pureview-remote/3-一键打包发送给其他电脑.bat)
 
+## 下载与分发
+
+当前发布流程生成的 EXE 没有 Windows 代码签名。请从上方 GitHub Releases 下载，并在 PowerShell 中运行 `Get-FileHash .\PureViewRemote.exe -Algorithm SHA256`，与该版本页面的 SHA-256 比对。文件属性中的产品名称和版本号不能证明发布者身份。
+
+项目尚未完成商业再分发许可审查。如需对外分发，请先核对项目代码以及所用 EasyTier、FFmpeg、SDL2 等具体版本和构建选项的许可、声明与源码提供义务。
+
 ## 发布新版本
 
-在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写未使用的版本号，例如 `v1.5.4` 或 `v1.6`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.6.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.6.1`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.5.4
-git push origin refs/tags/v1.5.4
+git tag v1.6.1
+git push origin refs/tags/v1.6.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

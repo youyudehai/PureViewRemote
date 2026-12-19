@@ -29,7 +29,7 @@ class KeyTests(unittest.TestCase):
     def test_local_password_and_long_term_approval_buttons(self):
         cfg = AppConfig()
         cfg.ensure_secrets()
-        with (patch.object(AppConfig, "load", return_value=cfg), patch.object(gui_app, "TrayIcon"),
+        with (patch("device_center.DeviceCenter.start"), patch.object(AppConfig, "load", return_value=cfg), patch.object(gui_app, "TrayIcon"),
               patch.object(gui_app, "_HostEngine"), patch.object(gui_app.PureViewGUI, "_probe_hardware_bg")):
             app = gui_app.PureViewGUI()
             self.addCleanup(destroy_tk_root, app.root)

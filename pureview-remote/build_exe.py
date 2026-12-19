@@ -10,12 +10,39 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from build_hdr import build_hdr
+from version_info import FILE_VERSION, PRODUCT_NAME, VERSION
 
 ROOT = Path(__file__).resolve().parent
 BUILD_DIR = ROOT / "build"
 DIST_DIR = ROOT / "dist"
+EXE_NAME = "PureViewRemote"
 WEB_FILES = ("index.html", "app.js", "auth.js", "audio-worklet.js", "styles.css", "manifest.json", "icon.ico", "icon.svg")
 ET_BINARIES = ("easytier-core.exe", "easytier-cli.exe", "wintun.dll")
+
+
+def _write_version_file(stage: Path) -> Path:
+    """Write PyInstaller's Windows VERSIONINFO input inside this build's temporary directory."""
+    path = stage / "exe-version.txt"
+    file_version = ".".join(map(str, FILE_VERSION))
+    # Windows uses the project name for the display identity. No legal entity
+    # or rights holder is asserted. 0409/04B0 is English with Unicode strings.
+    path.write_text(f"""VSVersionInfo(
+    ffi=FixedFileInfo(filevers={FILE_VERSION!r}, prodvers={FILE_VERSION!r}),
+    kids=[
+        StringFileInfo([StringTable('040904B0', [
+            StringStruct('CompanyName', {PRODUCT_NAME!r}),
+            StringStruct('FileDescription', {PRODUCT_NAME!r}),
+            StringStruct('FileVersion', {file_version!r}),
+            StringStruct('InternalName', {EXE_NAME!r}),
+            StringStruct('OriginalFilename', {EXE_NAME + '.exe'!r}),
+            StringStruct('ProductName', {PRODUCT_NAME!r}),
+            StringStruct('ProductVersion', {VERSION!r}),
+        ])]),
+        VarFileInfo([VarStruct('Translation', [0x0409, 1200])]),
+    ],
+)
+""", encoding="utf-8")
+    return path
 
 
 def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
@@ -23,7 +50,8 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--onefile", "--windowed", "--noupx",
-        "--name", "PureViewRemote",
+        "--name", EXE_NAME,
+        "--version-file", str(_write_version_file(stage)),
         "--icon", str(ROOT / "web" / "icon.ico"),
         "--distpath", str(stage),
         "--workpath", str(stage / "pyinstaller"),
@@ -60,7 +88,7 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
 def build_single_exe() -> Path:
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise RuntimeError("请在 64 位 Windows 中使用 64 位 Python 构建 EXE。")
-    required = ("PyInstaller", "tkinter", "PIL", "requests", "av", "websockets", "sdl2", "sdl2dll", "imageio_ffmpeg")
+    required = ("PyInstaller", "tkinter", "PIL", "requests", "msal", "jwt", "certifi", "av", "websockets", "sdl2", "sdl2dll", "imageio_ffmpeg")
     missing = [name for name in required if find_spec(name) is None]
     if missing:
         raise RuntimeError(
@@ -79,7 +107,7 @@ def build_single_exe() -> Path:
     # Never reuse last build's FFmpeg, .spec, or EXE, even after a failed build.
     BUILD_DIR.mkdir(exist_ok=True)
     DIST_DIR.mkdir(exist_ok=True)
-    exe_path = DIST_DIR / "PureViewRemote.exe"
+    exe_path = DIST_DIR / f"{EXE_NAME}.exe"
     with TemporaryDirectory(dir=BUILD_DIR) as tmp:
         stage = Path(tmp)
         build_hdr(stage)
