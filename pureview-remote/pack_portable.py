@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from build_exe import DIST_DIR, build_single_exe
 
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
-USAGE = """PureView Remote v1.5.2 · Windows 64 位
+USAGE = """PureView Remote v1.5.3 · Windows 64 位
 
 1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
    替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。
@@ -28,6 +28,8 @@ USAGE = """PureView Remote v1.5.2 · Windows 64 位
 9. 点击「节点设置 → 节点测速」查看各入口的 RTT 和心跳丢包率。实际出站中继见远控标题栏。
 10. 跨网时按 F8 → 连接线路，选择中继后点「切换线路」。默认自动选择，本次会话可随时切回。
     上海电信为试用公共节点，需先在被控端启用。两端均需 v1.5.2 或以上版本。
+11. 要自动避开卡顿中继，请在两端保存两个不同的中继节点，再连接并保持 F8 自动模式。
+    控制端根据实际画面、补传、心跳丢包率和延迟评估备用节点。切换瞬间可能短暂停帧。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

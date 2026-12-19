@@ -1,4 +1,4 @@
-"""Launcher-side manual relay selection, driven by the tunnel worker."""
+"""Launcher-side manual and automatic relay selection on the tunnel worker."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -12,6 +12,8 @@ import subprocess
 from config import SHANGHAI_RELAY
 from manual_path import ManualPath
 from node_metrics import NodeMetric, connector, relay_caption
+from relay_metrics import relay_snapshot
+from route_advisor import Plan, RouteAdvisor
 
 _Send = Callable[[bytes], None]
 _PATH_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError)
@@ -25,6 +27,7 @@ class _Switch:
     ip: str = ""
     next_check: float = 0.0
     offered: bool = False
+    plan: Plan | None = None
 
     def alive(self) -> bool:
         try:
@@ -76,6 +79,12 @@ class RelayControl:
         groups = _options(peers, aliases)
         self.captions = tuple(relay_caption(address, urls) for address, urls in groups.items())
         self._urls = tuple(groups.values())
+        # The F8 list also contains an optional, manual-only Shanghai entry.
+        # Automatic selection must never opt the user into a public connector.
+        self._configured = tuple({k: v for k, v in group.items() if k in peers} for group in self._urls)
+        self.adaptive = sum(bool(group) for group in self._configured) >= 2
+        self._advisor = RouteAdvisor()
+        self._new_snapshot = False
         self._core, self._name, self._secret = core, name, secret
         self._local, self._remote = local_ip, remote_ip
         self._remote_port, self._auto_port = remote_udp_port, auto_port
@@ -89,6 +98,25 @@ class RelayControl:
     @property
     def selected(self) -> int:
         return self._active.index if self._active else 0
+
+    @property
+    def automatic(self) -> bool:
+        return self._active is None or self._active.plan is not None
+
+    def observe(self, rows, now: float) -> None:
+        """Feed heartbeat statistics without running CLI or DNS on the viewer."""
+        if not self.adaptive or not self.automatic or self._closed:
+            return
+        base, links = relay_snapshot(rows, self._remote, self._configured)
+        if self._active:
+            # The original EasyTier instance is on standby. It may use a
+            # different transport to the same endpoint as the video tunnel.
+            links.pop(self.selected, None)
+            metric = self._active.path.metric
+            if isinstance(metric, NodeMetric):
+                links[self.selected] = metric
+        self._advisor.observe(now, base, links, self.selected)
+        self._new_snapshot = True
 
     @property
     def pending(self) -> int | None:
@@ -109,6 +137,11 @@ class RelayControl:
         if attempt.index == 0:
             self._retry_after = now + 8.0
         attempt.close()
+        if attempt.plan:
+            self._advisor.failed(attempt.plan, now)
+            if notify and attempt.offered:
+                notify(b"V" + bytes([attempt.index]))
+            return
         if notify is not None:
             notify(b"E" + bytes([attempt.index]))
 
@@ -120,19 +153,27 @@ class RelayControl:
         attempt.offered = True
         attempt.deadline = now + 8.0
         try:
-            send(b"M" + struct.pack(">BH", attempt.index, port))
+            payload = struct.pack(">BH", attempt.index, port)
+            if attempt.plan:
+                send(b"B" + payload + bytes([attempt.plan.reason]))
+            else:
+                send(b"M" + payload)
         except BaseException:
             self._abort(now)
             raise
 
-    def _start(self, index: int, send: _Send, now: float) -> None:
-        attempt = self._attempt = _Switch(index, now + 12.0)
+    def _start(self, index: int, send: _Send, now: float, plan: Plan | None = None) -> None:
+        attempt = self._attempt = _Switch(index, now + (7.0 if plan else 12.0), plan=plan)
         if index == 0:
             self._offer(attempt, send, now)
             return
         try:
             attempt.ip = self._last_ip = self._new_ip()
-            urls = list(dict.fromkeys(self._urls[index - 1].values()))
+            group = self._configured[index - 1] if plan else self._urls[index - 1]
+            urls = list(dict.fromkeys(group.values()))
+            if not urls:
+                self._abort(now, send)
+                return
             attempt.path = ManualPath(self._core, self._name, self._secret, attempt.ip,
                                       self._remote, self._remote_port, urls)
             attempt.path.start()
@@ -141,22 +182,35 @@ class RelayControl:
             self._abort(now, send)
 
     def message(self, data: bytes, send: _Send, now: float) -> None:
-        if self._closed or not isinstance(data, bytes) or len(data) != 2:
+        if self._closed or not isinstance(data, bytes):
+            return
+        if data[:1] == b"Q":
+            if self.adaptive and self.automatic and not self._attempt:
+                self._advisor.report(data, now)
+            return
+        if len(data) != 2:
             return
         command, index = data[:1], data[1]
         if command == b"R":
-            if index == self.pending:
+            # A user choice takes priority over a background trial that has
+            # not yet been offered to the viewer.
+            if self._attempt and self._attempt.plan and not self._attempt.offered:
+                self._abort(now)
+            if index == self.pending and not self._attempt.plan:
                 return
             if self._attempt or index > len(self.captions):
                 send(b"E" + bytes([index]))
                 return
             self._start(index, send, now)
         elif self._attempt and index == self.pending:
-            if command == b"F":
+            failure, done = (b"f", b"d") if self._attempt.plan else (b"F", b"D")
+            if command == failure:
                 self._abort(now)
-            elif command == b"D" and self._attempt.offered:
+            elif command == done and self._attempt.offered:
                 # A queued ACK always wins over the next timeout check.
                 previous = self._active
+                self._advisor.committed(self._attempt.plan, now)
+                self._new_snapshot = False
                 self._active = self._attempt if index else None
                 self._attempt = None
                 self._losses = 0
@@ -173,25 +227,47 @@ class RelayControl:
         if attempt:
             if now >= attempt.deadline:
                 self._abort(now, send)
+            elif (attempt.plan and not attempt.offered
+                  and (self._advisor.current != attempt.plan.source
+                       or self._advisor.base in (None, 0))):
+                # EasyTier has already moved or the snapshot is ambiguous.
+                self._abort(now)
             elif not attempt.offered and not attempt.alive():
                 self._abort(now, send)
             elif not attempt.offered and now >= attempt.next_check:
                 attempt.next_check = now + 0.5
                 if attempt.confirmed():
+                    if attempt.plan:
+                        # Initial zero/zero heartbeats are not valid samples.
+                        metric = attempt.path.metric
+                        if metric is None:
+                            return
+                        if metric.loss_pct > 5 or metric.latency_ms > 180:
+                            self._abort(now)
+                            return
                     self._offer(attempt, send, now)
             return
 
         active = self._active
-        if not active or not active.path or now < self._retry_after:
+        if now < self._retry_after:
             return
-        if active.alive():
-            if now < active.next_check:
+        if active:
+            if not active.alive():
+                self._start(0, send, now)
                 return
-            active.next_check = now + 2.0
-            self._losses = 0 if active.path.confirmed() else self._losses + 1
-            if self._losses < 2:
-                return
-        self._start(0, send, now)
+            if now >= active.next_check:
+                active.next_check = now + 2.0
+                self._losses = 0 if active.confirmed() else self._losses + 1
+                if self._losses >= 2:
+                    self._start(0, send, now)
+                    return
+        if self._new_snapshot and self.automatic:
+            self._new_snapshot = False
+            plan = self._advisor.decide(now)
+            if plan:
+                # Reuse the original mesh when it is already on that path.
+                index = 0 if plan.target == self._advisor.base else plan.target
+                self._start(index, send, now, plan)
 
     def node_metrics(self) -> dict[str, NodeMetric]:
         # May run on the diagnostics worker. Do not publish results from an

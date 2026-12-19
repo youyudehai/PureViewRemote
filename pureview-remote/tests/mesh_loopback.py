@@ -27,6 +27,7 @@ if not __package__:
 from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
 from manual_path import ManualPath
 from node_metrics import measurements
+from relay_metrics import relay_snapshot
 from relay_probe import probe_missing
 from session_path import SessionPath, Transfer
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK
@@ -189,6 +190,8 @@ def _round_trip(work, *, relayed):
             [*outbound, "--port-forward", f"udp://{LOCAL}:{forward}/{HOST_IP}:{service.getsockname()[1]}"],
         ))
         _verify(nodes, work, client_rpc, service, probe, forward)
+        if not relayed:
+            _check_live_snapshot(work, client_rpc, (), 0, ())
 
 
 def _bridge(sock, relay_port, delay, counts, stopped):
@@ -322,6 +325,32 @@ def _check_metrics(samples, urls, pairs=None):
                                f"got {latency} ms, {loss}%{detail}")
 
 
+def _check_live_snapshot(work, rpc, urls, expected, required):
+    """Check actual next hop and candidate readings against the same CLI sample."""
+    groups = tuple({url: url} for url in urls)
+    aliases = {url: url for url in urls}
+    expected_label = urls[expected - 1].removeprefix("udp://") if expected else ""
+    deadline = time.monotonic() + 6
+    while True:
+        pairs = _snapshot(work, rpc, "peer", verbose=True)
+        index, links = relay_snapshot(pairs, HOST_IP, groups)
+        label = active_relay_label(pairs, HOST_IP, list(urls))
+        if index == expected and label == expected_label and all(i in links for i in required):
+            samples = measurements(pairs, aliases)
+            _check_metrics(samples, [urls[i - 1] for i in required], pairs)
+            for i in required:
+                if links[i] != samples[urls[i - 1]]:
+                    raise RuntimeError(f"Automatic relay metric does not match live socket for fixture {i}")
+            return links
+        # Route discovery can precede the first heartbeat. A zero/zero
+        # initialization pair must never count as a successful measurement.
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Expected path {expected} and measured relays {required}, "
+                               f"got path {index}, measured {sorted(links)}. "
+                               f"CLI schema: {_metric_schema(pairs, urls)}")
+        time.sleep(0.35)
+
+
 def _standalone_probe(work):
     """Test the production probe against two temporary loopback-only shared nodes."""
     work.mkdir()
@@ -390,30 +419,21 @@ def _competing_relays(work):
              "--port-forward", f"udp://{LOCAL}:{forward}/{HOST_IP}:{service.getsockname()[1]}"],
         ))
         probe.connect((LOCAL, forward))
+        urls = tuple(connectors.values())  # 1 = slow, 2 = fast
         for expected in ("fast", "slow"):
             if expected == "slow":
                 fast = nodes.pop("fast")
                 fast.terminate()
                 fast.wait(timeout=4)
             _wait_for_choice(work, nodes, jobs, client_rpc, host_rpc, client_ip, expected)
-            for _ in range(3):
-                pairs = _snapshot(work, client_rpc, "peer", verbose=True)
-                label = active_relay_label(pairs, HOST_IP, list(connectors.values()))
-                if label == connectors[expected].removeprefix("udp://"):
-                    break
-                time.sleep(0.35)
-            else:
-                raise RuntimeError(f"Verbose peer data did not identify the {expected} relay. "
-                                   f"CLI schema: {_metric_schema(pairs, connectors.values())}")
             if expected == "fast":
-                aliases = {url: url for url in connectors.values()}
-                samples = measurements(pairs, aliases)
-                _check_metrics(samples, aliases, pairs)
-                fast_ms = samples[connectors["fast"]].latency_ms
-                slow_ms = samples[connectors["slow"]].latency_ms
+                links = _check_live_snapshot(work, client_rpc, urls, 2, (1, 2))
+                fast_ms, slow_ms = links[2].latency_ms, links[1].latency_ms
                 if not (fast_ms < slow_ms and 60 <= slow_ms < 2000):
                     raise RuntimeError(f"Expected added delay on slow link, got fast={fast_ms} ms, slow={slow_ms} ms")
                 print(f"EasyTier loopback: measured fast={fast_ms:.2f} ms, slow={slow_ms:.2f} ms")
+            else:
+                _check_live_snapshot(work, client_rpc, urls, 1, (1,))
             _check_payloads(service, probe, counts[expected])
             print(f"EasyTier loopback: two-hop route and bidirectional UDP verified via {expected} relay")
 
@@ -509,6 +529,12 @@ def _parallel_manual_path(work):
         if selected.port == original:
             raise RuntimeError("Manual path reused the automatic UDP forwarder")
         hello(selected.port, manual_ip, "pv-selected", selected.confirmed)
+        sample_deadline = min(deadline, time.monotonic() + 6)
+        while selected.metric is None and time.monotonic() < sample_deadline:
+            time.sleep(0.35)
+            selected.confirmed()
+        _check_metrics({manual_url: selected.metric}, [manual_url])
+        print("EasyTier loopback: verified selected TCP relay RTT and loss from the confirmed path")
         migrate(selected.port, manual_ip, 1)
         hello(original, auto_ip, "pv-auto", original_ready)
         migrate(original, auto_ip, 2)

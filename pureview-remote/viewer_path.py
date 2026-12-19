@@ -5,7 +5,17 @@ from queue import SimpleQueue
 import re
 import struct
 
+from route_advisor import Reason
 from session_path import Transfer
+
+
+_WHY = {
+    Reason.STUTTER: "画面多次卡顿",
+    Reason.LOSS: "丢包影响播放",
+    Reason.DELAY: "往返延迟持续偏高",
+    Reason.RESTORE: "试用线路未改善",
+    Reason.DIRECT: "已重新发现直连",
+}
 
 
 class ViewerPath:
@@ -13,7 +23,11 @@ class ViewerPath:
 
     def _init_path(self):
         self._relay_options: tuple[str, ...] = ()
+        self._no_alternate = False
+        self._await_video = None
         self._relay_selected = 0
+        self._path_active = 0  # Actual port index can differ from the F8 preference.
+        self._path_reason = None
         self._relay_pending = self._relay_available = False
         self._relay_status = ""
         self._path_queue = SimpleQueue()
@@ -34,7 +48,7 @@ class ViewerPath:
     def _choose_relay(self, index):
         if (not self._relay_available or self._relay_pending or not self.authenticated
                 or type(index) is not int or not 0 <= index <= len(self._relay_options)
-                or index == self._relay_selected):
+                or (index == self._relay_selected and not (index == 0 and self._path_active))):
             return
         self._relay_pending = True
         self._relay_status = "正在验证新线路，原线路继续使用…"
@@ -52,7 +66,9 @@ class ViewerPath:
         index = self._path_index
         if ok:
             self.target = self._candidate
-            self._relay_selected = index
+            self._path_active = index
+            self._relay_selected = 0 if self._path_reason else index
+            self._await_video = now if self._path_reason and index and self._ever_decoded else None
             # A new relay can have a different capacity even when the route
             # type did not change. Keep the codec and exact current profile.
             with self._frame_lock:
@@ -61,7 +77,10 @@ class ViewerPath:
             self._congestion_notice = ""
             self._last_congestion_step_ts = self._path_last_live = now
             self._reset_relay_recovery()
-        self._report_path(b"D" if ok else b"F", index)
+        self._reset_playback()
+        command = b"D" if ok else b"F"
+        self._report_path(command.lower() if self._path_reason else command, index)
+        self._path_reason = None
         self._transfer = self._candidate = self._path_index = None
         self._rollback = False
         self._relay_status = status
@@ -91,28 +110,46 @@ class ViewerPath:
                 self._finish_path(False, now, "新线路未确认，已恢复原线路。")
             else:
                 label = self._relay_options[self._path_index - 1] if self._path_index else "自动（P2P 直连优先）"
-                self._finish_path(True, now, f"已切换至{label}")
+                status = f"已切换至{label}"
+                if self._path_reason:
+                    current = label if self._path_index else "原自动线路"
+                    status = f"自动 · {_WHY[self._path_reason]} · {current}"
+                self._finish_path(True, now, status)
         elif previous is None and self._transfer.challenge is not None:
             self._send_transfer(now)
 
     def _path_event(self, event, now):
-        if len(event) not in (2, 4) or event[1] > len(self._relay_options):
+        if len(event) not in (2, 4, 5) or event[1] > len(self._relay_options):
             return
         index = event[1]
+        if event[:1] == b"B" and len(event) == 5:
+            # Automatic offers have separate acknowledgements. A delayed
+            # response cannot supersede an explicit F8 choice at the same index.
+            if (self._relay_pending or self._relay_selected or not self.is_relay or self._no_alternate
+                    or (not self._playback_visible and event[4] != Reason.DIRECT)
+                    or event[4] not in _WHY or (self._path_active == index)):
+                self._report_path(b"f", index)
+                return
+            self._path_index = index
+            self._path_reason = Reason(event[4])
+            self._relay_pending = True
+            self._relay_status = f"自动 · {_WHY[self._path_reason]}，正在验证线路…"
+            event = b"M" + event[1:4]
         if event[:1] == b"R" and len(event) == 2:
             if self._path_index is None:
                 self._path_index = index
                 self._path_deadline = now + 16.0
                 if not self._report_path(b"R", index):
                     self._finish_path(False, now, "无法通知主窗口。")
-        elif event[:1] == b"E" and len(event) == 2 and self._path_index == index:
+        elif event[:1] == b"V" and len(event) == 2 and self._path_reason and self._path_index == index:
+            self._finish_path(False, now, "自动 · 新线路验证超时，未切换。")
+        elif event[:1] == b"E" and len(event) == 2 and self._path_index == index and not self._path_reason:
             self._finish_path(False, now, "无法确认新线路，未切换。请检查两端是否都启用了该节点。")
         elif event[:1] == b"M" and len(event) == 4 and self._transfer is None:
             port = struct.unpack_from(">H", event, 2)[0]
-            if self._path_index is None and index == 0 and self._relay_selected:
-                # The local launcher detected the manual EasyTier process or
-                # its pinned next hop disappearing.
-                self._relay_status = "手动线路失效，正在恢复自动选择…"
+            if self._path_index is None and index == 0 and self._path_active:
+                # The pinned process or its verified next hop disappeared.
+                self._relay_status = "当前中继失效，正在恢复原自动线路…"
                 self._relay_pending = True
                 self._path_index = 0
             if index != self._path_index:
@@ -125,11 +162,17 @@ class ViewerPath:
     def _path_tick(self, now):
         if not self._relay_available:
             return
-        if (self._relay_selected and not self._relay_pending and now >= self._fallback_after
-                and now - self._path_last_live > 2.0):
+        # A relay may pass small heartbeats but never deliver a decodable
+        # frame. In that case regular presentation reports cannot even start.
+        if self._await_video is not None and self._last_decoded_ts >= self._await_video:
+            self._await_video = None
+        no_video = (self._await_video is not None and now - self._await_video >= 5
+                    and self.server_fps >= 5 and self._playback_visible and now >= self._hdr_pending_until)
+        if (self._path_active and not self._relay_pending and now >= self._fallback_after
+                and (now - self._path_last_live > 2.0 or no_video)):
             self._fallback_after = now + 8.0
             self._choose_relay(0)
-            self._relay_status = "手动线路未响应，正在尝试恢复自动选择…"
+            self._relay_status = "新线路未收到画面，正在回切…" if no_video else "当前中继未响应，正在尝试恢复自动选择…"
         while not self._path_queue.empty():
             self._path_event(self._path_queue.get_nowait(), now)
         if self._path_index is None:

@@ -4,7 +4,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.5.2 在远控窗口切换线路
+## v1.5.3 自动选路兼顾画面流畅度
+
+控制端升级到 v1.5.3，被控端至少使用 v1.5.2。要在默认中继和上海电信之间自动切换，请在**两端**的「节点设置」启用并保存上海电信，重新连接后保持 **F8 → 连接线路 → 自动**。默认节点的 TCP 和 UDP 入口合计只算一个中继。上海电信是可选的第三方公共服务。
+
+优先直连。通过中继连接时，即使 RTT 很低，反复停帧也会触发备用中继评估。程序综合实际显示间隔、视频补传、节点心跳丢包率和延迟，验证新线路后再切换，随后检查画面是否改善。换中继本身不修改画质，也无需重新登录。[查看自动选路条件和回退规则](pureview-remote/README.md#自动选择更稳定的中继)
+
+## 在远控窗口切换线路
 
 两端从托盘退出旧版并升级。要试用上海节点，请先在被控电脑的「节点设置」勾选并保存上海电信公共中继。建立跨网连接后，按 **F8 → 连接线路 → 上海电信 → 切换线路**。验证成功后，窗口和登录状态保持不变。可随时切回「自动（P2P 直连优先）」。手动选择仅本次有效。[条件与回退机制](pureview-remote/README.md#会话中切换线路)
 
@@ -38,13 +44,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 ## 发布新版本
 
-在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写未使用的版本号，例如 `v1.5.3` 或 `v1.6`，再点击 **Run workflow**。留空只做构建检查。
+在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写未使用的版本号，例如 `v1.5.4` 或 `v1.6`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.5.3
-git push origin refs/tags/v1.5.3
+git tag v1.5.4
+git push origin refs/tags/v1.5.4
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

@@ -14,6 +14,7 @@ from uuid import uuid4
 from link_route import _route_ip, active_relay_label
 from node_metrics import NodeMetric, connector, measurements
 from relay_probe import _environment
+from relay_metrics import relay_snapshot
 
 _LOCAL = "127.0.0.1"
 
@@ -43,6 +44,7 @@ class ManualPath:
         self._network = network
         self._secret = secret
         self.port = 0
+        self.metric: NodeMetric | None = None
         self._rpc = ""
         self._proc: subprocess.Popen | None = None
         self._work: TemporaryDirectory | None = None
@@ -123,6 +125,7 @@ class ManualPath:
                 return []
 
     def confirmed(self) -> bool:
+        self.metric = None
         pairs = self._snapshot()
         if active_relay_label(pairs, str(self._remote), self._peers) != self._endpoint:
             return False
@@ -152,6 +155,10 @@ class ManualPath:
                         or not any(connector(tunnel.get(key)) in self._peers
                                    for key in ("remote_addr", "resolved_remote_addr"))):
                     return False
+        # Reuse the verified snapshot. Polling the CLI a second time on every
+        # health check adds process overhead and could read a different path.
+        _, links = relay_snapshot(pairs, str(self._remote), (self._aliases,))
+        self.metric = links.get(1)
         return True
 
     def node_metrics(self) -> dict[str, NodeMetric]:

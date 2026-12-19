@@ -22,6 +22,7 @@ from tkinter import messagebox
 
 import access_keys
 import session_path
+from playback_health import POOR, STALL, PlaybackHealth
 from viewer_path import ViewerPath
 from paths import DATA_DIR, RESOURCE_DIR
 
@@ -332,6 +333,9 @@ class NativeRemoteViewer(ViewerPath):
         self.cur_mbps = 0.0
         self.render_fps = 0
         self._last_video_present = 0.0
+        self._playback = PlaybackHealth()
+        self._playback_visible = True
+        self._playback_since = self._next_playback_report = 0.0
         self._frames_decoded_win = 0
         self._bytes_recv_win = 0
         self._last_stat_ts = time.perf_counter()
@@ -354,7 +358,7 @@ class NativeRemoteViewer(ViewerPath):
                 data = self._session_pipe.recv_bytes(8)
                 if data == b"X":
                     return True
-                if data[:1] in (b"M", b"E"):
+                if data[:1] in (b"M", b"E", b"B", b"V"):
                     self._path_queue.put(data)
             return False
         except (EOFError, OSError):
@@ -367,6 +371,9 @@ class NativeRemoteViewer(ViewerPath):
             pass
 
     def send_ctrl_reliable(self, obj: dict) -> int:
+        if obj.get("type") == "set_video":
+            # An encoder restart is expected, including after an HDR switch.
+            self._reset_playback()
         with self._ctrl_lock:
             self._req_seq += 1
             rid = self._req_seq
@@ -428,6 +435,7 @@ class NativeRemoteViewer(ViewerPath):
     def _ensure_video_decoder(self, codec_id: int, stream_gen: int) -> None:
         if self._vdec is not None and self._vdec_codec_id == codec_id and self._vdec_gen == stream_gen:
             return
+        self._reset_playback()
         name = codec_id_to_pyav(codec_id)
         dec = None
         hw_tag = ""
@@ -529,7 +537,11 @@ class NativeRemoteViewer(ViewerPath):
         path = {"direct": "P2P直连", "relay": "中继"}.get(route, "路径待确认")
         if route == "relay" and relay:
             path += f"（{relay}）"
-        self.link_label = f"{self._link_target}·{path}"
+        label = f"{self._link_target}·{path}"
+        if label != self.link_label:
+            self.link_label = label
+            self._reset_playback()
+            self._relay_clean_since = 0.0
         if route in ("direct", "relay") and route != self._route:
             self._route = route
             self.is_relay = route == "relay"
@@ -593,6 +605,8 @@ class NativeRemoteViewer(ViewerPath):
 
     def _record_repair(self, fid: int, now: float) -> None:
         """Avoid another encoder restart while repeated repairs mask packet loss."""
+        if self._measuring_playback():
+            self._playback.repaired(fid)
         if not self.is_relay or self._user_manual_config:
             return
         history = self._repair_burst
@@ -603,12 +617,56 @@ class NativeRemoteViewer(ViewerPath):
             self._relay_clean_since = 0.0
             self._relay_next_raise = max(self._relay_next_raise, now + 12.0)
 
+    def _reset_playback(self) -> None:
+        self._playback_since = time.perf_counter()
+        self._playback.reset()
+
+    def _measuring_playback(self) -> bool:
+        # A manual picture profile does not opt out of automatic routing.
+        return (self.authenticated and self.is_relay and self._relay_available and not self._no_alternate
+                and self._session_pipe is not None and self._playback_visible
+                and not self._relay_selected and not self._relay_pending)
+
+    def _report_playback(self, now: float) -> None:
+        """Only RX writes to the launcher pipe. Do not send diagnostics over UDP."""
+        if now < self._next_playback_report:
+            return
+        self._next_playback_report = now + 1.0
+        if not self._measuring_playback() or now < self._hdr_pending_until:
+            return
+        # All frame and PONG timestamps are perf_counter, independent of
+        # the monotonic clock used for control and quality timers on Windows.
+        stamp = time.perf_counter()
+        since = self._playback_since
+        rtt_start, decode_start = max(since, stamp - 5), max(since, stamp - 2)
+        rtts = [(ts, ms) for ts, ms in self._rtt_samples if ts >= rtt_start]
+        decoded = self._decode_samples[-1][0] if self._decode_samples else 0.0
+        recent = [ms for ts, ms in self._decode_samples if ts >= decode_start]
+        fps = self.video_config.get("fps")
+        report = self._playback.sample(
+            stamp, fps=fps if type(fps) in (float, int) else 0,
+            server_fps=self.server_fps if rtts and stamp - rtts[-1][0] <= 2 else 0.0,
+            last_decoded=decoded if decoded >= since else 0.0,
+            decode_ms=median(recent) if recent else 0.0,
+            drops=self._reassembler.incomplete_drops, rtts=rtts, visible=self._playback_visible,
+        )
+        if not report or since != self._playback_since or not self._measuring_playback():
+            return
+        if report[1] & (STALL | POOR):
+            # Wait for a fresh healthy window before restarting the encoder
+            # for a bitrate increase. The emergency congestion guard stays live.
+            self._relay_clean_since = 0.0
+        try:
+            self._session_pipe.send_bytes(report)
+        except (ValueError, OSError):
+            self._relay_available = False
+
     def _recover_relay_quality(self, now: float) -> None:
         """Try one small step after 12 seconds of sustained, healthy traffic."""
         if not self._relay_overrides:
             return
-        if (self._waiting_key or (self._reassembler.waiting_keyframe
-                                   and self._reassembler.get_keyframe_progress() is None)
+        if (self._relay_pending or not self._playback_visible or self._waiting_key
+                or (self._reassembler.waiting_keyframe and self._reassembler.get_keyframe_progress() is None)
                 or now - self._last_decoded_ts > 0.35 or self._high_rtt_streak):
             self._relay_clean_since = 0.0
             return
@@ -799,6 +857,7 @@ class NativeRemoteViewer(ViewerPath):
                         prefix = "已自动热切低带宽原画 · " if self._startup_downshift_stage > 0 else ""
                         self.auth_status = f"{prefix}正在接收首帧关键帧 ({got_c}/{tot_c} 分片)..."
 
+                self._report_playback(now)
                 self._check_relay_quality(now)
 
             # Resend unacknowledged reliable control commands
@@ -978,6 +1037,8 @@ class NativeRemoteViewer(ViewerPath):
                 try:
                     msg = json.loads(body.decode("utf-8"))
                     if msg.get("type") == "config_updated" and msg.get("video_config"):
+                        if any(self.video_config.get(k) != value for k, value in msg["video_config"].items()):
+                            self._reset_playback()
                         self.video_config.update(msg["video_config"])
                         self._hdr_pending_until = 0.0
                         self._settings_notice = ""
@@ -1233,8 +1294,9 @@ class NativeRemoteViewer(ViewerPath):
             relay_status.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(5, 2))
             relay_hint = tk.Label(relay_box, name="relay_hint", bg=CARD, fg=MUTED, justify="left",
                                   anchor="w", wraplength=relay_wrap, font=("Microsoft YaHei UI", 8),
-                                  text="两端需 v1.5.2 或更高版本。手动选择中继会停用 P2P 直连。\n"
-                                       "上海电信需在被控端启用。切换后，仅本次连接访问该公共节点。")
+                                  text="自动优先直连，按延迟、丢包率和画面流畅度选择已启用的中继。\n"
+                                       "手动指定仅本次连接有效。上海电信公共节点需在被控端启用。\n"
+                                       "切换线路需两端均为 v1.5.2 或更高版本。")
             relay_hint.grid(row=2, column=0, columnspan=3, sticky="ew")
 
             def _sync_relay(*, submitted=False):
@@ -1271,7 +1333,10 @@ class NativeRemoteViewer(ViewerPath):
                 hint = "正在切换线路…" if pending else "当前连接暂不支持切换线路。"
                 if enabled:
                     hint = "当前设置 · " + relay_popup.entrycget(selected, "label")
-                relay_status.configure(text=self._relay_status or hint)
+                status = self._relay_status or hint
+                if enabled and not selected and self._no_alternate:
+                    status += "\n自动换线需在两端启用至少两个不同的中继节点。"
+                relay_status.configure(text=status)
 
             hdr_row = tk.Frame(pad, bg=BG)
             hdr_row.pack(fill="x")
@@ -1680,7 +1745,12 @@ class NativeRemoteViewer(ViewerPath):
                         break
                     elif etype == sdl2.SDL_WINDOWEVENT:
                         needs_redraw = True
-                        if ev.window.event == sdl2.SDL_WINDOWEVENT_ENTER:
+                        if ev.window.event in (sdl2.SDL_WINDOWEVENT_MINIMIZED, sdl2.SDL_WINDOWEVENT_HIDDEN,
+                                               sdl2.SDL_WINDOWEVENT_RESTORED, sdl2.SDL_WINDOWEVENT_SHOWN):
+                            self._playback_visible = ev.window.event in (
+                                sdl2.SDL_WINDOWEVENT_RESTORED, sdl2.SDL_WINDOWEVENT_SHOWN)
+                            self._reset_playback()
+                        elif ev.window.event == sdl2.SDL_WINDOWEVENT_ENTER:
                             mouse_inside = True
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_LEAVE:
                             mouse_inside = False
@@ -1874,6 +1944,8 @@ class NativeRemoteViewer(ViewerPath):
                     # indicate progress, even when the decoder keeps receiving data.
                     if uploaded and copied:
                         self._last_video_present = time.perf_counter()
+                        if self._measuring_playback():
+                            self._playback.presented(self._last_video_present)
                     needs_redraw = False
                     last_present_ts = now_p
 
@@ -1996,6 +2068,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
     parser.add_argument("--relay-option", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--no-alternate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
     parser.add_argument("--session-pipe", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -2023,6 +2096,7 @@ def main(argv: list[str] | None = None) -> int:
         viewer._read_route = open_reader(args.route_channel)
         if args.host == "127.0.0.1" and args.session_pipe is not None:
             viewer._relay_options = tuple(args.relay_option[:32])
+            viewer._no_alternate = args.no_alternate
     if args.session_pipe is not None:
         with _open_session_pipe(args.session_pipe) as pipe:
             viewer._session_pipe = pipe

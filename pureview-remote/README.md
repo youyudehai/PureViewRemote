@@ -86,6 +86,16 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 - [EasyTier 的默认策略](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_ospf_route.rs#L1450-L1524) 首先保留直连。直连不可用时，在同跳数路径间比较已上报的链路延迟总和，路由更新后可自动切换。连接时先用可用线路打开画面。部分情况下，[完整延迟数据的刷新](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peer_center/instance.rs#L234-L280) 可能需要两分多钟。主窗口和远程窗口显示能与配置核实的当前出站中继地址。选路不额外发送视频测速流量，也无法保证每一刻的应用 RTT 最低。
 - 中继起步最高 10 Mbps、60 FPS，不强制更换编码格式。持续传输约 12 秒、带宽利用率较高且帧率和往返延迟稳定时，逐步试探恢复到原有码率。后续上调至少间隔 30 秒。遇到拥堵可回退，避免反复试探。调码率时编码器可能短暂重启。手动设置优先。
 
+### 自动选择更稳定的中继
+
+控制端使用 v1.5.3，被控端至少使用 v1.5.2。通过设备码跨网连接，在 **F8 → 连接线路** 保持「自动（P2P 直连优先）」。若已手动指定节点，选回自动并点「切换线路」。
+
+- **准备备用中继**。在两端「节点设置」保存至少两个不同的、允许中继的 TCP 或 UDP 节点。默认节点的 TCP 和 UDP 共用一个地址和端口，只算一个。若希望自动尝试上海电信，请在两端勾选、保存并重新连接。单独在 F8 中手动试用过的公共节点不会因此加入自动候选。
+- **识别卡顿**。在已确认中继的桌面会话中，控制端每秒统计窗口实际显示的新帧、停顿、被控端输出帧率、解码耗时、视频补传和 RTT。只在本机传递汇总数据。窗口最小化、切换编码器、明显的本机解码或显示过载等情形会暂停评估或重新采样。
+- **评估候选**。最近 6 个有效采样中多次停顿、丢包持续影响播放，或往返延迟持续偏高且有明显更快的入口时，程序会根据连续两次有效的节点心跳延迟和丢包率选择备选线路。健康的画面不会因为几毫秒的差别触发额外试切。丢包率是本机到中继的心跳统计，TCP 可能掩盖底层丢包。缺少有效测量或没有合适节点时保持当前连接。
+- **验证与回退**。后台临时启动内置 EasyTier 验证候选路径，保留原自动线路备用。验证成功后迁移当前会话，F8 显示原因，标题栏显示已核实的中继。若试用后仍不流畅且改善不足，会尝试回到可用的原节点。通常 30 秒内不再主动试切，刚离开的节点暂避 90 秒。试用失败、掉线回退和直连恢复有独立处理。切换瞬间可能短暂停帧。
+- **画质**。换中继本身保留当前编码、分辨率、帧率和码率，手动画质仍生效。卡顿时会暂缓自动提高码率。原有启动限速和持续拥堵保护仍然有效，低带宽时无法保证始终保持原画质。
+
 ### 会话中切换线路
 
 1. 两端升级至 v1.5.2 或更新版本。要试用上海节点，请提前在被控端「节点设置」勾选上海电信公共中继并保存。更改主窗口的节点配置会重载组网服务，建议在连接前完成。
@@ -122,7 +132,7 @@ py -3.12 -m venv .venv
 安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay
+.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor
 ```
 
 Windows 上运行 `python -m tests.mesh_loopback` 可使用内置 EasyTier 在本机分别检查双节点直连、三节点中继、四节点选路和故障切换。打包后运行 `python -m tests.packaged_viewer` 可通过临时回环端口检查 EXE 的登录、进程通知和断开流程，无需接入远端设备。

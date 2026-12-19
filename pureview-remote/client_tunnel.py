@@ -314,6 +314,8 @@ class EasyTierClientTunnel:
         if self._channel and self._channel.name:
             base_args += ["--route-channel", self._channel.name]
             if self._relays:
+                if not self._relays.adaptive:
+                    base_args.append("--no-alternate")
                 for caption in self._relays.captions:
                     base_args += ["--relay-option", caption]
         if self._mode == "relay":
@@ -480,16 +482,22 @@ class EasyTierClientTunnel:
             return self._query_cli_json(command, timeout=min(left, 1.0))
 
         public, found, direct, summary = inspect_peers(query("peer"), self.remote_ip)
+        adaptive = (self._auth_reported and self._relays is not None and self._relays.adaptive
+                    and not check_connector)
         if direct or not found or summary == UNKNOWN_ROUTE:
             self._relay_label = ""
             self._next_label_check = 0.0
+            if adaptive:
+                self._relays.observe(None, time.monotonic())
         elif self.connected and not check_connector and self._active_nodes:
             # The normal peer table's latency-first estimate may be for a
             # different route. Identify the actual shortest-hop next hop,
             # only after launch. Never postpone a working initial connection.
             now = time.monotonic()
-            if now >= self._next_label_check and deadline - now >= 0.1 and not self._stop_evt.is_set():
+            if (adaptive or now >= self._next_label_check) and deadline - now >= 0.1 and not self._stop_evt.is_set():
                 rows = self._query_cli_json("peer", timeout=min(0.6, deadline-now), verbose=True)
+                if adaptive:
+                    self._relays.observe(rows, time.monotonic())
                 actual = active_relay_label(rows, self.remote_ip, self._active_nodes)
                 self._relay_label = relay_caption(actual, self._node_aliases)
                 self._next_label_check = now + (5.0 if self._relay_label else 2.0)
@@ -644,21 +652,30 @@ class EasyTierClientTunnel:
         next_route_check = time.monotonic() + (0.25 if mode == "relay" else 2.5)
         published = True
         selected = 0
+        automatic = True
         while self._viewer_active():
             # Continue to keep the original automatic mesh warm. Its route
             # observations must never overwrite a confirmed manual selection.
-            if self._relays and selected != self._relays.selected:
-                selected = self._relays.selected
+            if self._relays and (selected, automatic) != (self._relays.selected, self._relays.automatic):
+                selected, automatic = self._relays.selected, self._relays.automatic
                 pending = ""
                 if selected:
                     self._relay_label = self._relays.captions[selected - 1]
-                    self._set_route("relay", f"手动中继 · {self._relay_label}")
+                    mode = "自动中继" if automatic else "手动中继"
+                    self._set_route("relay", f"{mode} · {self._relay_label}")
+                    next_route_check = time.monotonic() + 2.5
                 else:
                     self._relay_label = self._mode = ""
                     self._channel.publish("")
                     published = False
                     next_route_check = self._next_label_check = 0.0
             if selected:
+                if automatic and time.monotonic() >= next_route_check:
+                    # Look for recovered P2P or an alternate relay on the
+                    # standby mesh without replacing the live window title.
+                    rows = self._query_cli_json("peer", timeout=0.6, verbose=True)
+                    self._relays.observe(rows, time.monotonic())
+                    next_route_check = time.monotonic() + 2.5
                 self._stop_evt.wait(0.1)
                 continue
             if self._proc.poll() is not None:
