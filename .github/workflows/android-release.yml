@@ -54,10 +54,14 @@ jobs:
           apk=PureViewRemote.apk
           gh api "$repo/git/blobs/$BLOB" -H 'Accept: application/vnd.github.raw+json' > "$apk"
           echo "$SHA256  $apk" | sha256sum -c -
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$tools/apksigner" verify --verbose --print-certs "$apk" > signature.txt
-          grep -Fxq 'Number of signers: 1' signature.txt
-          grep -Fxq "Signer #1 certificate SHA-256 digest: $SIGNER" signature.txt
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            sdkmanager "build-tools;35.0.0"
+          fi
+          "$tools/apksigner" verify --verbose --print-certs-pem "$apk" | tee signature.txt
+          [[ $(grep -c '^-----BEGIN CERTIFICATE-----' signature.txt) -eq 1 ]]
+          openssl x509 -in signature.txt -outform DER -out signer.der
+          echo "$SIGNER  signer.der" | sha256sum -c -
           "$tools/aapt" dump badging "$apk" > info.txt
           grep -F "package: name='io.pureview.remote'" info.txt | grep -F "versionName='${TAG#v}'"
           grep -F "native-code: 'arm64-v8a'" info.txt
