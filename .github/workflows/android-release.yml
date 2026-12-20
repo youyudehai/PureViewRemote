@@ -1,0 +1,82 @@
+name: Publish a signed Android controller
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '已发布 Windows 版的标签，例如 v1.8'
+        required: true
+        type: string
+      blob:
+        description: '已签名 APK 的 Git blob SHA，不含签名密钥'
+        required: true
+        type: string
+      sha256:
+        description: '本地 APK 文件 SHA-256'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    concurrency:
+      group: android-release-${{ inputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # Do not check out, execute, or sign any project code in this job.
+      - name: Check signer, version and digest before adding the APK to an existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.version }}
+          BLOB: ${{ inputs.blob }}
+          SHA256: ${{ inputs.sha256 }}
+          SIGNER: b18e23e782a4bad58895c4a6f233281e0bf5de4c95811e53dd8ad799e06b8b6a
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+([.][0-9]+)?$ ]]
+          [[ "$BLOB" =~ ^[0-9a-f]{40}$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          repo="repos/$GH_REPO"
+          release="$repo/releases/tags/$TAG"
+          gh api "$release" > current.json
+          jq -e --arg tag "$TAG" '
+            .tag_name == $tag and (.draft == false) and
+            any(.assets[]; .name == "PureViewRemote.exe" and .state == "uploaded") and
+            all(.assets[]; .name != "PureViewRemote.apk")' current.json
+          apk=PureViewRemote.apk
+          gh api "$repo/git/blobs/$BLOB" -H 'Accept: application/vnd.github.raw+json' > "$apk"
+          echo "$SHA256  $apk" | sha256sum -c -
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > signature.txt
+          grep -Fxq 'Number of signers: 1' signature.txt
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $SIGNER" signature.txt
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep -F "package: name='io.pureview.remote'" info.txt | grep -F "versionName='${TAG#v}'"
+          grep -F "native-code: 'arm64-v8a'" info.txt
+          gh release upload "$TAG" "$apk"
+          gh api "$release" | jq -e --arg digest "sha256:$SHA256" '
+            any(.assets[]; .name == "PureViewRemote.apk" and .state == "uploaded" and .digest == $digest)'
+          gh api "$release" --jq .body > notes.md
+          cat >> notes.md <<NOTES
+
+          ### 安卓控制端 $TAG
+
+          [下载 PureViewRemote.apk](https://github.com/$GH_REPO/releases/download/$TAG/PureViewRemote.apk) · Android 8.0 及以上 ARM64 · [手机配对及账号同步说明](https://github.com/$GH_REPO/blob/$TAG/android/README.md)
+
+          内置 EasyTier，使用手机流量无需另装 VPN。在电脑端选择「扫码 → 手机流量 · 内置组网」。支持触控、键盘和临时兼容画质，暂不播放音频。
+
+          应用内微软登录需要自行注册公开客户端 ID。免注册方式可从系统文件选择器选取账号目录内的设备列表和配对文件，下载副本需手动更新。已完成离线测试，手机流量、公网中继和实际微软登录仍待真机验证。
+
+          APK SHA-256  \`$SHA256\`
+
+          APK 签名证书 SHA-256  \`$SIGNER\`
+          NOTES
+          gh release edit "$TAG" --notes-file notes.md
