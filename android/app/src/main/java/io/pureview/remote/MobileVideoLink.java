@@ -94,8 +94,26 @@ final class MobileVideoLink implements AutoCloseable {
 
     synchronized void configure(int gen, int codecId) {
         if (closed || !started || gen < 0 || gen > 255 || codecId < 0 || codecId > 1) return;
-        if (requested == null || gen != requested.generation || codecId != requested.codec)
+        if (requested == null || gen != requested.generation || codecId != requested.codec) {
             requested = new Config(gen, codecId);
+            notifyAll();
+        }
+    }
+
+    // UDP may overtake the WSS description for the very first keyframe.
+    // Keep the current datagram in place and let the socket buffer the rest
+    // briefly. Only configure() from the pinned connection can choose a codec.
+    private synchronized void awaitInitialConfig() throws IOException {
+        long end = millis() + 100;
+        while (!closed && requested == null) {
+            long remaining = end - millis();
+            if (remaining <= 0) break;
+            try { wait(remaining); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException(interrupted);
+            }
+        }
     }
 
     long lostFrames() { return lost; }
@@ -173,6 +191,8 @@ final class MobileVideoLink implements AutoCloseable {
                 retry = now + RETRY_MS;
             }
             int size = receive(link, packet);
+            if (requested == null && size > 17 && size <= MAX_PACKET
+                    && packet.getData()[2] == (byte)0x91) awaitInitialConfig();
             now = millis();
             Config latest = requested;
             if (closed || now >= deadline) return;
@@ -247,6 +267,7 @@ final class MobileVideoLink implements AutoCloseable {
         synchronized (this) {
             if (closed) return;
             closed = true;
+            notifyAll();
             current = socket;
             if (!started) clearSecrets();
         }

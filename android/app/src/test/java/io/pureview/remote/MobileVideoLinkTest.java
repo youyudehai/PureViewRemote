@@ -158,10 +158,22 @@ public final class MobileVideoLinkTest {
         }
     }
 
+    @Test public void firstKeyframeMayArriveJustBeforeWssDescription() throws Exception {
+        try (Peer peer = new Peer()) {
+            peer.connect();
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 7, 1));
+            assertNull(peer.frames.poll(20, TimeUnit.MILLISECONDS));
+            peer.link.configure(7, 0);
+            peer.expect(1);
+            assertEquals(7, peer.lastGeneration);
+            assertEquals(0, peer.link.lostFrames());
+        }
+    }
+
     @Test public void onlyConfiguredGenerationFromConnectedPeerCanDeliverFrames() throws Exception {
         try (Peer peer = new Peer(); DatagramSocket other = new DatagramSocket(0, InetAddress.getByName(LOCAL))) {
             peer.connect();
-            peer.send(VideoDatagramsTest.keyPacket(KEY, 255, 1));
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 254, 1));
             assertNull(peer.frames.poll(150, TimeUnit.MILLISECONDS));
             peer.link.configure(255, 0);
             byte[] otherFrame = VideoDatagramsTest.keyPacket(KEY, 255, 2);

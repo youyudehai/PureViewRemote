@@ -378,9 +378,11 @@ public final class RemoteSession implements AutoCloseable {
         }
         generation = gen;
         stream.put("stream_gen", gen);
+        // Accept fragments while the decoder is being prepared. The video
+        // callback takes this session lock, so it cannot overtake onStream.
+        mobile.configure(gen, codec);
         report(msg);
         listener.onStream(stream);
-        if (mobile != null) mobile.configure(gen, codec);
     }
 
     private synchronized void stopVideo() {
