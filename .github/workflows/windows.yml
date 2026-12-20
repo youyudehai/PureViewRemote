@@ -328,6 +328,19 @@ jobs:
           [使用与升级说明](https://github.com/youyudehai/PureViewRemote/blob/v2.0/README.md)
           NOTES
           fi
+          if [[ "$TAG" == "v2.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 安卓免扫码配对和微软账号登录
+
+          - 建议同时更新安卓手机与 Windows 被控端。手机首页输入 8 位设备码，选择「授权码」或「连接密码」。支持粘贴电脑复制的 PV 连接令牌。手动连接使用内置 EasyTier，默认端口 8443，保留原有扫码方式。
+          - 首次手动配对时，在电脑上打开「扫码 → 手机流量 · 内置组网」，核对四组安全码，全部一致才继续。手机只在连接成功后记住电脑身份，最多保留 32 台，不保存远控密码或授权码。后续连接会自动核对完整证书指纹。
+          - 手机首页的「登录微软账号」支持跳转微软官方网页输入账号密码或选择浏览器账号。此版没有预置 Entra 应用 ID，需要先配置自己的公开客户端 ID。免注册可在「我的设备」选择已登录的 OneDrive 文件。同步设备后仍需验证远程连接权限。
+          - 已完成离线回环及证书校验测试。实际手机网络及微软在线登录仍待验证。Windows EXE 未签名，请核对 SHA-256。
+
+          [配对和微软登录说明](https://github.com/youyudehai/PureViewRemote/blob/v2.1/android/README.md)
+          NOTES
+          fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
             --draft --title "PureViewRemote $TAG" --notes-file notes.md
           all=$(releases)

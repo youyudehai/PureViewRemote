@@ -2,13 +2,18 @@ package io.pureview.remote;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
+import android.net.Uri;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.IOException;
 import java.util.List;
@@ -38,7 +43,8 @@ final class AccountPanel {
 
     private boolean open() { return !disposed && panel != null && panel.isShowing(); }
 
-    void show() {
+    private void ensurePanel() {
+        if (open()) return;
         ScrollView scroll = new ScrollView(ui);
         body = ui.stack(true);
         body.setPadding(ui.dp(21), 0, ui.dp(21), ui.dp(18));
@@ -46,9 +52,20 @@ final class AccountPanel {
         panel = new AlertDialog.Builder(ui).setTitle("我的设备").setView(scroll)
                 .setNegativeButton("关闭", null).create();
         ui.present(panel);
+    }
+
+    void show() {
+        ensurePanel();
         if (busy) progress();
         else if (login.enabled() || local.enabled()) refresh();
         else render(null, "");
+    }
+
+    /** Home shortcut. An expired or slow existing session must not block the sign-in page. */
+    void signIn() {
+        ensurePanel();
+        if (busy) progress();
+        else configure();
     }
 
     private void paragraph(String text, int color) {
@@ -62,6 +79,7 @@ final class AccountPanel {
     private void render(List<DeviceList.Device> devices, String message) {
         busy = false;
         if (!open()) return;
+        panel.setTitle("我的设备");
         body.removeAllViews();
         boolean online = login.enabled(), files = local.enabled();
         if (online || files) {
@@ -75,8 +93,8 @@ final class AccountPanel {
             else {
                 paragraph("列表不代表设备在线。选择电脑后仍需验证远控权限。", FADED);
                 for (DeviceList.Device device : devices) {
-                    boolean available = device.pairing != null || ui.known(device.id) != null;
-                    String line = device.label + "\n" + device.id + (available ? "   ·   选择" : "   ·   需配对");
+                    Destination choice = destination(device.id, ui.known(device.id), device.pairing);
+                    String line = device.label + "\n" + device.id + "   ·   " + choice.label;
                     action(line, () -> select(device));
                 }
             }
@@ -89,29 +107,49 @@ final class AccountPanel {
             if (!online) {
                 action("重新选择文件", this::pick);
                 paragraph("刷新会重读所选文件。新增电脑后，请重新选择全部列表和配对文件。", FADED);
+                action("登录微软账号", this::configure);
             } else {
+                action("重新登录或切换账号", this::configure);
                 paragraph("退出只会清除本应用的登录信息，浏览器中的微软账号仍可保持登录。", FADED);
             }
             return;
         }
-        action("选择 OneDrive 文件  ·  免注册", this::pick);
-        paragraph("在系统文件选择器中打开 PureView Remote - Account，选中全部 .pvlist 和 .pvlink 文件。找不到 OneDrive 时，可先下载到手机。", FADED);
         action("登录微软账号", this::configure);
-        paragraph("通过系统浏览器登录个人微软账号，需要公开的应用程序 ID。两种入口都不需要同步密钥。", FADED);
+        paragraph("用与电脑相同的个人微软账号登录。登录和选择文件都无需同步密钥。", FADED);
+        fileOption();
+    }
+
+    private void fileOption() {
+        action("选择 OneDrive 文件  ·  免注册", this::pick);
+        paragraph("在系统文件选择器中打开已登录的 OneDrive，进入 PureView Remote - Account，选中全部 .pvlist 和 .pvlink 文件。找不到 OneDrive 时，可先下载到手机。", FADED);
+    }
+
+    enum Destination {
+        PAIRED("选择"), CODE("使用设备码"), PAIR("需配对"), CONFLICT("需核对指纹");
+        final String label;
+        Destination(String label) { this.label = label; }
+    }
+
+    static Destination destination(String id, Pairing known, Pairing cloud) {
+        if (known != null && cloud != null && !cloud.pin.equals(known.pin)) return Destination.CONFLICT;
+        if (known != null || cloud != null) return Destination.PAIRED;
+        return id != null && id.matches("[0-9]{8}") ? Destination.CODE : Destination.PAIR;
     }
 
     private void select(DeviceList.Device device) {
         Pairing known = ui.known(device.id), cloud = device.pairing;
-        if (known != null && cloud != null && !cloud.pin.equals(known.pin)) {
-            render(null, "证书指纹已变更，已停止使用云端配对信息。请在电脑旁核实后重新扫码。");
-            return;
+        switch (destination(device.id, known, cloud)) {
+            case CONFLICT -> render(null, "证书指纹已变更，已停止使用云端配对信息。请在电脑旁核实后重新扫码。");
+            case PAIR -> render(null, "在对应电脑上打开「我的设备 → 同步手机配对」。等 OneDrive 上传完成后，刷新列表或重新选择文件。也可直接扫码。");
+            case CODE -> {
+                panel.dismiss();
+                ui.fromDeviceId(device.id);
+            }
+            case PAIRED -> {
+                panel.dismiss();
+                ui.fromDirectory(cloud == null ? known : cloud);
+            }
         }
-        if (known == null && cloud == null) {
-            render(null, "在对应电脑上打开「我的设备 → 同步手机配对」。等 OneDrive 上传完成后，刷新列表或重新选择文件。也可直接扫码。");
-            return;
-        }
-        panel.dismiss();
-        ui.fromDirectory(cloud == null ? known : cloud);
     }
 
     private void pick() {
@@ -120,10 +158,24 @@ final class AccountPanel {
     }
 
     private void configure() {
+        panel.setTitle("登录个人微软账号");
         body.removeAllViews();
-        paragraph("使用电脑端相同的个人微软账号。只填写自己注册或信任的公开客户端 ID。", FADED);
-        EditText id = ui.field("应用程序（客户端）ID", false, 36);
+        String saved = login.clientId();
+        String preferred = MicrosoftLogin.preferredClientId(saved, BuildConfig.MICROSOFT_CLIENT_ID);
+        boolean online = login.enabled();
+        paragraph("使用与电脑相同的个人微软账号。请在系统浏览器的微软页面输入账号和密码，按提示完成验证。微软也可能提供通行密钥等登录方式。", FADED);
+        if (preferred.isEmpty()) {
+            paragraph("此版本尚未配置登录。首次使用需在 Microsoft Entra 注册支持个人账号的应用，添加 Android 平台并填写下方公开 ID。无需客户端密钥。", WARN);
+            if (!online) fileOption();
+            registration();
+        } else {
+            paragraph(MicrosoftLogin.validClientId(saved) ? "已填入上次使用的公开客户端 ID 和目录。"
+                    : "已填入此版本的公开客户端 ID。请确认与电脑端的同步方式一致。", MINT);
+        }
+        paragraph("应用程序（客户端）ID", WHITE);
+        EditText id = ui.field("请粘贴公开客户端 ID", false, 64);
         id.setSingleLine(true);
+        id.setText(preferred);
         ui.add(body, id, 14);
         RadioGroup directory = new RadioGroup(ui);
         RadioButton normal = option("Windows OneDrive 目录");
@@ -135,19 +187,76 @@ final class AccountPanel {
         directory.setOnCheckedChangeListener((group, selected) -> hint.setText(app.isChecked()
                 ? "适合 Windows 应用内登录，需要相同的应用 ID。微软要求授予应用文件夹读写权限，手机只读取设备文件。"
                 : "适合 Windows 自动识别的同步目录。微软的 Files.Read 授权可读取整个网盘，本应用仅访问 PureView Remote - Account。若只想授权指定文件，请用免注册方式。"));
-        normal.setChecked(true);
+        (MicrosoftLogin.validClientId(saved) && login.appFolder() ? app : normal).setChecked(true);
         ui.add(body, hint, 6);
-        action("前往 Microsoft 登录", () -> {
+        CheckBox confirm = new CheckBox(ui);
+        if (online) {
+            confirm.setText("确认在新账号授权并成功读取目录后替换本机登录。取消或失败将保留原账号。");
+            confirm.setTextColor(WHITE);
+            ui.add(body, confirm, 10);
+        }
+        Consumer<MicrosoftLogin.Prompt> start = prompt -> {
             String clientId = id.getText().toString().trim();
-            if (!MicrosoftLogin.validClientId(clientId)) { id.setError("请输入有效的客户端 ID"); return; }
-            try { ui.startActivityForResult(login.browser(clientId, app.isChecked()), LOGIN); }
-            catch (RuntimeException error) { render(null, "无法打开授权页面，请检查系统浏览器。"); }
+            if (!MicrosoftLogin.validClientId(clientId)) {
+                id.setError("请填写应用注册中的客户端 ID，勿输入账号、密码或密钥。");
+                id.requestFocus();
+                return;
+            }
+            if (online && !confirm.isChecked()) {
+                Toast.makeText(ui, "请先确认替换本机登录。", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                Intent browser = login.browser(clientId, app.isChecked(), prompt);
+                ui.startActivityForResult(browser, LOGIN);
+                progress();
+            } catch (RuntimeException error) {
+                login.cancelPending();
+                render(null, "无法打开授权页面，请检查系统浏览器。");
+            }
+        };
+        ui.add(body, ui.button(online ? "用其他账号登录" : "前往微软输入账号和密码",
+                PRIMARY, WHITE, () -> start.accept(MicrosoftLogin.Prompt.SIGN_IN)), 14);
+        action("选择浏览器中的账号", () -> start.accept(MicrosoftLogin.Prompt.CHOOSE));
+        if (!preferred.isEmpty()) {
+            if (!online) fileOption();
+            registration();
+        }
+        action("返回我的设备", this::show);
+    }
+
+    private void registration() {
+        paragraph("注册时选择「身份验证 → 添加平台 → Android」。\n包名  " + ui.getPackageName()
+                + "\n签名哈希  " + ui.getString(R.string.login_signature)
+                + "\n在应用概述中复制「应用程序（客户端）ID」。请仅使用自己的应用或受信任的 PureView 配置。", FADED);
+        action("打开 Microsoft Entra 应用注册", () -> {
+            try {
+                ui.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
+                        "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade")));
+            } catch (RuntimeException unavailable) {
+                Toast.makeText(ui, "请在浏览器中打开 entra.microsoft.com，进入「应用注册」。", Toast.LENGTH_LONG).show();
+            }
         });
-        action("返回", () -> render(null, ""));
+        LinearLayout copy = ui.stack(false);
+        ui.share(copy, ui.button("复制签名哈希", SURFACE, BLUE,
+                () -> copyPublic("签名哈希", ui.getString(R.string.login_signature))));
+        ui.share(copy, ui.button("复制回调地址", SURFACE, BLUE,
+                () -> copyPublic("回调地址", login.redirectUri().toString())));
+        ui.add(body, copy, 8);
+    }
+
+    private void copyPublic(String label, String text) {
+        try {
+            ui.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(label, text));
+            Toast.makeText(ui, label + "已复制", Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(ui, "无法使用剪贴板，请检查系统设置。", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private RadioButton option(String text) {
         RadioButton button = new RadioButton(ui);
+        button.setMinHeight(ui.dp(48));
         button.setId(android.view.View.generateViewId());
         button.setText(text);
         button.setTextColor(WHITE);
@@ -174,24 +283,42 @@ final class AccountPanel {
     }
 
     private void remove() {
+        body.removeAllViews();
+        boolean online = login.enabled();
+        panel.setTitle(online ? "退出微软账号？" : "取消文件关联？");
+        if (online) {
+            paragraph("将清除本机保存的微软登录凭据。你可以保留公开客户端 ID 和目录选项，方便下次登录。", FADED);
+            if (local.enabled()) paragraph("原先选择的本地文件仍可从「我的设备」访问。", FADED);
+            action("退出并保留公开配置", () -> removeSource(true, true));
+            action("退出并清除登录配置", () -> removeSource(true, false));
+        } else {
+            paragraph("仅移除本应用的文件读取权限。OneDrive 文件不会被删除。", FADED);
+            action("确认取消关联", () -> removeSource(false, false));
+        }
+        action("取消", this::show);
+    }
+
+    private void removeSource(boolean online, boolean keepConfiguration) {
         progress();
         background(() -> {
-            if (login.enabled()) login.clear();
-            local.clear();
+            if (online) login.clear(keepConfiguration);
+            else local.clear();
             return true;
         }, ok -> render(null, ""), "无法清除登录信息，请重试。");
     }
 
     private void refresh() {
         progress();
-        if (login.enabled()) background(login::load, this::readOnline, "登录已失效，请退出并重新登录。");
+        if (login.enabled()) background(login::load, session -> readOnline(session, false), "登录已失效，请重新登录。");
         else background(local::refresh, list -> render(list, ""), "无法读取列表。请检查文件权限或重新选择全部设备文件。");
     }
 
     boolean result(int request, int code, Intent data) {
         if (request != LOGIN && request != PICK) return false;
-        if (!open()) show();
+        // Reopening a result must not concurrently refresh and re-save the previous login.
+        ensurePanel();
         if (code != Activity.RESULT_OK || data == null) {
+            if (request == LOGIN) login.cancelPending();
             render(null, "已取消。");
             return true;
         }
@@ -200,13 +327,13 @@ final class AccountPanel {
             background(() -> local.attach(data), list -> render(list, ""),
                     "请选择完整的 .pvlist 和 .pvlink 文件。如果云盘不支持长期读取，请先下载到手机后再选择。");
         } else {
-            try { login.complete(data, this::readOnline); }
+            try { login.complete(data, session -> readOnline(session, true)); }
             catch (RuntimeException invalid) { render(null, "微软登录未完成，请检查注册信息。"); }
         }
         return true;
     }
 
-    private void readOnline(MicrosoftLogin.Session session) {
+    private void readOnline(MicrosoftLogin.Session session, boolean signingIn) {
         if (disposed) return;
         if (session == null) { render(null, "微软登录未完成，请核对客户端 ID、回调地址和授权。"); return; }
         try {
@@ -214,14 +341,18 @@ final class AccountPanel {
                 if (disposed) return;
                 if (token == null) { render(null, "登录已失效，请重新登录。"); return; }
                 background(() -> {
-                    login.save(session);
+                    // Refresh-token rotation belongs to the current account. A replacement
+                    // account must also prove it can read the selected directory first.
+                    if (!signingIn) login.save(session);
+                    List<DeviceList.Device> list;
                     try {
-                        List<DeviceList.Device> list = DeviceList.merge(GraphDirectory.read(token, session.appFolder));
-                        return (Runnable) () -> render(list, "");
+                        list = DeviceList.merge(GraphDirectory.read(token, session.appFolder));
                     } catch (IOException safe) {
                         String reason = safe.getMessage();
                         return (Runnable) () -> render(null, reason == null ? "无法读取设备目录。" : reason);
                     }
+                    if (signingIn) login.save(session);
+                    return (Runnable) () -> render(list, "");
                 }, Runnable::run, "无法安全保存登录状态，请检查手机的安全存储。");
             });
         } catch (RuntimeException error) { render(null, "无法读取登录状态，请重新登录。"); }

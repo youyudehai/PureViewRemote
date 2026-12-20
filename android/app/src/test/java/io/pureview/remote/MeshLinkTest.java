@@ -203,6 +203,39 @@ public final class MeshLinkTest {
         probe(true, true);
     }
 
+    @Test public void firstContactIsPreviewOnlyAndCannotOverrideAKnownPin() throws Exception {
+        link = new MeshLink(target, FAKE, null, builder -> { throw new AssertionError(); });
+        assertThrows(IllegalStateException.class, () -> link.preview("pin", "123456"));
+        HeldCertificate cert = new HeldCertificate.Builder().commonName("PureView")
+                .addSubjectAlternativeName(Pairing.MESH_SERVER).build();
+        HandshakeCertificates credentials = new HandshakeCertificates.Builder().heldCertificate(cert).build();
+        String pin = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(cert.certificate().getPublicKey().getEncoded()));
+        try (ServerSocket server = credentials.sslContext().getServerSocketFactory().createServerSocket()) {
+            CountDownLatch ready = new CountDownLatch(1);
+            DeviceCode code = DeviceCode.parse(target.deviceId, "");
+            link = new MeshLink(code, FAKE, null, builder -> {
+                server.bind(new InetSocketAddress("127.0.0.1", localPort(builder, target)));
+                ready.countDown();
+                return child;
+            });
+            assertThrows(IllegalStateException.class, () -> link.start("pin", "123456"));
+            Future<MeshLink.Preview> result = worker.submit(() -> link.preview("pin", "123456"));
+            assertTrue(ready.await(4, TimeUnit.SECONDS));
+            server.setSoTimeout(4000);
+            try (SSLSocket socket = (SSLSocket)server.accept()) {
+                socket.setSoTimeout(4000);
+                assertThrows(IOException.class, socket::startHandshake);
+            }
+            MeshLink.Preview preview = result.get(4, TimeUnit.SECONDS);
+            assertEquals(server.getLocalPort(), preview.localPort);
+            assertEquals(pin, preview.candidatePin);
+            assertFalse(child.stopped);
+            link.close();
+            assertTrue(child.stopped);
+        }
+    }
+
     @Test public void refusesDifferentPublicKeyOrAddress() throws Exception {
         probe(false, true);
         probe(true, false);

@@ -75,7 +75,7 @@ jobs:
 
           [下载 PureViewRemote.apk](https://github.com/$GH_REPO/releases/download/$TAG/PureViewRemote.apk) · Android 8.0 及以上 ARM64 · [手机配对及账号同步说明](https://github.com/$GH_REPO/blob/$TAG/android/README.md)
 
-          内置 EasyTier，使用手机流量无需另装 VPN。在电脑端选择「扫码 → 手机流量 · 内置组网」。支持触控、键盘、临时画质设置与双指缩放，暂不播放音频。
+          内置 EasyTier，使用手机流量无需另装 VPN。可以输入设备码连接，也可以在电脑端选择「扫码 → 手机流量 · 内置组网」。支持触控、键盘、临时画质设置与双指缩放，暂不播放音频。
 
           应用内微软登录需要自行注册公开客户端 ID。免注册方式可从系统文件选择器选取账号目录内的设备列表和配对文件，下载副本需手动更新。已完成离线测试，手机流量、公网中继和实际微软登录仍待真机验证。
 

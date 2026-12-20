@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from config import AppConfig, DEFAULT_EASYTIER_PEERS
-from mobile_pairing import pairing_links, qr_image
+from mobile_pairing import pairing_links, pairing_security_code, qr_image
 from network_info import generate_qr_matrix
 from tests import destroy_tk_root
 
@@ -25,6 +25,23 @@ def fixture():
 
 
 class MobilePairingTests(unittest.TestCase):
+    def test_security_code_matches_first_eight_bytes_of_spki_digest(self):
+        for pin, expected in (
+            ("AasjzUXvZ4kICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "01AB 23CD 45EF 6789"),
+            ("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "0001 0203 0405 0607"),
+            ("+//7//v/+//7//v/+//7//v/+//7//v/+//7//v/+/8=", "FBFF FBFF FBFF FBFF"),
+        ):
+            self.assertEqual(pairing_security_code(pin), expected)
+
+    def test_security_code_rejects_invalid_or_noncanonical_fingerprints(self):
+        canonical = base64.b64encode(b"\xfb\xff" * 16).decode()
+        for pin in (None, 1, canonical.encode(), "", "!" * 44, "A" * 44, "A" * 42 + "B=",
+                    canonical.replace("+", "-"), canonical.replace("/", "_"),
+                    canonical[:-1], canonical + "=", canonical[:-1] + "\n",
+                    base64.b64encode(bytes(31)).decode()):
+            with self.subTest(pin=pin):
+                self.assertEqual(pairing_security_code(pin), "")
+
     def test_browser_query_and_android_fragment_match_actual_digest(self):
         cfg, state = fixture()
         links = pairing_links(cfg, state)
@@ -112,15 +129,48 @@ class MobileDialogTests(unittest.TestCase):
     def tearDown(self):
         self.gui.root.report_callback_exception.assert_not_called()
 
+    def widgets(self, parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from self.widgets(child)
+
+    def visible_labels(self):
+        return {w.cget("text"): w for w in self.widgets(self.gui.root)
+                if isinstance(w, self.module.tk.Label) and w.winfo_ismapped()}
+
     def press(self, text):
-        def widgets(parent):
-            for child in parent.winfo_children():
-                yield child
-                yield from widgets(child)
-        action = next(w for w in widgets(self.gui.root) if isinstance(w, self.module.Action)
+        action = next(w for w in self.widgets(self.gui.root) if isinstance(w, self.module.Action)
                       and w._text.startswith(text))
         action.invoke()
         self.gui.root.update()
+
+    def test_mesh_comparison_is_visible_only_on_mesh_and_exposes_no_credentials(self):
+        g = self.gui
+        g.config.pin = "783429"
+        g._show_qr_dialog(self.state)
+        g.root.update()
+        self.assertNotIn("安全码", self.visible_labels())
+        self.press("手机流量")
+        labels = self.visible_labels()
+        for text in ("设备码", "ABCD1234", "端口", "9443", "安全码", "FBFF FBFF FBFF FBFF"):
+            self.assertIn(text, labels)
+            self.assertGreaterEqual(labels[text].winfo_width(), labels[text].winfo_reqwidth())
+        visible = "\n".join(labels)
+        self.assertIn("取消连接", visible)
+        for secret in (g.config.pin, self.state["pair_token"], g.config.easytier.network_secret):
+            self.assertNotIn(secret, visible)
+        self.press("局域网")
+        self.assertNotIn("安全码", self.visible_labels())
+
+    def test_mesh_only_dialog_uses_current_fingerprint_on_reopen(self):
+        g = self.gui
+        self.state["network"]["lan_ips"] = []
+        for digest in (bytes(range(32)), bytes(reversed(range(32)))):
+            g.config.cert_spki_pin = base64.b64encode(digest).decode()
+            g._show_qr_dialog(self.state)
+            g.root.update()
+            self.assertIn(digest[:8].hex(" ", 2).upper(), self.visible_labels())
+            g.root.children["mobile_pairing"].destroy()
 
     def test_switching_updates_copied_link_and_qr_together(self):
         g = self.gui
@@ -147,5 +197,6 @@ class MobileDialogTests(unittest.TestCase):
         self.state["network"]["easytier_running"] = False
         g._show_qr_dialog(self.state)
         self.press("手机流量")
+        self.assertNotIn("安全码", self.visible_labels())
         self.press("复制配对链接")
         g._copy_to_clipboard.assert_not_called()

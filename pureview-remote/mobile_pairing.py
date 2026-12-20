@@ -32,16 +32,26 @@ def _private_ipv4(host):
     return str(ip) == host and any(ip in network for network in _PRIVATE)
 
 
-def _android_pin(value):
+def _spki_digest(value: str) -> bytes:
+    """Accept only the canonical Base64 SHA-256 fingerprint from the running host."""
     if not isinstance(value, str) or len(value) != 44:
-        return ""
+        return b""
     try:
         digest = base64.b64decode(value, validate=True)
     except ValueError:
-        return ""
+        return b""
     if len(digest) != 32 or base64.b64encode(digest).decode("ascii") != value:
-        return ""
-    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        return b""
+    return digest
+
+
+def pairing_security_code(value: str) -> str:
+    """Display only. QR links and TLS verification retain the full fingerprint."""
+    return _spki_digest(value)[:8].hex(" ", 2).upper()
+
+
+def _android_pin(value):
+    return base64.urlsafe_b64encode(_spki_digest(value)).decode("ascii").rstrip("=")
 
 
 def _identity(config):

@@ -1,10 +1,10 @@
-# PureView Remote · Windows v2.0
+# PureView Remote · Windows v2.1
 
-[下载 Windows x64 EXE · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.apk) · [Windows v2.0 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.0)
+[下载 Windows x64 EXE · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.apk) · [Windows v2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.1)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
-v2.0 为[安卓控制端](../android/README.md)增加加密 UDP 视频。手机和被控电脑都应更新到 v2.0。Windows 与安卓控制端均可在电脑保持 HDR 开启时手动转换为 SDR，并在符合条件时使用[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
+v2.1 支持[安卓手机输入设备码直接发起连接](#从安卓手机连接)。电脑配对窗口新增四组安全码，便于首次手动配对时核对电脑身份。仍可扫码连接，保留 v2.0 的加密 UDP 视频、手动 HDR 转换与[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
 
 ## 升级前检查
 
@@ -29,9 +29,18 @@ v2.0 为[安卓控制端](../android/README.md)增加加密 UDP 视频。手机�
 
 ### 从安卓手机连接
 
-1. 电脑端从系统托盘退出旧程序，更新并启动 v2.0，确认被控服务已开启。手机安装同版本签名 APK。需要跨网时，在电脑上选择 **扫码 → 手机流量 · 内置组网**，用手机的 **扫码配对** 扫描，再按提示验证。建议在电脑旁关闭手机 Wi-Fi 测试一次。
-2. 电脑使用 HTTPS，视频编码选 H.264 或 HEVC。安卓的身份验证和控制始终使用加密 WebSocket（WSS）。视频可另行协商 UDP，端口为电脑 HTTPS 端口加一，默认 TCP 8443、UDP 8444。电脑和手机先验证双方都能收发数据，再通过确认的地址发送加密视频。无需把这些端口开放到公网。
-3. 在手机上点标题栏或 **详情**，核对视频走 UDP 还是 WSS。UDP 无法建立或长时间收不到有效视频时，会尝试回到 WSS。旧版手机、旧版电脑或 AV1 编码会使用兼容路径，实际能否播放取决于手机解码能力。若一直没有画面，先尝试 **画质 → 兼容**。
+**免扫码连接无需登录微软账号。** 请安装同一版本的 Windows EXE 和安卓 APK。电脑开启被控服务和 EasyTier，保留至少一个默认节点，并使用默认虚拟地址 `10.126.126.1`。
+
+1. 在电脑点 **扫码 → 手机流量 · 内置组网**。二维码旁显示设备码、HTTPS 端口和四组安全码。若电脑没有显示安全码，请检查已从系统托盘退出旧版并启动 v2.1。
+2. 手机在 **配对码连接** 中输入 8 位设备码。端口默认 8443，若电脑上显示其他数字，请点「端口设置」修改。选择电脑当前的 **授权码** 或预设的 **连接密码**，输入后点「连接电脑」。
+3. 手机首次手动连接时会显示四组安全码。请与电脑逐组核对，全部一致才点 **安全码一致，继续连接**。不一致或无法核实请取消。安全码来自 TLS 公钥指纹，仅用于核对，无需输入。
+4. 授权码连接按电脑端提示批准。使用[连接密码与无人值守](#连接密码与无人值守)可免电脑端现场批准，首次手动配对仍需在手机上核对身份。离开前请关闭手机 Wi-Fi，使用流量完成一次连接测试。
+
+原来的二维码和「复制配对链接」仍可用。手机也可点「粘贴链接或令牌」粘贴电脑的完整连接令牌。令牌含授权码，请通过私密渠道传递。手机保留最近 32 台验证成功的电脑，按完整公钥指纹自动核对，重连仍需远控凭据。[手机端详细步骤与证书变更处理](../android/README.md#最快连接方式)
+
+**安卓视频通道。** 电脑使用 HTTPS，视频编码选 H.264 或 HEVC。安卓的身份验证和控制始终使用加密 WebSocket（WSS）。视频可另行协商 UDP，端口为电脑 HTTPS 端口加一，默认 TCP 8443、UDP 8444。电脑和手机先验证双方都能收发数据，再通过确认的地址发送加密视频。无需把这些端口开放到公网。
+
+在手机上点标题栏或 **详情**，核对视频走 UDP 还是 WSS。UDP 无法建立或长时间收不到有效视频时，会尝试回到 WSS。较早版本或 AV1 编码可能使用兼容路径，实际能否播放取决于手机解码能力。若一直没有画面，先尝试 **画质 → 兼容**。
 
 手机可在 **画质 → 智能** 中手动启用动态调节。仅在手机是唯一观看者、视频已走 UDP 且被控端支持动态调码率时，智能档才自动调整码率。调整不会改变 Windows 显示模式。手机上的 **缩放** 只影响手机本地视图。[安卓画质档位、读数和实测步骤](../android/README.md#画面流畅度与恢复)
 
@@ -63,6 +72,10 @@ v2.0 为[安卓控制端](../android/README.md)增加加密 UDP 视频。手机�
 | --- | --- | --- |
 | 账号同步 | 核对已登录的 Windows OneDrive 路径，填写本机名称，点「启用账号同步」。无需注册应用。 | 在新电脑登录同一 OneDrive 账号，选相同方式并启用。自动添加本机和读取列表，无需同步密钥。 |
 | 密钥同步 | 选取已有的共享文件夹或同步目录，创建列表并备份密钥。 | 选择同一份目录，用密钥加入。无需微软账号或 OneDrive 客户端。 |
+
+**本项目尚未在 Microsoft Entra 注册应用，发行版没有预填客户端 ID。** 使用已登录的 Windows OneDrive 目录可免注册，安卓端在「我的设备」点[选择 OneDrive 文件](../android/README.md#无需注册应用)。若自行注册并配置了公开客户端 ID，两端均可在系统浏览器通过微软官方页面登录个人账号。应用专属目录要求同一应用 ID，请为该应用配置桌面和 Android 平台。[安卓登录配置](../android/README.md#应用内微软登录)
+
+电脑上可选择「同步手机配对」，将本机的服务地址、端口、设备码和公钥指纹作为配对文件同步。只有设备列表且设备码为 8 位数字时，手机仍可选「使用设备码」，按首次手动连接流程核对安全码。请妥善保护同步目录。
 
 账号列表中的设备名称、设备码和变更记录是明文 JSON，依赖 OneDrive 账号及文件权限保护。请开启两步验证并避免共享该目录。密钥列表使用客户端加密。两种列表相互独立，均可搜索、重命名、移除或选择目标连接。「最近连接」及记住的凭据只保存在本机，「长期授权」由被控端管理。
 
@@ -177,7 +190,7 @@ P95 表示近 10 秒内至少 95% 的样本不超过这个值。各阶段独立�
 
 ### 确认动态调码率是否可用
 
-1. 两端都更新至 v2.0。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。先断开其他观看端，再仅用 Windows 原生控制端或安卓 v2.0 控制端连接。用手机时，请确认详情里视频通道为 UDP。
+1. 两端都更新至 v2.1。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。先断开其他观看端，再仅用 Windows 原生控制端或安卓 v2.1 控制端连接。用手机时，请确认详情里视频通道为 UDP。
 2. 被控端为 4K 屏幕时，Windows 控制端建议先选 **被控端原画、HEVC、4:2:0、60 FPS**。按 F8 核对「色彩锐度 → 4:2:0 游戏推荐」，鼠标光标选单光标，避免把鼠标合成进视频。安卓端保持「直接触控」，触控板需要把鼠标合成进画面，会影响原生编码。也可改用 H.264。需要校色时按上面的 [HDR 转换说明](#hdr-画面发白或过曝) 操作。
 3. 应用后，安卓端点 **详情** 查看是否显示「原生 NVENC」。Windows 控制端按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
 
@@ -209,10 +222,10 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
 ```
 
-安装构建依赖并完成上述组件自检后，可单独检查 v2.0 的安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
+安装构建依赖并完成上述组件自检后，可单独检查 v2.1 的手机安全码、配对窗口、安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_mobile_video tests.test_mobile_bridge tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
+.\.venv\Scripts\python.exe -m unittest tests.test_mobile_pairing tests.test_mobile_cloud tests.test_mobile_video tests.test_mobile_bridge tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
 ```
 
 安卓视频模块的离线测试使用模拟会话和发送队列，验证授权、握手、地址绑定、重放拒绝、丢片纠错、加密帧重组、关键帧等待、WSS 回退和智能调码条件。真实手机的网络、硬解和触控表现需要另行实测。

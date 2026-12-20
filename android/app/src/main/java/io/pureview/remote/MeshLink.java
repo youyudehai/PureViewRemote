@@ -28,6 +28,8 @@ public final class MeshLink implements AutoCloseable {
     private static final String STUN = "stun.chat.bilibili.com:3478,stun.hitv.com:3478,"
             + "stun.miwifi.com:3478,stun.douyucdn.cn:18000";
     private final Pairing target;
+    private final String deviceId;
+    private final int remotePort;
     private final File executable;
     private final File workingDir;
     private final Launcher launcher;
@@ -41,6 +43,11 @@ public final class MeshLink implements AutoCloseable {
                 context.getCacheDir(), ProcessBuilder::start);
     }
 
+    MeshLink(Context context, DeviceCode code) {
+        this(code, new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_core.so"),
+                context.getCacheDir(), ProcessBuilder::start);
+    }
+
     // Tests supply a stand-in process without starting EasyTier or contacting any peers.
     interface Launcher { Process launch(ProcessBuilder builder) throws IOException; }
 
@@ -49,6 +56,17 @@ public final class MeshLink implements AutoCloseable {
             throw new IllegalArgumentException("请扫描电脑端跨网二维码。");
         }
         this.target = pairing;
+        this.deviceId = pairing.deviceId;
+        this.remotePort = pairing.port;
+        this.executable = executable;
+        this.workingDir = workingDir;
+        this.launcher = launcher;
+    }
+
+    MeshLink(DeviceCode code, File executable, File workingDir, Launcher launcher) {
+        this.target = null;
+        this.deviceId = code.id;
+        this.remotePort = code.port;
         this.executable = executable;
         this.workingDir = workingDir;
         this.launcher = launcher;
@@ -66,7 +84,7 @@ public final class MeshLink implements AutoCloseable {
     private ProcessBuilder command(String mode, String secret, int port) throws GeneralSecurityException {
         String pin;
         if ("password".equals(mode)) {
-            pin = AuthProof.meshPin(target.deviceId, secret);
+            pin = AuthProof.meshPin(deviceId, secret);
         } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
             pin = secret.trim();
         } else {
@@ -86,7 +104,7 @@ public final class MeshLink implements AutoCloseable {
         env.put("PUREVIEW_PARENT_PIPE", "1");
         // Match pairing.py without putting passwords, mesh secrets or routing
         // parameters in the command line, a file or application diagnostics.
-        String id = target.deviceId;
+        String id = deviceId;
         if (id.startsWith("PV")) id = id.substring(2);
         env.put("ET_NETWORK_NAME", "pv2-" + digest("pureview-et-net-v2:" + id, 7));
         env.put("ET_NETWORK_SECRET", digest("pureview-et-sec-v2:" + id + ":" + pin, 12));
@@ -95,9 +113,9 @@ public final class MeshLink implements AutoCloseable {
         env.put("ET_IPV4", "10.126.126." + (2 + new SecureRandom().nextInt(253)) + "/24");
         // EasyTier 2.6.4 accepts a comma-delimited list. Keep the WSS route
         // alive while probing and playing video on the adjacent PC UDP port.
-        String path = LOCAL + ":" + port + "/" + target.host + ":";
-        String routes = "tcp://" + path + target.port;
-        if (target.port < 65535) routes += ",udp://" + path + (target.port + 1);
+        String path = LOCAL + ":" + port + "/" + Pairing.MESH_SERVER + ":";
+        String routes = "tcp://" + path + remotePort;
+        if (remotePort < 65535) routes += ",udp://" + path + (remotePort + 1);
         env.put("ET_PORT_FORWARD", routes);
         return builder;
     }
@@ -110,6 +128,25 @@ public final class MeshLink implements AutoCloseable {
 
     /** Run on a worker. A listening loopback socket alone is not evidence that the PC is reachable. */
     public int start(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
+        if (target == null) throw new IllegalStateException("首次配对需要核对电脑身份。");
+        return launch(mode, secret).localPort;
+    }
+
+    static final class Preview {
+        final int localPort;
+        final String candidatePin;
+        Preview(int localPort, String candidatePin) {
+            this.localPort = localPort;
+            this.candidatePin = candidatePin;
+        }
+    }
+
+    Preview preview(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
+        if (target != null) throw new IllegalStateException("已配对电脑必须使用原证书验证。");
+        return launch(mode, secret);
+    }
+
+    private Preview launch(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
         synchronized (this) {
             if (started) throw new IllegalStateException("请新建组网连接。");
             started = true;
@@ -126,10 +163,10 @@ public final class MeshLink implements AutoCloseable {
             for (int attempt = 0; ; attempt++) {
                 checkCancelled();
                 try (ServerSocket tcp = new ServerSocket();
-                     DatagramSocket udp = target.port < 65535 ? new DatagramSocket(null) : null) {
+                     DatagramSocket udp = remotePort < 65535 ? new DatagramSocket(null) : null) {
                     port = reserve(tcp, udp);
                     builder = command(mode, secret, port);
-                    client = RemoteSession.client(target, port);
+                    client = target == null ? null : RemoteSession.client(target, port);
                     break;
                 } catch (BindException busy) {
                     if (attempt >= 7) throw busy;
@@ -145,9 +182,10 @@ public final class MeshLink implements AutoCloseable {
                 builder.environment().keySet().removeIf(key -> key.startsWith("ET_"));
             }
             synchronized (this) { process = child; }
-            awaitPeer(client, child);
+            String candidate = awaitPeer(client, child, port);
+            checkCancelled();
             ready = true;
-            return port;
+            return new Preview(port, candidate);
         } finally {
             if (!ready) close();
         }
@@ -159,20 +197,27 @@ public final class MeshLink implements AutoCloseable {
         }
     }
 
-    private void awaitPeer(OkHttpClient client, Process child) throws IOException, InterruptedException {
+    private String awaitPeer(OkHttpClient client, Process child, int port) throws IOException, InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (System.nanoTime() < deadline) {
             checkCancelled();
             if (!child.isAlive()) throw new IOException("内置组网已停止，请检查应用版本。");
-            try (Socket socket = client.socketFactory().createSocket()) {
+            try (Socket socket = new RemoteSession.LoopbackTransport(port).createSocket()) {
                 synchronized (this) {
                     checkCancelled();
                     probing = socket;
                 }
                 // Same loopback-only TCP transport, exact leaf SPKI and IP SAN as WSS.
                 // Complete just the TLS handshake. Never send HTTP or login data during probes.
-                socket.connect(new InetSocketAddress(target.host, target.port), 500);
+                socket.connect(new InetSocketAddress(Pairing.MESH_SERVER, remotePort), 500);
                 socket.setSoTimeout(2200);
+                if (target == null) {
+                    // Preview deliberately ends TLS before any application data.
+                    String pin = CertificatePreview.probe(socket, remotePort);
+                    checkCancelled();
+                    if (!child.isAlive()) throw new IOException("内置组网已停止。");
+                    return pin;
+                }
                 try (SSLSocket tls = (SSLSocket) client.sslSocketFactory()
                         .createSocket(socket, target.host, target.port, true)) {
                     tls.setSoTimeout(2200);
@@ -182,7 +227,7 @@ public final class MeshLink implements AutoCloseable {
                     }
                 }
                 checkCancelled();
-                if (child.isAlive()) return;
+                if (child.isAlive()) return target.pin;
             } catch (IOException unavailable) {
                 checkCancelled();
                 // While the mesh is starting, the local forwarder may accept TCP

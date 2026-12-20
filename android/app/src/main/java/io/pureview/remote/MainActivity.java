@@ -41,6 +41,10 @@ public final class MainActivity extends Activity {
     static final int BLUE = 0xff94b2ff, PRIMARY = 0xff4559df, WARN = 0xffffbea2;
     static final int FILL = -1, WRAP = -2;
     private static final String LAST = "paired";
+    private static final String RECENT = "recentPairings";
+    private RecentPairings recent;
+    private EditText deviceIdField, portField;
+    private String draftId = "", draftPort = "", draftMethod = "pin";
     private Pairing target;
     private String method;
     private SharedPreferences preferences;
@@ -67,8 +71,9 @@ public final class MainActivity extends Activity {
         setContentView(root);
         preferences = getPreferences(MODE_PRIVATE);
         directory = new AccountPanel(this);
-        try { target = Pairing.parse(preferences.getString(LAST, "")); }
-        catch (IllegalArgumentException ignored) { target = null; }
+        recent = new RecentPairings(preferences.getString(RECENT, ""), preferences.getString(LAST, ""));
+        if (!recent.all().isEmpty()) target = recent.all().get(0);
+        if (preferences.contains(LAST)) saveRecent();
         home("");
     }
 
@@ -105,7 +110,7 @@ public final class MainActivity extends Activity {
         v.setPadding(dp(10), dp(6), dp(10), dp(6));
         v.setFocusable(true);
         v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), shape(color, 13), null));
-        v.setOnClickListener(ignored -> click.run());
+        if (click != null) v.setOnClickListener(ignored -> click.run());
         v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View host,
                     android.view.accessibility.AccessibilityNodeInfo info) {
@@ -147,6 +152,8 @@ public final class MainActivity extends Activity {
     }
 
     private void home(String message) {
+        if (secret != null) secret.setText("");
+        secret = deviceIdField = portField = null;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);
         root.addView(scroll, FILL, FILL);
@@ -163,68 +170,101 @@ public final class MainActivity extends Activity {
         brand.addView(button("我的设备", SURFACE, BLUE, directory::show));
         add(body, brand, 0);
 
-        add(body, label(target == null ? "连接你的电脑" : "远程控制", 28, WHITE, true), 30);
-        add(body, label("点击电脑端的「扫码」。使用手机流量时，请选择「手机流量 · 内置组网」。", 15, FADED, false), 6);
-        LinearLayout pair = stack(false);
-        share(pair, button("扫码配对", target == null ? PRIMARY : SURFACE, WHITE, this::scan));
-        share(pair, button("粘贴链接", SURFACE, BLUE, this::paste));
-        add(body, pair, 18);
+        status = label(message, 14, WARN, false);
+        status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        add(body, status, 10);
 
         LinearLayout card = stack(true);
         card.setPadding(dp(18), dp(15), dp(18), dp(18));
         card.setBackground(shape(PANEL, 22));
-        add(body, card, 18);
+        add(body, card, 15);
         if (target == null) {
-            add(card, label("首次使用", 18, WHITE, true), 2);
-            add(card, label("01    在你的电脑上开启被控服务。\n\n02    扫码后核对设备码，用连接密码或授权码验证。\n\n03    连接成功后，横屏操作更方便。", 15, FADED, false), 16);
+            LinearLayout line = stack(false);
+            share(line, label("配对码连接", 18, WHITE, true));
+            portField = field("电脑端口，默认 8443", false, 5);
+            portField.setSingleLine(true);
+            portField.setInputType(InputType.TYPE_CLASS_NUMBER);
+            portField.setText(draftPort);
+            portField.setVisibility(draftPort.isEmpty() ? View.GONE : View.VISIBLE);
+            TextView portButton = button(draftPort.isEmpty() ? "端口设置" : "使用默认", PANEL, BLUE, null);
+            portButton.setOnClickListener(view -> {
+                boolean visible = portField.getVisibility() == View.VISIBLE;
+                if (visible) {
+                    portField.setText("");
+                    portField.setError(null);
+                }
+                portField.setVisibility(visible ? View.GONE : View.VISIBLE);
+                if (!visible) portField.requestFocus();
+                portButton.setText(visible ? "端口设置" : "使用默认");
+            });
+            line.addView(portButton);
+            add(card, line, 0);
+            deviceIdField = field("电脑上的 8 位设备码", false, 32);
+            deviceIdField.setSingleLine(true);
+            deviceIdField.setRawInputType(InputType.TYPE_CLASS_NUMBER);
+            deviceIdField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            deviceIdField.setText(draftId);
+            add(card, deviceIdField, 6);
+            add(card, portField, 8);
         } else {
             LinearLayout head = stack(false);
             share(head, label(target.mesh ? "跨网  ·  EasyTier" : "局域网  ·  Wi-Fi", 14, MINT, true));
             head.addView(button("移除", PANEL, FADED, () -> {
-                target = null;
-                preferences.edit().remove(LAST).apply();
-                home("");
+                remove(target);
             }));
             add(card, head, 0);
             String id = target.deviceId;
             if (id.length() == 8) id = id.substring(0, 4) + " " + id.substring(4);
             add(card, label(id, 24, WHITE, true), 0);
-            add(card, label("请核对电脑设备码，仅使用可信配对链接。", 13, FADED, false), 4);
-            LinearLayout modes = stack(false);
-            add(card, modes, 18);
-            secret = field("", true, 256);
-            secret.setSingleLine(true);
-            secret.setOnEditorActionListener((v, action, event) -> {
-                if (action != EditorInfo.IME_ACTION_DONE) return false;
-                startControl();
-                return true;
-            });
-            add(card, secret, 12);
-            showModes(modes, target.token.isEmpty() ? "password" : "token");
-            add(card, button("连接电脑   →", PRIMARY, WHITE, this::startControl), 12);
+            add(card, label("请核对电脑设备码。", 13, FADED, false), 4);
         }
-        status = label(message, 14, WARN, false);
-        add(body, status, 10);
-        add(body, label("只记住上次连通的设备地址、设备码和证书指纹。连接密码和授权码不会保存。跨网串流会使用手机流量。", 13, FADED, false), 8);
+        LinearLayout modes = stack(false);
+        add(card, modes, 14);
+        secret = field("", true, 256);
+        secret.setSingleLine(true);
+        secret.setOnEditorActionListener((v, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            startControl();
+            return true;
+        });
+        add(card, secret, 10);
+        showModes(modes, target == null ? draftMethod : target.token.isEmpty() ? "password" : "token");
+        add(card, button("连接电脑   →", PRIMARY, WHITE, this::startControl), 12);
+        if (target != null) add(body, button("使用配对码连接其他电脑", SURFACE, MINT, () -> fromDeviceId("")), 10);
+        LinearLayout pair = stack(false);
+        share(pair, button("扫码配对", SURFACE, WHITE, this::scan));
+        share(pair, button("粘贴链接或令牌", SURFACE, BLUE, this::paste));
+        add(body, pair, 10);
+        if (!recent.all().isEmpty())
+            add(body, button("已配对电脑   ·   " + recent.all().size(), PANEL, MINT, this::history), 10);
+        add(body, button("登录微软账号", PANEL, WHITE, directory::signIn), 10);
+        add(body, label("微软账号用于同步设备。未注册应用时，可在「我的设备」选择 OneDrive 文件。", 13, FADED, false), 8);
+        add(body, label("本机仅保存最近 32 台电脑的地址、设备码和证书指纹。连接密码和授权码不保存。跨网串流会使用手机流量。", 13, FADED, false), 8);
         add(body, button("内置组网与开源许可", BG, BLUE, this::license), 14);
     }
 
     private void showModes(LinearLayout row, String selected) {
         method = selected;
         secret.setText("");
+        secret.setError(null);
         secret.setVisibility("token".equals(method) ? View.GONE : View.VISIBLE);
-        secret.setHint("password".equals(method) ? "输入电脑端的连接密码" : "输入电脑端当前授权码");
+        secret.setHint("password".equals(method) ? "电脑端设置的连接密码" : "电脑端当前授权码");
         row.removeAllViews();
-        if (!target.token.isEmpty()) mode(row, "token", "扫码");
-        mode(row, "password", "密码");
+        if (target != null && !target.token.isEmpty()) mode(row, "token", "扫码");
         mode(row, "pin", "授权码");
+        mode(row, "password", "连接密码");
     }
 
     private void mode(LinearLayout row, String key, String title) {
         boolean active = key.equals(method);
         TextView v = button(title, active ? 0xff30457a : PANEL, active ? WHITE : FADED,
-                () -> showModes(row, key));
+                () -> {
+                    if (key.equals(method)) return;
+                    status.setVisibility(View.GONE);
+                    showModes(row, key);
+                });
         v.setSelected(active);
+        v.setPadding(dp(5), dp(6), dp(5), dp(6));
         share(row, v);
     }
 
@@ -245,47 +285,125 @@ public final class MainActivity extends Activity {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
         CharSequence value = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
-        pair(value == null ? "" : value.toString());
+        String text = value == null || value.length() > 320 ? "" : value.toString();
+        String[] token = DeviceCode.token(text);
+        if (token != null) {
+            fromDeviceId(token[0]);
+            secret.setText(token[1]);
+            notice("已填入授权码。请核对设备码后再连接。");
+        } else pair(text);
     }
 
     private void pair(String link) {
         try {
-            target = Pairing.parse(link);
-            home("");
+            fromDirectory(Pairing.parse(link));
         } catch (IllegalArgumentException invalid) {
-            status.setText("请使用新版 PureView 电脑端的跨网或局域网配对链接。");
+            notice("请使用电脑端复制的配对链接或 PV 连接令牌。");
         }
     }
 
-    Pairing known(String id) {
-        try {
-            Pairing pc = Pairing.parse(preferences.getString(LAST, ""));
-            if (pc.deviceId.equals(id)) return pc;
-        } catch (IllegalArgumentException ignored) {}
-        return null;
+    private void notice(String text) {
+        status.setText(text);
+        status.setVisibility(View.VISIBLE);
+        TextView current = status;
+        current.post(() -> current.requestRectangleOnScreen(new android.graphics.Rect(0, 0,
+                current.getWidth(), current.getHeight())));
+    }
+
+    Pairing known(String id) { return recent.known(id); }
+
+    void fromDeviceId(String id) {
+        if (control != null) return;
+        target = null;
+        draftId = id;
+        draftPort = "";
+        draftMethod = "pin";
+        home("");
     }
 
     void fromDirectory(Pairing pc) {
         if (control != null) return;
+        Pairing previous = known(pc.deviceId);
+        if (previous != null && !previous.pin.equals(pc.pin)) {
+            notice("电脑证书已变更。请向机主核实，更换证书后需移除旧配对才能重新配对。");
+            return;
+        }
         target = pc;
         home("");
     }
 
+    private void saveRecent() {
+        preferences.edit().putString(RECENT, recent.encode()).remove(LAST).apply();
+    }
+
     void remember(Pairing pc) {
-        String link = "https://" + pc.host + ":" + pc.port + "/#pvpin=" + pc.pin
-                + "&did=" + pc.deviceId + (pc.mesh ? "&mesh=1" : "");
-        preferences.edit().putString(LAST, link).apply();
-        target = Pairing.parse(link);
+        recent.remember(pc);
+        saveRecent();
+        target = recent.known(pc.deviceId);
+        draftId = draftPort = "";
+    }
+
+    private void remove(Pairing pc) {
+        present(new AlertDialog.Builder(this).setTitle("移除 " + pc.deviceId + "？")
+                .setMessage("这会清除本机保存的地址和证书指纹。下次手动配对需重新核对安全码。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("移除", (d, i) -> {
+                    recent.forget(pc.deviceId);
+                    saveRecent();
+                    fromDeviceId("");
+                }).create());
+    }
+
+    private void history() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout content = stack(true);
+        content.setPadding(dp(18), 0, dp(18), dp(14));
+        scroll.addView(content);
+        for (Pairing pc : recent.all()) {
+            LinearLayout row = stack(false);
+            share(row, button(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"),
+                    SURFACE, WHITE, () -> { dismissDialog(); fromDirectory(pc); }));
+            row.addView(button("移除", PANEL, WARN, () -> { dismissDialog(); remove(pc); }));
+            add(content, row, 8);
+        }
+        present(new AlertDialog.Builder(this).setTitle("已配对电脑").setView(scroll)
+                .setNegativeButton("关闭", null).create());
     }
 
     private void startControl() {
-        if (control != null || target == null) return;
-        String value = "token".equals(method) ? target.token : secret.getText().toString();
-        if (value.isEmpty()) { secret.setError(secret.getHint()); return; }
+        if (control != null) return;
+        status.setVisibility(View.GONE);
+        Pairing pc = target;
+        DeviceCode firstContact = null;
+        if (pc == null) {
+            draftId = deviceIdField.getText().toString().trim();
+            draftPort = portField.getText().toString().trim();
+            draftMethod = method;
+            deviceIdField.setError(null);
+            portField.setError(null);
+            try {
+                DeviceCode code = DeviceCode.parse(draftId, draftPort);
+                Pairing previous = known(code.id);
+                if (previous != null && draftPort.isEmpty())
+                    pc = Pairing.mesh(code.id, previous.port, previous.pin);
+                else pc = code.withKnownPin(previous);
+                if (pc == null) firstContact = code;
+            } catch (IllegalArgumentException invalid) {
+                EditText field = invalid instanceof DeviceCode.InvalidPort ? portField : deviceIdField;
+                field.requestFocus();
+                field.setError(invalid.getMessage());
+                return;
+            }
+        }
+        String value = "token".equals(method) && pc != null ? pc.token : secret.getText().toString();
+        if (value.isEmpty() || ("pin".equals(method) && value.trim().isEmpty())) {
+            secret.requestFocus();
+            secret.setError(secret.getHint()); return;
+        }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         secret.setText("");
         root.removeAllViews();
-        control = new ControlScreen(this, target);
+        control = new ControlScreen(this, pc, firstContact);
         control.open(root, method, value);
     }
 
@@ -305,6 +423,8 @@ public final class MainActivity extends Activity {
         window.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         window.show();
     }
+
+    void dismissDialog() { if (dialog != null) dialog.dismiss(); }
 
     private void license() {
         StringBuilder text = new StringBuilder("跨网仅转发本次远控连接。切到后台或断开时，内置组网随之关闭。\n\n");

@@ -1547,7 +1547,7 @@ class PureViewGUI:
         self.root.after(50, show_when_ready)
 
     def _show_qr_dialog(self, st: dict) -> None:
-        from mobile_pairing import pairing_links, qr_image
+        from mobile_pairing import pairing_links, pairing_security_code, qr_image
 
         links = pairing_links(self.config, st)
         p = self._px
@@ -1559,7 +1559,9 @@ class PureViewGUI:
         body = tk.Frame(dlg, bg=BG)
         body.pack(padx=p(22), pady=p(18), fill="both")
         header = self._section(body, "qr", "手机配对")
-        self._caption(header, "本机  " + format_device_id(self.config.device_id)).pack(side="right")
+        local_id = "本机  " + format_device_id(self.config.device_id)
+        subtitle = self._caption(header, local_id)
+        subtitle.pack(side="right")
         tabs = Surface(body, fill=INPUT_BG, edge=None, radius=9)
         tabs.pack(fill="x", pady=(p(14), p(10)))
         tabs.columnconfigure((0, 1), weight=1, uniform="tabs")
@@ -1581,17 +1583,41 @@ class PureViewGUI:
         card.columnconfigure(1, minsize=p(333), weight=1)
         details = tk.Frame(card, bg=CARD)
         details.grid(row=0, column=1, sticky="nsew", padx=(0, p(20)), pady=p(18))
-        top = tk.Frame(details, bg=CARD)
+        link_info = tk.Frame(details, bg=CARD)
+        top = tk.Frame(link_info, bg=CARD)
         top.pack(fill="x")
         endpoint = self._caption(top, "", size=10, bold=True, fg=TEXT)
         endpoint.pack(side="left", pady=p(4))
         switch = self._action(top, "", lambda: render("lan", (index + 1) % len(links.lan)),
                               fg=ACCENT, pixels=27, padx=6)
-        instructions = self._caption(details, "", anchor="w", justify="left", wraplength=p(308))
+        instructions = self._caption(link_info, "", anchor="w", justify="left", wraplength=p(308))
         instructions.pack(fill="x", pady=(p(8), p(12)))
-        address = tk.Label(details, bg=INPUT_BG, fg=TEXT, font=(MONO_FAMILY, 9), bd=0,
+        address = tk.Label(link_info, bg=INPUT_BG, fg=TEXT, font=(MONO_FAMILY, 9), bd=0,
                            wraplength=p(288), padx=p(10), pady=p(9), anchor="w", justify="left")
         address.pack(fill="x")
+        # The QR and copy button still carry the full public key fingerprint.
+        # Reserve this space for a readable comparison on first manual pairing.
+        manual = tk.Frame(details, bg=CARD)
+        if links.mesh:
+            fields = tk.Frame(manual, bg=CARD)
+            fields.pack(fill="x")
+            fields.columnconfigure(0, weight=1)
+            identity = (("设备码", self.config.device_id.upper()), ("端口", str(self.config.port)))
+            for col, (name, value) in enumerate(identity):
+                self._caption(fields, name).grid(row=0, column=col, sticky="w")
+                label = tk.Label(fields, text=value, bg=CARD, fg=TEXT, bd=0, padx=0, pady=0,
+                                 font=(MONO_FAMILY, 13, "bold"), justify="left", wraplength=p(210))
+                label.grid(row=1, column=col, sticky="w", pady=(p(2), 0))
+            check = tk.Frame(manual, bg=INPUT_BG)
+            check.pack(fill="x", pady=p(10))
+            self._caption(check, "安全码", fg=ACCENT, bold=True).pack(
+                anchor="w", padx=p(12), pady=(p(7), 0))
+            tk.Label(check, text=pairing_security_code(self.config.cert_spki_pin), bg=INPUT_BG, fg=TEXT,
+                     font=(MONO_FAMILY, 15, "bold"), bd=0, padx=0, pady=0).pack(
+                anchor="w", padx=p(12), pady=(p(1), p(8)))
+            self._caption(manual, "首次手动配对，请核对手机上的四组安全码。\n"
+                          "完全一致再确认，否则请取消连接。", wraplength=p(308),
+                          justify="left", anchor="w").pack(fill="x")
         copy = self._action(details, "复制配对链接", lambda: copy_link(), symbol="copy", bold=True,
                             fill=PRIMARY, hover=PRIMARY_HOVER, fg="white", pixels=36)
         copy.pack(side="bottom", fill="x", pady=(p(12), 0))
@@ -1635,18 +1661,25 @@ class PureViewGUI:
                 button.style(fill="#283b70" if key == mode else INPUT_BG, fg=ACCENT if key == mode else MUTED)
             link = (links.lan[index] if links.lan else "") if lan else links.mesh
             notice.configure(text=warning)
+            if not lan and link:
+                link_info.pack_forget()
+                address.configure(text="")
+                manual.pack(fill="x")
+                subtitle.configure(text="安卓手机扫码或输入设备码")
+            else:
+                manual.pack_forget()
+                link_info.pack(fill="x")
+                subtitle.configure(text=local_id)
             switch.pack_forget()
             if lan and len(links.lan) > 1:
                 switch.style(text=f"切换地址  {index + 1}/{len(links.lan)}")
                 switch.pack(side="right")
             copy.style(enabled=bool(link))
             if link:
-                endpoint.configure(text=link.split("/")[2])
-                instructions.configure(text=(
-                    "手机与电脑需在同一局域网。用安卓客户端或手机浏览器扫码。"
-                    if lan else "使用 PureView 安卓端扫码，再输入连接密码或授权码。无需另装 EasyTier。"
-                ))
-                address.configure(text=link)
+                if lan:
+                    endpoint.configure(text=link.split("/")[2])
+                    instructions.configure(text="手机与电脑需在同一局域网。用安卓客户端或手机浏览器扫码。")
+                    address.configure(text=link)
                 code.image = ImageTk.PhotoImage(qr_image(generate_qr_matrix(link), edge), master=dlg)
                 code.configure(image=code.image)
             else:

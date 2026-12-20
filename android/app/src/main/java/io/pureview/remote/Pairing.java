@@ -27,6 +27,14 @@ public final class Pairing {
         this.mesh = mesh;
     }
 
+    /** A manually entered address never substitutes for the PC's complete TLS pin. */
+    static Pairing mesh(String deviceId, int port, String canonicalPin) {
+        if (deviceId == null || !deviceId.matches("[A-Z0-9]{4,32}") || port < 1 || port > 65535
+                || canonicalPin == null || !canonicalPin.matches("[A-Za-z0-9_-]{43}")) throw invalid();
+        return parse("https://" + MESH_SERVER + ":" + port + "/#pvpin=" + canonicalPin
+                + "&did=" + deviceId + "&mesh=1");
+    }
+
     public static Pairing parse(String input) {
         if (input == null || input.length() > 320) throw invalid();
         Matcher m = LINK.matcher(input.trim());

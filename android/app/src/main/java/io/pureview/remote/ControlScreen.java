@@ -27,7 +27,9 @@ import java.util.Locale;
 final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteSession.Listener,
         VideoPlayer.Listener, TouchController.Listener {
     private final MainActivity ui;
-    private final Pairing pc;
+    // pc is absent only during a first-time manual certificate preview.
+    private Pairing pc;
+    private final DeviceCode firstContact;
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
@@ -55,13 +57,16 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private long statsStartMs, previousTexture = Long.MIN_VALUE;
     private int updates;
 
-    ControlScreen(MainActivity ui, Pairing pc) {
+    ControlScreen(MainActivity ui, Pairing pc, DeviceCode firstContact) {
+        if ((pc == null) == (firstContact == null)) throw new IllegalArgumentException();
         this.ui = ui;
         this.pc = pc;
+        this.firstContact = firstContact;
         input = new TouchController(this);
         stage = new FrameLayout(ui);
         screen = new TextureView(ui);
-        title = ui.label(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"), 13, WHITE, true);
+        String id = pc == null ? firstContact.id : pc.deviceId;
+        title = ui.label(id + (pc == null || pc.mesh ? "   ·   跨网" : "   ·   局域网"), 13, WHITE, true);
         title.setMaxLines(2);
         title.setOnClickListener(v -> details());
         status = ui.label("", 16, FADED, false);
@@ -109,7 +114,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         tools.setVisibility(View.GONE);
         ui.add(page, strip, 0);
         root.addView(page, FILL, FILL);
-        message(pc.mesh ? "正在建立跨网连接…\n请保持电脑端被控服务开启。" : "正在连接局域网电脑…");
+        message(pc == null ? "正在查找设备 " + firstContact.id + "…\n首次配对需要核对安全码。"
+                : pc.mesh ? "正在建立跨网连接…\n请保持电脑端被控服务开启。" : "正在连接局域网电脑…");
     }
 
     private void tool(String text, Runnable action) {
@@ -138,23 +144,59 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void connect(String method, String secret) {
-        if (!pc.mesh) {
+        if (pc != null && !pc.mesh) {
             authenticate(method, secret, 0);
             return;
         }
-        MeshLink mesh = new MeshLink(ui.getApplicationContext(), pc);
+        MeshLink mesh = firstContact == null ? new MeshLink(ui.getApplicationContext(), pc)
+                : new MeshLink(ui.getApplicationContext(), firstContact);
         link = mesh;
         new Thread(() -> {
             try {
+                if (firstContact != null) {
+                    MeshLink.Preview result = mesh.preview(method, secret);
+                    Pairing candidate = Pairing.mesh(firstContact.id, firstContact.port, result.candidatePin);
+                    active(() -> confirmIdentity(candidate, result.localPort, method, secret));
+                    return;
+                }
                 int port = mesh.start(method, secret);
                 active(() -> authenticate(method, secret, port));
             } catch (javax.net.ssl.SSLPeerUnverifiedException mismatch) {
-                active(() -> ui.disconnect(this, "证书验证失败，请检查手机时间并重新扫码。"));
+                active(() -> ui.disconnect(this, "电脑证书不匹配或无效，连接已停止。请核实设备和手机时间。电脑如更换了证书，请先向机主核实后重新配对。"));
             } catch (Exception failure) {
                 active(() -> ui.disconnect(this,
-                        "跨网连接失败。请检查连接密码或授权码、电脑上的组网服务和默认节点，确认手机允许使用流量后重试。"));
+                        "跨网连接失败。请核对设备码、授权码或连接密码、端口，并确认电脑已开启被控服务和默认组网节点。"));
             }
         }, "PureView-Link").start();
+    }
+
+    private void confirmIdentity(Pairing candidate, int port, String method, String secret) {
+        if (pc != null || firstContact == null || !ui.active(this)) return;
+        String code = CertificatePreview.safetyCode(candidate.pin);
+        message("请核对电脑上的安全码");
+        LinearLayout box = ui.stack(true);
+        box.setPadding(ui.dp(22), 0, ui.dp(22), ui.dp(10));
+        ui.add(box, ui.label("设备码  " + candidate.deviceId + "   ·   端口 " + candidate.port, 15, WHITE, true), 12);
+        ui.add(box, ui.label("在电脑上打开「扫码 → 手机流量 · 内置组网」，逐组核对下方安全码。若无法核实，请取消连接。", 15, FADED, false), 10);
+        TextView number = ui.label(code, 19, MINT, true);
+        number.setTypeface(android.graphics.Typeface.MONOSPACE);
+        number.setGravity(Gravity.CENTER);
+        number.setBackground(ui.shape(BG, 12));
+        number.setPadding(ui.dp(4), ui.dp(14), ui.dp(4), ui.dp(14));
+        ui.add(box, number, 14);
+        ui.add(box, ui.label("验证成功后才保存电脑身份，下次自动核对。此安全码无需输入。", 13, FADED, false), 10);
+        Runnable cancel = () -> ui.disconnect(this, "已取消首次配对。");
+        ui.add(box, ui.button("安全码一致，继续连接", PRIMARY, WHITE, () -> {
+            if (!ui.active(this) || pc != null) return;
+            ui.dismissDialog();
+            pc = candidate;
+            authenticate(method, secret, port);
+        }), 16);
+        ui.add(box, ui.button("取消", SURFACE, WHITE, cancel), 6);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ui);
+        scroll.addView(box);
+        ui.present(new AlertDialog.Builder(ui).setTitle("首次连接 · 核对电脑身份")
+                .setView(scroll).setOnCancelListener(d -> cancel.run()).create());
     }
 
     private void authenticate(String method, String secret, int port) {

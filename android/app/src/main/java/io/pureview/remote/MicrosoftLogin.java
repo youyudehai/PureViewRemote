@@ -30,6 +30,11 @@ import javax.crypto.spec.GCMParameterSpec;
  * Does not request identity claims or use a client secret. */
 final class MicrosoftLogin {
     private static final String AUTHORITY = "https://login.microsoftonline.com/consumers/oauth2/v2.0/";
+    enum Prompt {
+        CHOOSE("select_account"), SIGN_IN("login");
+        final String value;
+        Prompt(String value) { this.value = value; }
+    }
     private static final String KEY = "PureView.OneDrive.v1";
     private static final String STORE = "AndroidKeyStore";
     private final Activity activity;
@@ -44,7 +49,13 @@ final class MicrosoftLogin {
     }
 
     static boolean validClientId(String id) {
-        return id != null && id.matches("(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}");
+        return id != null && !"00000000-0000-0000-0000-000000000000".equals(id)
+                && id.matches("(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}");
+    }
+
+    static String preferredClientId(String saved, String bundled) {
+        if (validClientId(saved)) return saved;
+        return validClientId(bundled) ? bundled : "";
     }
 
     static String scope(boolean appFolder) {
@@ -60,22 +71,29 @@ final class MicrosoftLogin {
         return service;
     }
 
-    Intent browser(String id, boolean appFolder) {
+    Uri redirectUri() {
+        // The copied URI must have exactly the same escaping as the authorization request.
+        return new Uri.Builder().scheme("msauth").authority(activity.getPackageName())
+                .appendPath(activity.getString(R.string.login_signature)).build();
+    }
+
+    Intent browser(String id, boolean appFolder, Prompt prompt) {
         if (!validClientId(id)) throw new IllegalArgumentException();
         AuthorizationServiceConfiguration config = new AuthorizationServiceConfiguration(
                 Uri.parse(AUTHORITY + "authorize"), Uri.parse(AUTHORITY + "token"));
-        Uri redirect = new Uri.Builder().scheme("msauth").authority(activity.getPackageName())
-                .appendPath(activity.getString(R.string.login_signature)).build();
         // AppAuth generates a fresh verifier, S256 challenge and state for each request.
-        pending = new AuthorizationRequest.Builder(config, id, ResponseTypeValues.CODE, redirect)
+        // Do not include login_hint: AppAuth persists the complete request in AuthState.
+        pending = new AuthorizationRequest.Builder(config, id, ResponseTypeValues.CODE, redirectUri())
                 .setScopes(scope(appFolder), "offline_access")
-                .setPrompt("select_account").setNonce(null).build();
+                .setPrompt(prompt.value).setNonce(null).build();
         if (!"S256".equals(pending.codeVerifierChallengeMethod) || pending.state == null) {
             throw new IllegalStateException();
         }
         pendingAppFolder = appFolder;
         return service().getAuthorizationRequestIntent(pending);
     }
+
+    void cancelPending() { pending = null; }
 
     void complete(Intent data, Consumer<Session> result) {
         AuthorizationRequest original = pending;
@@ -126,6 +144,23 @@ final class MicrosoftLogin {
         return (KEY + "/" + id + "/" + scope(app)).getBytes(StandardCharsets.UTF_8);
     }
 
+    private SharedPreferences.Editor record(String id, boolean app, String state, String iv) {
+        SharedPreferences.Editor edit = prefs.edit().remove("state").remove("iv").remove("id").remove("app");
+        if (validClientId(id)) edit.putString("id", id).putBoolean("app", app);
+        if (state != null && iv != null) edit.putString("state", state).putString("iv", iv);
+        return edit;
+    }
+
+    private void replace(String id, boolean app, String state, String iv) throws IOException {
+        // Android updates the in-memory preference map even when its disk commit fails.
+        SharedPreferences.Editor previous = record(clientId(), appFolder(),
+                prefs.getString("state", null), prefs.getString("iv", null));
+        if (!record(id, app, state, iv).commit()) {
+            previous.commit();
+            throw new IOException();
+        }
+    }
+
     // All Android Keystore and storage operations run on the directory worker.
     void save(Session session) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -134,9 +169,7 @@ final class MicrosoftLogin {
         byte[] bytes = session.state.jsonSerializeString().getBytes(StandardCharsets.UTF_8);
         try {
             String blob = Base64.getEncoder().encodeToString(cipher.doFinal(bytes));
-            if (!prefs.edit().putString("state", blob).putString("id", session.id)
-                    .putString("iv", Base64.getEncoder().encodeToString(cipher.getIV()))
-                    .putBoolean("app", session.appFolder).commit()) throw new IOException();
+            replace(session.id, session.appFolder, blob, Base64.getEncoder().encodeToString(cipher.getIV()));
         } finally { Arrays.fill(bytes, (byte)0); }
     }
 
@@ -153,11 +186,11 @@ final class MicrosoftLogin {
         } finally { Arrays.fill(bytes, (byte)0); }
     }
 
-    void clear() throws Exception {
+    void clear(boolean keepConfiguration) throws Exception {
+        replace(keepConfiguration ? clientId() : null, appFolder(), null, null);
         KeyStore store = KeyStore.getInstance(STORE);
         store.load(null);
         store.deleteEntry(KEY);
-        if (!prefs.edit().clear().commit()) throw new IOException();
     }
 
     void dispose() {

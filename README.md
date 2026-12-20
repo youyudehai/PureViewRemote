@@ -2,13 +2,27 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
 
-## v2.0 · 手机控制电脑
+## v2.1 · 手机输入设备码，免扫码连接
 
-**请同时更新被控电脑的 EXE 和手机的 APK。** 在电脑系统托盘退出旧版再替换，关闭主窗口只会将它收起。建议在电脑旁先用 Wi-Fi 配对，再关闭手机 Wi-Fi，用流量试一次连接。跨网使用内置 EasyTier，无需单独安装 VPN。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。请把被控电脑和安卓手机都更新至 v2.1。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+
+1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
+2. **手机**在「配对码连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
+3. **首次手动配对**，逐组比对手机与电脑显示的安全码。全部一致才点「安全码一致，继续连接」。不一致或无法核实请取消。授权码连接按电脑提示批准。已设置连接密码的电脑可免现场批准。
+
+[首次配对与再次连接](android/README.md#最快连接方式) · [设置无人值守](pureview-remote/README.md#连接密码与无人值守) · [手机登录微软账号](android/README.md#应用内微软登录)
+
+手机验证成功后保存电脑的地址、设备码和公钥指纹，最多保留 32 台。下次可从「已配对电脑」选择，仍需输入远控凭据。**准备无人值守时，建议离开前先用手机流量成功连接一次。** 新手机首次手动配对仍需核对安全码。
+
+**微软账号用于同步设备列表。** 本项目尚未在 Microsoft Entra 注册应用，发行版没有预填应用程序（客户端）ID。已有公开客户端 ID 时，可从手机首页「登录微软账号」进入微软官方网页完成认证。没有 ID 时，电脑用「本机 OneDrive 目录」，手机用[「我的设备 → 选择 OneDrive 文件 · 免注册」](android/README.md#无需注册应用)。两种同步方式都不代替远控授权。
+
+## 手机画质与操作
+
+保留 v2.0 的加密 UDP 视频、智能调码、手动 HDR 校色和局部放大功能。
 
 | 你想做什么 | 在手机远控画面中操作 |
 | --- | --- |
@@ -17,7 +31,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 | 修正过曝 | 被控电脑可保持 Windows HDR 开启。检测到 HDR 只会提示。画面发白时点 **HDR 转换 → 转为 SDR**，等标题或详情显示「HDR→SDR」。 |
 | 看清桌面小字 | 点 **缩放**，双指放大、单指平移，再点 **完成缩放** 继续操作。**复位** 恢复适配画面。这些操作只影响手机显示。 |
 
-[手机配对、画质档位与实测步骤](android/README.md#画面流畅度与恢复) · [电脑端原生 NVENC 的使用条件](pureview-remote/README.md#确认动态调码率是否可用) · [Windows HDR 转换与回退](pureview-remote/README.md#hdr-画面发白或过曝)
+[手机画质档位与实测步骤](android/README.md#画面流畅度与恢复) · [电脑端原生 NVENC 的使用条件](pureview-remote/README.md#确认动态调码率是否可用) · [Windows HDR 转换与回退](pureview-remote/README.md#hdr-画面发白或过曝)
 
 **Windows 控制端**可按 **F8 → 展开详情** 核对动态调码率是否可用。4K 屏幕建议先试「被控端原画」、HEVC、4:2:0、60 FPS、单光标。若电脑启动时反复出现系统提示，在 [节点设置 → 权限检查](pureview-remote/README.md#启动权限与系统提示) 区分管理员权限和防火墙提示。
 
@@ -35,7 +49,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 - Windows 主页右下角新增「同步设备」，只显示其他电脑。点「连接」可使用这台电脑已保存的凭据，或按提示验证。列表可切回「最近连接」。
 - 连接前选「被控端原画」或「适配控制端」。后者按比例缩小视频，适合小屏幕。连接中按 F8 可以切换。这些选项只改变视频流，不切换 Windows 显示模式。
 - 「我的设备 → 账号同步」并列提供「本机 OneDrive 目录」与「登录微软账号」。两种入口对应独立目录。微软网页登录需要注册应用，已有 OneDrive 目录继续可用。
-- 安卓 8.0 以上 ARM64 手机可通过「扫码 → 手机流量 · 内置组网」连接电脑，无需另装 VPN。也可在 Windows「我的设备」确认「同步手机配对」，在手机上选取设备列表与公开配对文件。远控仍需单独验证。
+- Android 8.0 及以上的 ARM64 手机支持设备码、扫码和粘贴配对链接。Windows 上可选「我的设备 → 同步手机配对」，让手机读取配对文件。只有设备列表时，可在手机点「使用设备码」继续首次手动配对。
 
 ## 我的设备
 
@@ -97,13 +111,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.0.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.0.1`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.1.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.1.1`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.0.1
-git push origin refs/tags/v2.0.1
+git tag v2.1.1
+git push origin refs/tags/v2.1.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
