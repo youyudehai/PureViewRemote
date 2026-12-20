@@ -1,4 +1,6 @@
-# PureView Remote
+# PureView Remote · Windows v1.9
+
+[下载 Windows x64 EXE](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.exe) · [下载安卓 ARM64 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [v1.9 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
@@ -18,7 +20,7 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 | 快捷键 | 功能 |
 | --- | --- |
-| F8 或 Ctrl+Shift+S | 打开线路、画质、显示器、声音与快捷控制面板 |
+| F8 或 Ctrl+Shift+S | 打开[画面统计](#画质与延迟)、线路、画质、显示器、声音与快捷控制面板 |
 | F11 或 Alt+Enter | 切换全屏 |
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
@@ -105,7 +107,8 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 - 在两端「节点设置」填入相同的可信 EasyTier 节点，每行一个。请确保节点允许数据中继并有足够的上行和下行带宽。默认的 TCP 和 UDP 入口共用一个地址。
 - 也可在两端勾选「增加上海电信公共中继（试用）」并保存，重新连接。该选项加入 [运营方公开提供](https://ruixuan.online/) 的 `tcp://225284.xyz:11010`，保留原有节点。它是第三方公共服务，可获知接入地址及流量规模。[公开监测](https://ruixuan.online/uptime/easytier) 显示延迟存在波动，运营方未承诺视频带宽。若效果变差，在两端取消勾选即可。
 - [EasyTier 的默认策略](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_ospf_route.rs#L1450-L1524) 首先保留直连。直连不可用时，在同跳数路径间比较已上报的链路延迟总和，路由更新后可自动切换。连接时先用可用线路打开画面。部分情况下，[完整延迟数据的刷新](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peer_center/instance.rs#L234-L280) 可能需要两分多钟。主窗口和远程窗口显示能与配置核实的当前出站中继地址。选路不额外发送视频测速流量，也无法保证每一刻的应用 RTT 最低。
-- 中继起步最高 10 Mbps、60 FPS，不强制更换编码格式。持续传输约 12 秒、带宽利用率较高且帧率和往返延迟稳定时，逐步试探恢复到原有码率。后续上调至少间隔 30 秒。遇到拥堵可回退，避免反复试探。调码率时编码器可能短暂重启。手动设置优先。
+- Windows 控制端识别出中继时，起步最高 10 Mbps、60 FPS，采用 4:2:0，保留所选编码格式。带宽利用率较高、画面和往返时间稳定时逐步尝试恢复画质。支持动态调码率且只需提高码率时，先观察约 4 秒，后续上调至少间隔 6 秒。其他情况先观察约 12 秒，后续至少间隔 30 秒。中途丢帧、补传、停顿或缺少有效测量都会延后上调。
+- 即使 RTT 较低，连续出现视频帧丢失或补传、实际帧率明显低于发送端时，控制端也会检查本机解码是否跟得上。排除本机负载等影响后，会先尝试降低码率，保留分辨率和帧率。严重拥堵时仍可能降帧。若试探提速后情况恶化，会尝试回退并限制再次提速。手动画质设置优先。
 
 ### 自动选择更稳定的中继
 
@@ -126,13 +129,30 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 ### 画质与延迟
 
-- 标题栏的 RTT 取最新一次应用层往返测量，包括两端处理时间。画面延迟还包括采集、编码、排队、解码和显示。按 **F8** 查看最近 10 秒的 RTT 中位数、较低值（P10）、波动范围（P90 减 P10）和本机解码中位耗时。切换直连或中继后会重新统计往返时间。
-- 超过 0.4 秒没有显示新的视频帧时，标题栏和 F8 提示画面距上次更新的时间，等待关键帧时另有标记。超过 2 秒未收到心跳回复会显示「等待回复」。画面停顿计时无法测量从输入到画面响应的全部延迟，持续收到旧画面时也可能没有提示。
-- **保持原画质做对比**。分别在自动线路和手动中继上拖动同一窗口，比较画面停顿、帧率和 RTT。中继端频繁补传时会推迟自动提高码率，减少编码器反复重启。第三方中继的实际视频带宽和拥堵情况可能随时变化。
-- 仅桌面端观看 H.264 或 HEVC 时，FFmpeg 优先逐帧交付视频，减少等下一帧的时间。使用原编码参数，网络协议不变。若不兼容，自动恢复 fMP4。AV1 及网页播放沿用 fMP4。网页加入桌面端会话时如需切换封装，画面可能短暂停顿。这项优化能减少画面等待，无法缩短网络距离。
-- 已识别的中继连接会在启动时限制码率，持续拥堵时再下调。临时设置作用于当前共享的视频流，最后一台设备断开后恢复默认值。局域网和 P2P 直连不使用该中继保护。连接中若确认已切换到 P2P，同一窗口将尝试撤销本次自动限速，不覆盖手动调整的画质。
-- 更改编码参数时，切换到新关键帧前可能短暂停顿。单独切换声音、重复应用相同参数不会重启视频编码器。改动 EasyTier 节点会重载网络，可能暂时中断连接。
-- 在同一条线路上，可先试 1080p、60 FPS、4:2:0。如果 RTT 随画面运动显著升高，可逐步降低码率。RTT 平稳但帧率下降时，检查编码器、解码器和显卡负载。
+**先保持原画质做对比。** 在同一画质下连续拖动窗口或滚动网页约 10 秒，然后在 Windows 远控窗口按 **F8** 或 **Ctrl+Shift+S**，点击帧率一行的 **展开详情**。分别记录自动线路和手动中继的读数。换线后等至少 10 秒再比较，避免前一条路线的画面样本影响结果。
+
+| 读数 | 如何判断 |
+| --- | --- |
+| 网络 RTT | 标题栏显示最新应用层往返时间，含两端处理。超过 2 秒没有心跳回复时显示「等待回复」。F8 列出最近 10 秒的中位数、较低值 P10 和波动范围 P90−P10。若拖动窗口时 RTT 明显升高，优先检查上行带宽和中继拥堵。 |
+| 画面 FPS | 约每 0.8 秒统计一次窗口可见时成功提交给 SDL 的新视频帧。重复重绘、上传失败和未显示的解码帧不计入。静止桌面也可能收到内容相同的新视频帧。 |
+| 帧间隔 P95 和最长帧间隔 | 提交相邻两帧之间的时间。60 FPS 均匀播放时每帧约 16.7 ms。平均帧率高但最长间隔大，说明有偶发停顿。超过 0.4 秒没有新帧时，标题栏另行提示已停顿多久。 |
+| 本机处理 P95 | 从控制端收齐一帧到提交显示的耗时，分为「排队、解码与转色」和「等待与提交显示」。前者偏高可检查硬件解码或改用 H.264，后者偏高可检查控制端图形负载。F8 另列纯解码中位数。 |
+
+P95 表示近 10 秒内至少 95% 的样本不超过这个值。各阶段独立统计，不能直接把分位数相加。**网络 RTT 和本机处理耗时都无法直接代表操作到画面响应的总延迟。** 本机计时不含远端采集、编码、网络传输和屏幕刷新。持续收到已积压的画面时，帧间隔也可能正常。
+
+控制端把网络收包和解码分开，解码线程积压过多或丢失参考帧时，清理无法继续解码的旧帧并请求新的关键帧。恢复前可能短暂停帧。若 RTT 平稳但画面卡顿，先查看上述两段本机耗时，再检查被控端显卡负载及线路丢包。可临时试用 1080p、60 FPS、4:2:0 对比，保留被控电脑的显示分辨率。
+
+### 确认动态调码率是否可用
+
+1. 两端都更新至 v1.9。被控端使用由兼容 NVIDIA 显卡驱动的 SDR 显示器，采集方式为自动或 DDAGrab。只有 Windows 原生 UDP 控制端观看时才尝试新模式。
+2. 在 F8 里选择 H.264 或 HEVC、**色彩锐度 → 4:2:0 游戏推荐**，鼠标光标选单光标，避免把鼠标合成进视频。需要 4K 时选择「被控端原画」，并确认被控屏幕本身为 4K。
+3. 应用后再次按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
+
+显示「暂不可用」时仍可正常连接。HDR、4:4:4、AV1、旋转显示器、部分双显卡笔记本、显卡或驱动不兼容时会使用 FFmpeg。网页或安卓端加入时也可能切换到 FFmpeg，共享同一视频流。想重新尝试原生模式，先断开所有观看端，再用 Windows 控制端单独连接。
+
+FFmpeg 使用 DDAGrab、GDI 或测试源 `testsrc` 时，如果只改码率，会尝试让原进程继续输出，同时启动第二路编码，待新关键帧通过检查后再切换。两路短暂并行会增加负载，资源不足或验证失败时回到常规重启。HDR 转换期间不启动第二路预热。仅切换声音或重复应用相同参数不会重启视频编码器。
+
+**动态调码率表示编码器具备这项能力。** 手动改动码率、编码格式或画质预设后，本次连接优先沿用手动设置。想观察中继自动调节，可重新连接，保持画质设置不动。切换到 P2P 后，控制端会尝试撤销自动限速。最后一台设备断开后，被控端恢复保存的偏好。当前没有双机 4K 实测或与其他产品的同条件对比结果，画质和流畅度仍取决于硬件及线路。
 
 ## 从源码生成 EXE
 
@@ -146,7 +166,7 @@ py -3.12 -m venv .venv
 
 输出为 `dist\PureViewRemote.exe` 和 `dist\PureView-Remote-双端便携包.zip`。便携包仅包含新构建的 EXE 和中文说明。旧版依赖复制被控端配置的脚本已移除，控制端可在主界面选择登录方式。
 
-开发时先运行 `python build_hdr.py` 构建并自检显卡转换组件，再用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。可选的下载与防火墙脚本不属于正常启动步骤。
+开发时依次运行 `python build_hdr.py` 和 `python build_nvenc.py` 构建并自检显卡转换与编码组件，再用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。构建使用随仓库提供的 [NVENC 接口头文件](nvcodec/LICENSE.txt)，无需安装 NVIDIA SDK。自检使用 Windows WARP 验证转色等逻辑，实际采集、硬件编码和动态调码率仍需兼容显卡与驱动。
 
 ## 离线回归测试
 
@@ -156,7 +176,24 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
 ```
 
-安装构建依赖并执行 `python build_hdr.py` 后，在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
+安装构建依赖并完成上述组件自检后，可单独检查 v1.9 的 NVENC 通信接口、解码队列、画面统计和中继画质调节。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_native_encode tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
+```
+
+运行 `python -m tests.bench_bitrate` 可用 3840×2160 合成画面在 10 和 12 Mbps 间切换，观察 FFmpeg 改码率时的新旧流交接间隔和最长解码间隔。该测试使用 CPU 编解码，不经过实际桌面采集、网络或显示器，不能据此估算双机操作延迟。
+
+同一台 4 核配额 Linux 环境的对照结果如下。使用 Python 3.12.14、PyAV 19.1.0、FFmpeg 9.0.2、x264 和单线程 H.264 解码，目标 60 FPS，每次解出至少 65 帧后切换。每版切换 6 次，表中列出中位数。可把新版脚本放到仓库外，在相应版本的 `pureview-remote` 目录执行 `PYTHONPATH=. python /脚本路径/bench_bitrate.py`。
+
+| 版本 | 旧流末帧到新流首帧 | 切换期间最长相邻解码间隔 | 从请求到新流首帧 |
+| --- | ---: | ---: | ---: |
+| v1.8 | 508.3 ms | 508.3 ms | 521.9 ms |
+| v1.9 | 22.7 ms | 38.6 ms | 178.8 ms |
+
+最长间隔从发出请求前最后解出的帧算起，到新流首帧为止。v1.9 在此期间可继续解出旧流画面，6 次试验中最长间隔的范围为 25.1 至 91.4 ms。预热期间短暂占用两路编码资源，资源不足时可能回退到重启。这里未测量 NVENC、持续帧率或网络 RTT。
+
+在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor

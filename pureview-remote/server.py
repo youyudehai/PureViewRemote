@@ -384,7 +384,7 @@ class PureViewServer:
 
     async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
-            if self._has_any_client():
+            if not self._stopping and self._has_any_client():
                 if not self.video.is_running:
                     # Native viewers use individual access units. A browser may
                     # require MSE init + fragment boxes for this same stream.
@@ -427,6 +427,8 @@ class PureViewServer:
     async def apply_video_settings(self, updates: dict, *, persist: bool = True) -> VideoConfig:
         """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
         async with self._pipeline_lock:
+            if self._stopping:
+                return self.video.config
             if (not persist or "hdr_mode" in updates) and not self._has_any_client():
                 # A delayed congestion report must not affect the next session.
                 return self.video.config
@@ -462,12 +464,24 @@ class PureViewServer:
                 # Toggling adaptive bitrate only changes policy, not FFmpeg options.
                 encoder_changed = replace(self.video.config, auto_bitrate=vc.auto_bitrate) != vc
                 if self.video.is_running and encoder_changed:
-                    await self.video.restart(vc)
+                    # A driver may have applied the requested bitrate before its
+                    # acknowledgment reaches Python. Complete that transaction
+                    # before a cancelled caller releases the pipeline lock.
+                    change = asyncio.create_task(self.video.restart(vc))
+                    try:
+                        await asyncio.shield(change)
+                    except asyncio.CancelledError:
+                        await change
+                        raise
+                    finally:
+                        if self.video.hot_bitrate:
+                            self._last_runtime_meta["bitrate_mbps"] = self.video.config.bitrate_mbps
                 else:
                     self.video.config = vc
 
         # Never let a slow socket hold the pipeline lock. Acknowledge no-ops too.
-        update = {"type": "config_updated", "video_config": asdict(vc)}
+        update = {"type": "config_updated", "video_config": asdict(vc),
+                  "hot_bitrate": self.video.hot_bitrate}
         self.udp.notify_video_settings(update)
         await self._broadcast_json(update)
         return vc
@@ -614,6 +628,11 @@ class PureViewServer:
         now = time.monotonic()
         frame_ms = max(8.0, 1000.0 / max(15, self.video.config.fps))
 
+        # Several complete fragments can be ready in one read. Give the
+        # previous send a single scheduler turn before treating it as stalled.
+        # Never await a socket or enqueue additional frames for slow clients.
+        if any(session.sending_video for session in self.clients.values()):
+            await asyncio.sleep(0)
         for ws, sess in list(self.clients.items()):
             # Check socket backpressure (tight 192KB ceiling prevents multi-second TCP bufferbloat!)
             buf_size = 0
@@ -698,6 +717,7 @@ class PureViewServer:
         return {
             "monitors": [m.to_dict() for m in list_monitors()],
             "video_config": asdict(self.video.config),
+            "hot_bitrate": self.video.hot_bitrate,
         }
 
     async def _get_state_payload(self) -> dict:
@@ -1078,8 +1098,9 @@ class PureViewServer:
             except Exception:
                 pass
         self.clients.clear()
-        await self.video.stop()
-        await self.audio.stop()
+        async with self._pipeline_lock:
+            await self.video.stop()
+            await self.audio.stop()
         await self.easytier.stop()
         if self._ws_server is not None:
             self._ws_server.close()

@@ -328,6 +328,11 @@ class FrameReassembler:
         self.fec_recoveries = 0
         self.reset()
 
+    @property
+    def stream_gen(self) -> int | None:
+        """Generation accepted by feed(), even while the first key is incomplete."""
+        return self._stream_gen
+
     def accept_generation(self, gen: int) -> bool:
         """Ignore late UDP packets from an old encoder, including 255 -> 0 wrap."""
         if self._stream_gen == gen:

@@ -1,6 +1,7 @@
 """Native encoder pipe checks with local synthetic pixels only."""
 
 import asyncio
+import struct
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import av
 
 import encoder
+import native_encode
 from config import VideoConfig
 from flv_parser import read_flv_samples
 from monitors import MonitorInfo
@@ -107,6 +109,23 @@ class FastMuxTests(unittest.IsolatedAsyncioTestCase):
             packets.append((frame.is_keyframe, frame.data))
         self.assertEqual(len(packets), 18)
         self.assertEqual([i for i, (key, _) in enumerate(packets) if key], [0, 15])
+        if native:
+            # Feed one real GOP as if it came from the local D3D11 helper.
+            # The host must preserve the Annex B NALs byte-for-byte, including
+            # the parameter sets that initialize the viewer without an avcC/hvcC.
+            reader = asyncio.StreamReader()
+            stream = native_encode.samples(reader, "hevc" if hevc else "h264", 320, 240)
+            for i, (key, data) in enumerate(packets[:15]):
+                reader.feed_data(struct.pack("<4sIQI", b"PVN1", len(data), i * 66667, int(key)) + data)
+                info, access_unit = await anext(stream)
+                if i == 0:
+                    server.on_video_init(info, {"hot_bitrate": True})
+                await server.on_video_frame(access_unit, i)
+                chunks = server._pacer.enqueue.call_args.args[1]
+                frames = [frame for pkt in chunks if (frame := receiver.feed(pkt)) is not None]
+                self.assertEqual([f.data for f in frames], [data])
+                self.assertEqual(codec_id_to_pyav(frames[0].codec_id), "hevc" if hevc else "h264")
+            await stream.aclose()
         return packets
 
     async def test_x264_udp_access_units_are_identical_and_decodable(self):

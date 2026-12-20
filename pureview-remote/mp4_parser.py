@@ -43,6 +43,7 @@ class MediaSample:
     timestamp_us: int
     sample_data: bytes           # raw elementary sample from mdat (for WebCodecs)
     raw_fragment: bytes          # raw moof + mdat (for MSE fallback)
+    annex_b: bool = False        # native NVENC writes in-band headers for UDP
 
 
 def iter_boxes(buf: bytes, start: int = 0, end: int | None = None) -> Iterator[tuple[bytes, bytes, bytes]]:

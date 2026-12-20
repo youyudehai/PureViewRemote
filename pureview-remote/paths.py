@@ -57,3 +57,10 @@ def get_hdr_helper() -> Path:
     if is_frozen():
         return RESOURCE_DIR / "bin" / "hdr" / "hdr_capture.exe"
     return RESOURCE_DIR / "build" / "hdr_capture.exe"
+
+
+def get_nvenc_helper() -> Path:
+    """Only execute our adjacent, packaged helper; never search PATH."""
+    if is_frozen():
+        return RESOURCE_DIR / "bin" / "nvenc" / "nv_encode.exe"
+    return RESOURCE_DIR / "build" / "nv_encode.exe"

@@ -132,18 +132,52 @@ public class VideoFormatTest {
 
     @Test public void queueBoundsLatencyAndRecoversOnlyFromAKeyFrame() {
         VideoFormat.Frames frames = new VideoFormat.Frames();
-        assertFalse(frames.offer(packet(0, false, 1)));
-        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65)));
-        assertFalse(frames.offer(packet(7, false, 65)));
-        frames.poll();
-        assertFalse(frames.offer(packet(8, false, 65)));
+        assertFalse(frames.offer(packet(0, false, 1), 0));
+        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65), i));
+        assertFalse(frames.offer(packet(7, false, 65), 7));
+        assertNull(frames.poll(7));
+        assertTrue(frames.takeRecovery());
+        assertFalse(frames.offer(packet(8, false, 65), 8));
+        assertFalse(frames.takeRecovery());
         byte[] key = packet(9,true,101);
-        assertTrue(frames.offer(key));
-        assertSame(key, frames.poll());
-        assertNull(frames.poll());
-        assertFalse(frames.offer(packet(11,false,65)));
-        assertFalse(frames.offer(packet(10,false,65)));
-        assertTrue(frames.offer(packet(-1,true,101)));
-        assertTrue(frames.offer(packet(0,false,65)));
+        assertTrue(frames.offer(key, 9));
+        assertSame(key, frames.poll(9).packet);
+        assertNull(frames.poll(9));
+        assertFalse(frames.takeRecovery());
+        assertFalse(frames.offer(packet(11,false,65), 10));
+        assertTrue(frames.takeRecovery());
+        assertFalse(frames.offer(packet(10,false,65), 11));
+        assertTrue(frames.offer(packet(-1,true,101), 12));
+        assertTrue(frames.offer(packet(0,false,65), 13));
+    }
+
+    @Test public void slowDecoderDropsExpiredChainAtInputAndOutput() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        assertTrue(frames.offer(packet(10,true,101), 100));
+        assertTrue(frames.offer(packet(11,false,65), 150));
+        assertEquals(100, frames.poll(279).receivedMs);
+        assertNull(frames.poll(330));
+        assertTrue(frames.takeRecovery());
+        assertFalse(frames.offer(packet(12,false,65), 331));
+        assertTrue(frames.offer(packet(13,true,101), 332));
+        assertFalse(frames.offer(packet(14,false,65), 512));
+        assertNull(frames.poll(512));
+        assertTrue(frames.takeRecovery());
+    }
+
+    @Test public void newerKeySupersedesStaleOrCorruptFramesAndCancelsRecovery() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        assertTrue(frames.offer(packet(1,true,101), 0));
+        byte[] key = packet(2,true,101);
+        assertTrue(frames.offer(key, 500));
+        assertSame(key, frames.poll(500).packet);
+        assertFalse(frames.takeRecovery());
+        assertFalse(frames.offer(new byte[0], 501));
+        assertFalse(frames.offer(packet(3,false,65), 502));
+        assertTrue(frames.offer(packet(10,true,101), 503));
+        assertFalse(frames.takeRecovery());
+        frames.discard();
+        assertFalse(frames.offer(packet(11,false,65), 504));
+        assertTrue(frames.takeRecovery());
     }
 }

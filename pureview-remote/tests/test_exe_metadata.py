@@ -13,7 +13,7 @@ class ExeMetadataTests(unittest.TestCase):
     def setUp(self):
         self.stage = Path(self.enterContext(TemporaryDirectory(prefix="PureView build ")))
         self.sdl = self.stage / "SDL2.dll"
-        for name in ("SDL2.dll", "ffmpeg.exe", "hdr_capture.exe"):
+        for name in ("SDL2.dll", "ffmpeg.exe", "hdr_capture.exe", "nv_encode.exe"):
             (self.stage / name).touch()
 
     def test_single_file_command_uses_staged_resource_and_explicit_assets(self):
@@ -29,6 +29,8 @@ class ExeMetadataTests(unittest.TestCase):
             self.assertIn(flag, cmd)
         assets = [cmd[i + 1] for i, arg in enumerate(cmd) if arg in ("--add-data", "--add-binary")]
         self.assertFalse(any(str(path) in item for item in assets))
+        self.assertIn(f"{self.stage / 'nv_encode.exe'}:bin/nvenc", assets)
+        self.assertIn(f"{build_exe.ROOT / 'nvcodec' / 'LICENSE.txt'}:bin/nvenc", assets)
         for name in build_exe.ET_BINARIES:
             self.assertIn(f"{build_exe.ROOT / 'bin' / 'easytier' / name}:bin/easytier", assets)
         with self.assertRaises(FileNotFoundError):

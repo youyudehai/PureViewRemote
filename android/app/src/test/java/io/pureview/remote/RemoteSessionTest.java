@@ -55,7 +55,10 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
     @Override public void onStatus(String text) { notices++; }
     @Override public void onAuthenticated() { authenticated++; }
     @Override public void onStream(JSONObject stream) { width = stream.optInt("width"); }
-    @Override public void onVideo(byte[] packet) { video = packet; }
+    @Override public void onVideo(byte[] packet) {
+        assertEquals(ByteString.decodeHex("14012345ff"), ws.packets.get(0));
+        video = packet;
+    }
     @Override public void onClosed(String message) { closures++; reason = message; }
 
     @After public void disconnect() {
@@ -103,6 +106,22 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         assertTrue(ws.closed);
         ws.receive.onClosed(ws, 1000, "remote");
         assertEquals(1, closures);
+    }
+
+    @Test public void keyframeRecoveryIsRateLimitedAndNeverRestartsTheHost() throws Exception {
+        begin("token", target.token);
+        session.requestKeyFrame();
+        assertEquals(1, ws.text.size());
+        ws.receive.onMessage(ws, OK);
+        for (int i = 0; i < 10; i++) session.requestKeyFrame();
+        assertEquals(2, ws.text.size());
+        JSONObject request = new JSONObject(ws.text.get(1));
+        assertEquals("request_keyframe", request.getString("type"));
+        assertFalse(request.has("force_restart"));
+        session.close();
+        int afterClose = ws.text.size();
+        session.requestKeyFrame();
+        assertEquals(afterClose, ws.text.size());
     }
 
     @Test public void rejectsEarlyGrantWithoutPasswordChallenge() throws Exception {

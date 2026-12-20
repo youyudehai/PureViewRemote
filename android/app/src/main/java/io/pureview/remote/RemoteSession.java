@@ -57,6 +57,7 @@ public final class RemoteSession implements AutoCloseable {
     private ScheduledFuture<?> deadline;
     private volatile long pingAt;
     private volatile long rtt = 35;
+    private long lastKeyRequest = Long.MIN_VALUE;
 
     public RemoteSession(Pairing target, Listener listener) {
         this(target, listener, null);
@@ -292,6 +293,15 @@ public final class RemoteSession implements AutoCloseable {
 
     public synchronized void sendJson(JSONObject message) {
         if (phase == Phase.ACTIVE && !socket.send(message.toString())) finish("网络繁忙，连接已结束。");
+    }
+
+    /** Share a cooldown between manual and automatic recovery. Never restart the host encoder. */
+    public synchronized void requestKeyFrame() {
+        long now = millis();
+        if (phase != Phase.ACTIVE
+                || (lastKeyRequest != Long.MIN_VALUE && now - lastKeyRequest < 1_500)) return;
+        lastKeyRequest = now;
+        if (!socket.send("{\"type\":\"request_keyframe\"}")) finish("网络繁忙，连接已结束。");
     }
 
     private void finish(String message) {

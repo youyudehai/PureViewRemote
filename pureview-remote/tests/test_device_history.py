@@ -201,7 +201,7 @@ class HistoryTests(unittest.TestCase):
         self.cfg.remember_device(DEVICE, PASSWORD, method="password")
         host = server.PureViewServer.__new__(server.PureViewServer)
         host.config = self.cfg
-        host.video = SimpleNamespace(config=self.cfg.video)
+        host.video = SimpleNamespace(config=self.cfg.video, hot_bitrate=False)
         host.easytier = Mock()
         host.easytier.get_status.return_value = EasyTierStatus()
         with (patch.object(server, "detect_gpu_info", return_value={}),

@@ -34,12 +34,15 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private volatile JSONObject metadata;
     private volatile JSONObject initialVideo;
     private final Object decoderLock = new Object();
-    private RemoteSession socket;
+    private volatile RemoteSession socket;
     private MeshLink link;
     private int videoWidth, videoHeight;
     private boolean trackpad;
     private Runnable begin;
     private final Runnable videoDeadline = this::videoLate;
+    private final Runnable statsTick = this::showStats;
+    private long statsStartMs, previousTexture = Long.MIN_VALUE;
+    private int updates;
 
     ControlScreen(MainActivity ui, Pairing pc) {
         this.ui = ui;
@@ -47,8 +50,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         input = new TouchController(this);
         stage = new FrameLayout(ui);
         screen = new TextureView(ui);
-        title = ui.label(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"), 15, WHITE, true);
-        title.setSingleLine(true);
+        title = ui.label(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"), 13, WHITE, true);
+        title.setMaxLines(2);
         status = ui.label("", 16, FADED, false);
         status.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8));
         status.setGravity(Gravity.CENTER);
@@ -156,6 +159,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     private void waitForVideo(String text) {
         message(text);
+        stage.removeCallbacks(statsTick);
+        if (videoWidth > 0) title.setText(sourceTitle());
         stage.removeCallbacks(videoDeadline);
         stage.postDelayed(videoDeadline, 12_000);
         screen.setOnTouchListener(null);
@@ -191,9 +196,33 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         active(() -> {
             videoWidth = w;
             videoHeight = h;
-            title.setText((pc.mesh ? "跨网" : "局域网") + "   ·   " + w + " × " + h);
+            title.setText(sourceTitle());
             fitVideo();
         });
+    }
+
+    private String sourceTitle() {
+        return (pc.mesh ? "跨网" : "局域网") + "   ·   " + videoWidth + " × " + videoHeight;
+    }
+
+    // Count texture updates actually consumed by the UI, not network ACKs or codec submissions.
+    private void showStats() {
+        VideoPlayer current = player;
+        if (!ui.active(this) || current == null) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        long fps = Math.round(updates * 1000.0 / Math.max(1, now - statsStartMs));
+        int delay = updates == 0 ? -1 : current.receiveToDecodeMs();
+        String summary = sourceTitle() + "\n" + fps + " FPS   ·   收帧到解码 "
+                + (delay < 0 ? "—" : delay + " ms");
+        title.setText(summary);
+        statsStartMs = now;
+        updates = 0;
+        stage.postDelayed(statsTick, 1_000);
+    }
+
+    @Override public void onMissingKeyFrame() {
+        RemoteSession current = socket;
+        if (current != null) current.requestKeyFrame();
     }
 
     private void fitVideo() {
@@ -209,6 +238,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     @Override public void onFirstFrame() {
         active(() -> {
             stage.removeCallbacks(videoDeadline);
+            stage.removeCallbacks(statsTick);
+            updates = 0;
+            statsStartMs = android.os.SystemClock.elapsedRealtime();
+            stage.postDelayed(statsTick, 1_000);
             status.setVisibility(View.GONE);
             screen.setOnTouchListener(input);
         });
@@ -217,6 +250,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     @Override public void onVideoError(String text) {
         active(() -> {
             stage.removeCallbacks(videoDeadline);
+            stage.removeCallbacks(statsTick);
+            if (videoWidth > 0) title.setText(sourceTitle());
             releaseInput();
             screen.setOnTouchListener(null);
             message(text + "\n请点下方「画质」切换至兼容模式。");
@@ -294,7 +329,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 }
                 socket.sendJson(patch.put("width", w).put("height", h));
             }
-            socket.sendJson(new JSONObject().put("type", "request_keyframe"));
+            socket.requestKeyFrame();
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
     }
 
@@ -303,13 +338,18 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     void releaseInput() { input.release(); }
 
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) {}
-    @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
+        long stamp = texture.getTimestamp();
+        if (stamp != previousTexture || stamp == 0) updates++;
+        previousTexture = stamp;
+    }
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
         active(() -> ui.disconnect(this, "画面窗口已关闭。"));
         return true;
     }
 
     void close() {
+        stage.removeCallbacks(statsTick);
         stage.removeCallbacks(videoDeadline);
         begin = null;
         releaseInput();

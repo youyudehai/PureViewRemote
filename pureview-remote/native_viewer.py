@@ -22,8 +22,10 @@ from tkinter import messagebox
 
 import access_keys
 import session_path
+from decode_worker import DecodeJob, DecodeQueue
 from playback_health import POOR, STALL, PlaybackHealth
 from viewer_path import ViewerPath
+from viewer_stats import ViewerStats
 from paths import DATA_DIR, RESOURCE_DIR
 
 _sdl2_bundled = RESOURCE_DIR / "bin" / "sdl2"
@@ -158,8 +160,10 @@ class DecodedFrameSlot:
     width: int
     height: int
     pix_kind: str  # "nv12" | "iyuv" | "bgra"
-    frame: av.VideoFrame  # Held alive for true zero-copy GPU texture upload via plane.buffer_ptr!
+    frame: av.VideoFrame  # Keep the plane buffers alive until SDL uploads them.
     codec_label: str = "H.264"
+    received_at: float = 0.0
+    decoded_at: float = 0.0
 
     def yuv_mode(self, default: int) -> int:
         # A mapped stream is limited-range SDR. Use the decoded matrix tag
@@ -298,19 +302,23 @@ class NativeRemoteViewer(ViewerPath):
         self._ctrl_lock = threading.RLock()
         self._req_seq = 0
         self._pending_ctrl: dict[int, tuple[bytes, float, int]] = {}
+        self._hot_bitrate = False
         self._auto_video_rid = 0
         # Original value followed by our temporary steps, e.g. (40, 10, 5).
         self._relay_overrides: dict[str, tuple[object, ...]] = {}
         self._restore_until = 0.0
 
-        # Decoder state (receiver thread only)
+        # Only the UDP receiver owns reassembly and requests repairs.
         self._reassembler = FrameReassembler()
+        self._next_key_request = 0.0
+        self._initial_key_deadline = 0.0
+        self._decode_queue = DecodeQueue(self._frame_lock)
+        # Only the video worker may create, call or release these codecs.
         self._vdec: av.CodecContext | None = None
         self._bgra_converter = None
         self._vdec_codec_id: int = -1
         self._vdec_gen: int = -1
         self._waiting_key = True
-        self._reassembler.waiting_keyframe = True
         self._authed_ts = 0.0
         self._startup_downshift_stage = 0
         self._ever_decoded = False
@@ -347,10 +355,10 @@ class NativeRemoteViewer(ViewerPath):
         self.cur_mbps = 0.0
         self.render_fps = 0
         self._last_video_present = 0.0
+        self._viewer_stats = ViewerStats()
         self._playback = PlaybackHealth()
         self._playback_visible = True
         self._playback_since = self._next_playback_report = 0.0
-        self._frames_decoded_win = 0
         self._bytes_recv_win = 0
         self._last_stat_ts = time.perf_counter()
 
@@ -449,11 +457,10 @@ class NativeRemoteViewer(ViewerPath):
     def _ensure_video_decoder(self, codec_id: int, stream_gen: int) -> None:
         if self._vdec is not None and self._vdec_codec_id == codec_id and self._vdec_gen == stream_gen:
             return
-        self._reset_playback()
         name = codec_id_to_pyav(codec_id)
         dec = None
         hw_tag = ""
-        # Use 0-frame-delay GPU hardware decode (cuda/d3d11va -> NV12 zero-copy!) with seamless CPU fallback for 4:4:4
+        # Prefer GPU decode with software fallback for unsupported formats.
         if codec_id in (CODEC_H264, CODEC_HEVC) and self._hwaccel_dev:
             try:
                 hw = av.codec.hwaccel.HWAccel(device_type=self._hwaccel_dev, allow_software_fallback=True)
@@ -475,7 +482,6 @@ class NativeRemoteViewer(ViewerPath):
         self._vdec_codec_id = codec_id
         self._vdec_gen = stream_gen
         self._waiting_key = True
-        self._reassembler.waiting_keyframe = True
         base_lbl = {CODEC_H264: "H.264", CODEC_HEVC: "HEVC", CODEC_AV1: "AV1"}.get(codec_id, "H.264")
         self.codec_label = base_lbl + hw_tag
 
@@ -621,6 +627,10 @@ class NativeRemoteViewer(ViewerPath):
             if size:
                 self.send_ctrl_reliable({"type": "set_video", "persist": False, **size})
             return
+        if not size and self._hot_bitrate and vc["chroma"] == "420" and int(vc["fps"]) <= fps:
+            # Changing GOP structure would forfeit an in-place rate update.
+            self._send_relay_cap(bitrate_mbps=bitrate)
+            return
         self._send_relay_cap(size=size, bitrate_mbps=min(current, bitrate), fps=min(int(vc["fps"]), fps),
                              chroma="420", gop_seconds=1)
 
@@ -633,6 +643,11 @@ class NativeRemoteViewer(ViewerPath):
         self._relay_trial_rate = 0
         self._relay_trial_until = 0.0
         self._repair_burst = deque(maxlen=3)
+        self._pressure_stamp = 0.0
+        self._pressure_drops = self._reassembler.incomplete_drops
+        self._pressure_local = self._decode_queue.dropped
+        self._pressure_repair = None
+        self._pressure_streak = 0
 
     def _record_repair(self, fid: int, now: float) -> None:
         """Avoid another encoder restart while repeated repairs mask packet loss."""
@@ -671,8 +686,9 @@ class NativeRemoteViewer(ViewerPath):
         since = self._playback_since
         rtt_start, decode_start = max(since, stamp - 5), max(since, stamp - 2)
         rtts = [(ts, ms) for ts, ms in self._rtt_samples if ts >= rtt_start]
-        decoded = self._decode_samples[-1][0] if self._decode_samples else 0.0
-        recent = [ms for ts, ms in self._decode_samples if ts >= decode_start]
+        with self._frame_lock:
+            decoded = self._decode_samples[-1][0] if self._decode_samples else 0.0
+            recent = [ms for ts, ms in self._decode_samples if ts >= decode_start]
         fps = self.video_config.get("fps")
         report = self._playback.sample(
             stamp, fps=fps if type(fps) in (float, int) else 0,
@@ -693,17 +709,17 @@ class NativeRemoteViewer(ViewerPath):
             self._relay_available = False
 
     def _recover_relay_quality(self, now: float) -> None:
-        """Try one small step after 12 seconds of sustained, healthy traffic."""
+        """Probe gradually after uninterrupted delivery, with a slower restart path."""
         if not self._relay_overrides:
             return
-        if (self._relay_pending or not self._playback_visible or self._waiting_key
+        if (self._relay_pending or not self._playback_visible or self._waiting_key or now < self._hdr_pending_until
                 or (self._reassembler.waiting_keyframe and self._reassembler.get_keyframe_progress() is None)
                 or now - self._last_decoded_ts > 0.35 or self._high_rtt_streak):
             self._relay_clean_since = 0.0
             return
 
         # The receiver checks every 10 ms. Count each independent throughput
-        # and decoded-FPS window only once, even if the renderer stops updating.
+        # and presentation window only once, even if the renderer stops updating.
         stamp = self._last_stat_ts
         if stamp == self._relay_last_stat:
             return
@@ -724,20 +740,7 @@ class NativeRemoteViewer(ViewerPath):
             return
         if not self._relay_clean_since:
             self._relay_clean_since = stamp
-        if stamp - self._relay_clean_since < 12.0 or now < self._relay_next_raise:
-            return
-
-        # PONGs and title-bar telemetry use perf_counter; never subtract their
-        # timestamps from monotonic() on Windows. No extra network probes.
-        pongs = [(ts, ms) for ts, ms in self._rtt_samples if ts >= stamp - 12.0]
-        self._relay_clean_since = 0.0
-        if (len(pongs) < 24 or pongs[-1][0] - pongs[0][0] < 11
-                or not 0 <= time.perf_counter() - pongs[-1][0] <= 0.9
-                or any(b[0] - a[0] > 1.0 for a, b in zip(pongs, pongs[1:]))):
-            return
-        rtts = [ms for _, ms in pongs]
-        if (min(rtts) <= 0 or max(rtts) > 140 or max(rtts) - min(rtts) > 30
-                or (self._rtt_baseline_ms and max(rtts) > self._rtt_baseline_ms + 60)):
+        if now < self._relay_next_raise:
             return
 
         original = int(limits.get("bitrate_mbps", (current,))[0])
@@ -755,11 +758,30 @@ class NativeRemoteViewer(ViewerPath):
                 change["fps"] = fps
         if not change:
             return
-        # Changing bitrate restarts the encoder. Space successive increases
-        # well apart, but leave rapid rollback available during each trial.
-        self._relay_next_raise = now + 30.0
+        # Only the active encoder can attest to live rate control. A codec
+        # switch or format restore must still use the full stability window.
+        live = self._hot_bitrate and change.keys() == {"bitrate_mbps"}
+        window = 4 if live else 12
+        if stamp - self._relay_clean_since < window:
+            return
+
+        # PONGs and title-bar telemetry use perf_counter; never subtract their
+        # timestamps from monotonic() on Windows. No extra network probes.
+        pongs = [(ts, ms) for ts, ms in self._rtt_samples if ts >= stamp - window]
+        self._relay_clean_since = 0.0
+        if (len(pongs) < 2 * window or pongs[-1][0] - pongs[0][0] < window - 1
+                or not 0 <= time.perf_counter() - pongs[-1][0] <= 0.9
+                or any(b[0] - a[0] > 1.0 for a, b in zip(pongs, pongs[1:]))):
+            return
+        rtts = [ms for _, ms in pongs]
+        if (min(rtts) <= 0 or max(rtts) > 140 or max(rtts) - min(rtts) > 30
+                or (self._rtt_baseline_ms and max(rtts) > self._rtt_baseline_ms + 60)):
+            return
+
+        # Avoid stacking probes while the preceding change is still on trial.
+        self._relay_next_raise = now + (6.0 if live else 30.0)
         self._relay_trial_rate = current
-        self._relay_trial_until = now + 15.0
+        self._relay_trial_until = now + (6.0 if live else 15.0)
         log.info("Healthy relay: trying %d -> %d Mbps", current, target)
         self._send_relay_cap(**change)
 
@@ -776,6 +798,51 @@ class NativeRemoteViewer(ViewerPath):
         return (0.8 <= recent[-1][0] - recent[0][0] <= 2.0
                 and 0 <= time.perf_counter() - recent[-1][0] <= 0.9
                 and all(ms >= 180 for _, ms in recent))
+
+    def _relay_video_pressure(self, now: float) -> bool:
+        """Tiny PONGs can be fast even as the path loses large video frames.
+
+        Use independent display windows, including single-relay connections
+        without route diagnostics. Never use missing frames alone as loss.
+        """
+        stamp = self._last_stat_ts
+        if stamp == self._pressure_stamp:
+            return False
+        previous, self._pressure_stamp = self._pressure_stamp, stamp
+        drops = self._reassembler.incomplete_drops
+        repair = self._repair_burst[-1] if self._repair_burst else None
+        missing = (drops > self._pressure_drops or
+                   (repair is not None and repair != self._pressure_repair and 0 <= now - repair[1] <= 1.5))
+        self._pressure_drops, self._pressure_repair = drops, repair
+        with self._frame_lock:
+            local = self._decode_queue.dropped
+        if local != self._pressure_local:
+            self._pressure_local = local
+            self._relay_clean_since = 0.0
+            self._pressure_streak = 0
+            return False
+        interval = stamp - previous
+        expected = min(self.server_fps, int(self.video_config["fps"]))
+        # Neither a quiet source nor delayed or repeated measurement windows
+        # justify trading detail for bandwidth. Require fresh host feedback.
+        if (not missing or expected < 5 or self._relay_pending
+                or not self._playback_visible or now < self._hdr_pending_until
+                or not 0.5 <= interval <= 1.5 or self.render_fps >= expected * 0.75
+                or not self._rtt_samples or self._rtt_samples[-1][0] <= previous
+                or not 0 <= time.perf_counter() - self._rtt_samples[-1][0] <= 0.9
+                or any(self.video_config.get(k) != h[-1] for k, h in self._relay_overrides.copy().items())):
+            self._pressure_streak = 0
+            return False
+        # Local overload can reduce presented FPS without reducing received
+        # FPS. Ignore it even when a few packets also happened to need repair.
+        with self._frame_lock:
+            costs = [ms for ts, ms in self._decode_samples if previous < ts <= stamp]
+        if len(costs) >= expected * interval * 0.80 or (costs and median(costs) > 1000 / expected):
+            self._pressure_streak = 0
+            return False
+        self._relay_clean_since = 0.0
+        self._pressure_streak += 1
+        return self._pressure_streak >= (2 if self._hot_bitrate else 3)
 
     def _check_relay_quality(self, now: float) -> None:
         if not self.is_relay or self._user_manual_config:
@@ -795,27 +862,37 @@ class NativeRemoteViewer(ViewerPath):
             stalled and self.rtt_ms >= 260 and self._rtt_samples
             and 0 <= time.perf_counter() - self._rtt_samples[-1][0] <= 1.5
         )
-        if not emergency and not (self._relay_trial_rate and self._relay_trial_failed()):
+        pressure = self._relay_video_pressure(now)
+        rollback = not emergency and self._relay_trial_rate and self._relay_trial_failed()
+        if not emergency and not pressure and not rollback:
             self._recover_relay_quality(now)
             return
-        if now - self._last_congestion_step_ts < 5.0:
+        if now - self._last_congestion_step_ts < (2.0 if pressure and self._hot_bitrate else 5.0):
             return
 
         vc = self.video_config
         current = int(vc["bitrate_mbps"])
         fps = int(vc["fps"])
-        estimated = int(self.cur_mbps * 0.85) if self.cur_mbps >= 1.5 else current // 2
-        target = max(2, min(current - 2, estimated)) if emergency else self._relay_trial_rate
+        if emergency:
+            estimated = int(self.cur_mbps * 0.85) if self.cur_mbps >= 1.5 else current // 2
+            target = max(2, min(current - 2, estimated))
+        elif self._relay_trial_rate and current > self._relay_trial_rate:
+            target = self._relay_trial_rate
+        else:
+            # Retain resolution, frame rate and chroma for early video loss.
+            target = max(2, current - max(1, current // 5))
         # Reduce bandwidth first. Keep animation smooth unless even a low rate
         # is congested, or the decoder is already stalled.
-        target_fps = min(30, fps) if target <= 5 and (stalled or current <= 5) else fps
+        target_fps = min(30, fps) if emergency and target <= 5 and (stalled or current <= 5) else fps
         self._relay_clean_since = 0.0
         self._relay_next_raise = now + 30.0
         if self._relay_trial_rate:
             # Do not keep trying a rate that failed on this relay route.
-            self._relay_ceiling = min(self._relay_ceiling, self._relay_trial_rate, current - 1)
+            self._relay_ceiling = min(self._relay_ceiling, self._relay_trial_rate, max(2, current - 1))
             self._relay_trial_rate = 0
-        if target == current and target_fps == fps and vc["chroma"] == "420":
+        self._pressure_streak = 0
+        rate_only = not emergency or (self._hot_bitrate and fps == target_fps and vc["chroma"] == "420")
+        if target == current and target_fps == fps and (rate_only or vc["chroma"] == "420"):
             if self.rtt_ms >= 1000:
                 self._congestion_notice = " [中继拥堵]"
             return
@@ -823,10 +900,53 @@ class NativeRemoteViewer(ViewerPath):
         self._high_rtt_streak = 0
         self._congestion_notice = f" [防拥堵→{target}M]"
         log.info("Relay congestion: RTT=%dms -> %dM %dfps", self.rtt_ms, target, target_fps)
-        self._send_relay_cap(bitrate_mbps=target, fps=target_fps, chroma="420")
+        if rate_only:
+            self._send_relay_cap(bitrate_mbps=target)
+        else:
+            self._send_relay_cap(bitrate_mbps=target, fps=target_fps, chroma="420")
 
-    # ---------------- Background UDP Receive & Decode Thread ----------------
+    # ---------------- UDP receive and video decode threads ----------------
     def _rx_loop(self) -> None:
+        if self._decode_queue.closed:
+            self._decode_queue = DecodeQueue(self._frame_lock)
+        worker = threading.Thread(target=self._decode_loop, name="video-decode", daemon=True)
+        worker.start()
+        try:
+            self._receive_packets()
+        finally:
+            self._decode_queue.close(drain=not self._stop_evt.is_set())
+            # The SDL thread uses a bounded join on RX. Never close a codec
+            # from another thread, even if a GPU driver is slow to return.
+            worker.join()
+
+    def _accept_generation(self, generation: int, now: float) -> None:
+        if generation == self._decode_queue.generation:
+            return
+        with self._frame_lock:
+            self._decode_queue.advance_locked(generation)
+            self._latest_frame = None
+            self._frame_dirty = False
+        self._initial_key_deadline = now + 0.5
+        self._reset_playback()
+
+    def _poll_keyframe(self, now: float) -> None:
+        wire = self._reassembler
+        if self._decode_queue.needs_keyframe:
+            wire.waiting_keyframe = True
+        elif not wire.waiting_keyframe or now < self._initial_key_deadline:
+            return
+        # Do not interrupt chunk repair or restart an intact key in flight.
+        if (not self.authenticated or wire.stream_gen is None or now < self._next_key_request
+                or wire.get_keyframe_progress() is not None):
+            return
+        self._next_key_request = now + 0.5
+        rid = self.send_ctrl_reliable({"type": "request_keyframe"})
+        # Retry only here, while the reference is still missing. A delayed
+        # ACK must never cause a burst of requests after recovery.
+        with self._ctrl_lock:
+            self._pending_ctrl.pop(rid, None)
+
+    def _receive_packets(self) -> None:
         # Resolve once on the network thread and only accept packets from that endpoint.
         original_target = self.target
         try:
@@ -881,6 +1001,7 @@ class NativeRemoteViewer(ViewerPath):
                 if miss is not None:
                     self._record_repair(miss[0], now)
                     self._send(pack_chunk_nack(*miss))
+                self._poll_keyframe(now)
                 if not self._ever_decoded:
                     prog = self._reassembler.get_keyframe_progress()
                     if prog is not None:
@@ -928,13 +1049,13 @@ class NativeRemoteViewer(ViewerPath):
             if ptype in (S_VIDEO_CHUNK, S_VIDEO_FEC):
                 self._path_last_live = now
                 frame = self._reassembler.feed(data)
+                generation = self._reassembler.stream_gen
+                if generation is not None and generation != self._decode_queue.generation:
+                    self._accept_generation(generation, now)
                 while frame is not None:
-                    try:
-                        self._decode_assembled_frame(frame)
-                    except (ValueError, RuntimeError, av.FFmpegError) as exc:
-                        log.warning("Could not initialize or convert video frame: %s", exc)
-                        self._waiting_key = self._reassembler.waiting_keyframe = True
-                        break
+                    self._decode_queue.put(frame, time.perf_counter())
+                    if frame.is_keyframe:
+                        self._initial_key_deadline = 0.0
                     frame = self._reassembler.pop_ready()
                 continue
 
@@ -974,15 +1095,16 @@ class NativeRemoteViewer(ViewerPath):
             elif ptype == S_VIDEO_CONFIG:
                 try:
                     meta = json.loads(body.decode("utf-8"))
-                    cid = int(meta.get("codec_id", CODEC_H264))
                     gen = int(meta.get("stream_gen", 0))
                     if not 0 <= gen <= 255 or not self._reassembler.accept_generation(gen):
                         continue
+                    self._accept_generation(gen, now)
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
                         self._hdr_pending_until = 0.0
-                    self._update_hdr_runtime(meta.get("runtime") or {})
-                    self._ensure_video_decoder(cid, gen)
+                    runtime = meta.get("runtime") or {}
+                    self._hot_bitrate = runtime.get("hot_bitrate") is True
+                    self._update_hdr_runtime(runtime)
                 except Exception:
                     pass
             elif ptype == S_AUTH_OK:
@@ -1000,6 +1122,7 @@ class NativeRemoteViewer(ViewerPath):
                 if st.get("video_config"):
                     self.video_config.update(st["video_config"])
                 if not self.authenticated:
+                    self._hot_bitrate = st.get("hot_bitrate") is True
                     self._authed_ts = now
                     self.authenticated = True
                     if signed_challenge and auth.get("path_v"):
@@ -1066,6 +1189,8 @@ class NativeRemoteViewer(ViewerPath):
                 try:
                     msg = json.loads(body.decode("utf-8"))
                     if msg.get("type") == "config_updated" and msg.get("video_config"):
+                        if "hot_bitrate" in msg:
+                            self._hot_bitrate = msg["hot_bitrate"] is True
                         if any(self.video_config.get(k) != value for k, value in msg["video_config"].items()):
                             self._reset_playback()
                         self.video_config.update(msg["video_config"])
@@ -1078,34 +1203,36 @@ class NativeRemoteViewer(ViewerPath):
                 except Exception:
                     pass
 
-    def _decode_assembled_frame(self, frame) -> None:
+    def _decode_loop(self) -> None:
+        try:
+            while not self._stop_evt.is_set():
+                job = self._decode_queue.take(time.perf_counter)
+                if job is None or self._stop_evt.is_set():
+                    break
+                try:
+                    self._decode_assembled_frame(job.frame, job)
+                except Exception as exc:
+                    log.warning("Video decode or conversion failed (%s): %s", self.codec_label, exc)
+                    self._waiting_key = True
+                    self._decode_queue.failed(job)
+                    self._vdec = self._bgra_converter = None
+        finally:
+            self._vdec = self._bgra_converter = None
+
+    def _decode_assembled_frame(self, frame, job: DecodeJob | None = None) -> None:
         self._ensure_video_decoder(frame.codec_id, frame.stream_gen)
         if self._waiting_key and not frame.is_keyframe:
-            return
+            raise ValueError("new decoder requires a keyframe")
         if frame.is_keyframe:
             self._waiting_key = False
-            self._reassembler.waiting_keyframe = False
-        if self._vdec is None:
-            return
         decode_start = time.perf_counter()
-        try:
-            decoded_list = self._vdec.decode(av.Packet(frame.data))
-        except Exception as exc:
-            log.warning("Video decode error (codec=%s key=%s len=%d): %s", self.codec_label, frame.is_keyframe, len(frame.data), exc)
-            self._waiting_key = True
-            self._reassembler.waiting_keyframe = True
-            return
+        decoded_list = self._vdec.decode(av.Packet(frame.data))
 
         if not decoded_list:
             return
         decoded_at = time.perf_counter()
         # Always render ONLY the newest decoded frame (zero queue buildup!)
         vf = decoded_list[-1]
-        self._ever_decoded = True
-        self._last_decoded_ts = time.monotonic()
-        self._frames_decoded_win += 1
-        self.video_w = vf.width
-        self.video_h = vf.height
 
         fmt_name = vf.format.name
         if fmt_name == "nv12":
@@ -1137,12 +1264,19 @@ class NativeRemoteViewer(ViewerPath):
                 codec_label=self.codec_label + " 4:4:4",
             )
 
+        slot.received_at = job.received_at if job else decode_start
+        slot.decoded_at = time.perf_counter() if job else decoded_at
         with self._frame_lock:
+            if self._stop_evt.is_set() or (job and not self._decode_queue.current_locked(job)):
+                return
+            self._ever_decoded = True
+            self._last_decoded_ts = time.monotonic()
+            self.video_w, self.video_h = slot.width, slot.height
             self._decode_samples.append((decoded_at, (decoded_at - decode_start) * 1000))
             wake = not self._frame_dirty
             self._latest_frame = slot
             self._frame_dirty = True
-        if wake:
+        if wake and not self._stop_evt.is_set():
             self._push_wake_event()
 
     # ---------------- Seamless In-Session Settings Dialog (F8, ZERO Reconnect!) ----------------
@@ -1296,7 +1430,32 @@ class NativeRemoteViewer(ViewerPath):
             latency = tk.Label(pad, name="latency", bg=CARD, fg=ACCENT, font=("Microsoft YaHei UI", 8),
                                justify="left", anchor="w", wraplength=min(370, max(240, win.winfo_screenwidth() - 96)),
                                padx=8, pady=6)
-            latency.pack(fill="x", pady=(0, 8))
+            latency.pack(fill="x")
+            frame_panel = tk.Frame(pad, bg=CARD)
+            frame_panel.pack(fill="x", pady=(0, 8))
+            frame_details = tk.Label(frame_panel, name="frame_details", bg=CARD, fg=TEXT,
+                                     font=("Microsoft YaHei UI", 8), justify="left", anchor="w",
+                                     wraplength=latency.cget("wraplength"), padx=8, pady=6)
+
+            def _sync_frames():
+                summary = self._viewer_stats.summary
+                expanded = bool(frame_details.winfo_manager())
+                frame_summary.configure(text=summary.button_text(expanded))
+                if expanded:
+                    frame_details.configure(text=summary.details(self._hot_bitrate))
+
+            def _toggle_frames():
+                if frame_details.winfo_manager():
+                    frame_details.pack_forget()
+                else:
+                    frame_details.pack(fill="x")
+                _sync_frames()
+
+            frame_summary = tk.Button(frame_panel, name="frame_summary", bg=INPUT_BG, fg=ACCENT,
+                                      font=("Microsoft YaHei UI", 9), cursor="hand2", relief="flat",
+                                      anchor="w", wraplength=latency.cget("wraplength"), padx=8, pady=5,
+                                      command=_toggle_frames)
+            frame_summary.pack(fill="x")
 
             # This selector commits independently of the video/audio form.
             relay_box = tk.Frame(pad, name="relay_settings", bg=CARD, padx=8, pady=7)
@@ -1413,6 +1572,7 @@ class NativeRemoteViewer(ViewerPath):
                 _sync_relay()
                 _sync_hdr()
                 latency.configure(text=self._latency_text(time.perf_counter()))
+                _sync_frames()
 
             def _poll_status():
                 nonlocal status_timer, theme, next_theme_check
@@ -1615,11 +1775,10 @@ class NativeRemoteViewer(ViewerPath):
             width = min(max(430, pad.winfo_reqwidth()), win.winfo_screenwidth() - 32)
             height = min(pad.winfo_reqheight(), win.winfo_screenheight() - 110)
             canvas.configure(width=width, height=height, scrollregion=(0, 0, width, pad.winfo_reqheight()))
-            if height < pad.winfo_reqheight():
-                scroll = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
-                scroll.pack(side="right", fill="y")
-                canvas.configure(yscrollcommand=scroll.set)
-            # Live status text can wrap after the window is first measured.
+            # Expanding the diagnostics can overflow even on a large screen.
+            scroll = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
+            scroll.pack(side="right", fill="y")
+            canvas.configure(yscrollcommand=scroll.set)
             win.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
             canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
             pad.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -1702,7 +1861,7 @@ class NativeRemoteViewer(ViewerPath):
             if self._launcher_requested_stop():
                 return 0
             self._controller_size = _display_size(window)
-            rx_thread = threading.Thread(target=self._rx_loop, name="udp-rx-decode", daemon=True)
+            rx_thread = threading.Thread(target=self._rx_loop, name="udp-rx", daemon=True)
             rx_thread.start()
 
             ev = sdl2.SDL_Event()
@@ -1821,6 +1980,9 @@ class NativeRemoteViewer(ViewerPath):
                                                sdl2.SDL_WINDOWEVENT_RESTORED, sdl2.SDL_WINDOWEVENT_SHOWN):
                             self._playback_visible = ev.window.event in (
                                 sdl2.SDL_WINDOWEVENT_RESTORED, sdl2.SDL_WINDOWEVENT_SHOWN)
+                            self._viewer_stats.reset()
+                            self.render_fps = 0
+                            self._last_video_present = 0.0
                             self._reset_playback()
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_ENTER:
                             mouse_inside = True
@@ -2015,8 +2177,9 @@ class NativeRemoteViewer(ViewerPath):
                     sdl2.SDL_RenderPresent(renderer)
                     # The splash and periodic redraws of the same texture do not
                     # indicate progress, even when the decoder keeps receiving data.
-                    if uploaded and copied:
+                    if uploaded and copied and self._playback_visible:
                         self._last_video_present = time.perf_counter()
+                        self._viewer_stats.presented(self._last_video_present, slot.received_at, slot.decoded_at)
                         if self._measuring_playback():
                             self._playback.presented(self._last_video_present)
                     needs_redraw = False
@@ -2032,9 +2195,8 @@ class NativeRemoteViewer(ViewerPath):
                 if refresh_stats:
                     dt = now_t - self._last_stat_ts
                     if dt >= 0.8:
-                        self.render_fps = int(round(self._frames_decoded_win / dt))
+                        self.render_fps = self._viewer_stats.sample(now_t, dt).fps
                         self.cur_mbps = round((self._bytes_recv_win * 8) / (dt * 1_000_000), 1)
-                        self._frames_decoded_win = 0
                         self._bytes_recv_win = 0
                         self._last_stat_ts = now_t
                     last_title_ts = now_t
@@ -2054,7 +2216,7 @@ class NativeRemoteViewer(ViewerPath):
                                       "自定义" if self.video_config.get("width") else "被控端原画")
                         title = (
                             f"PureView {size_label}{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
-                            f"网络 RTT {live}{gap_tag} · {self.cur_mbps} Mbps · {self.codec_label}"
+                            f"网络 RTT {live}{gap_tag}{self._viewer_stats.summary.title_suffix()} · {self.cur_mbps} Mbps · {self.codec_label}"
                             f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:

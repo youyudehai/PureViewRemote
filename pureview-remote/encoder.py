@@ -8,23 +8,37 @@ import os
 import subprocess
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
+import native_encode
 from config import VideoConfig
 from display_hdr import HdrInfo, get_hdr_info
 from flv_parser import read_flv_samples
 from hdr_software import software_hdr_args
 from monitors import MonitorInfo, detect_gpu_info, list_monitors
 from mp4_parser import MediaSample, StreamInitInfo, parse_init_segment, parse_moof_mdat, read_mp4_box
-from paths import get_ffmpeg_exe, get_hdr_helper
+from paths import get_ffmpeg_exe, get_hdr_helper, get_nvenc_helper
 
 log = logging.getLogger("pureview.encoder")
 _HDR_STARTUP_TIMEOUT = 8.0
 _FLV_TIMEOUT = 8.0
+_NATIVE_TIMEOUT = 3.0
+_WARM_TIMEOUT = 2.0
 
 OnInitCallback = Callable[[StreamInitInfo, dict], Awaitable[None]]
 OnFrameCallback = Callable[[MediaSample, int], Awaitable[None]]
 OnErrorCallback = Callable[[str], Awaitable[None]]
+
+
+@dataclass
+class _Handoff:
+    old: asyncio.subprocess.Process
+    new: asyncio.subprocess.Process
+    config: VideoConfig
+    first: tuple[StreamInitInfo, MediaSample]
+    remaining: AsyncIterator[tuple[StreamInitInfo, MediaSample]]
+    accepted: asyncio.Future
 
 
 async def _read_mp4_samples(reader: asyncio.StreamReader) -> AsyncIterator[tuple[StreamInitInfo, MediaSample]]:
@@ -71,6 +85,13 @@ class VideoEncoderPipeline:
         self._running = False
         self.native_only = False
         self._flv_failed = False
+        self._native: native_encode.NativeSession | None = None
+        self._native_failed = False
+        self._handoff: _Handoff | None = None
+        self._retiring: asyncio.Task | None = None
+        self._active_codec = ""
+        self._warm_retry_after = 0.0
+        self._session_id = 0
 
         self.init_info: StreamInitInfo | None = None
         self.active_backend: str = ""
@@ -85,6 +106,13 @@ class VideoEncoderPipeline:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def hot_bitrate(self) -> bool:
+        return self._native is not None and self._native.alive and self.active_backend == "nvenc_d3d11"
+
+    def request_idr(self) -> bool:
+        return self.hot_bitrate and self._native.request_idr()
 
     def get_monitor(self) -> MonitorInfo:
         monitors = list_monitors()
@@ -136,8 +164,9 @@ class VideoEncoderPipeline:
         return (self.native_only and not self._flv_failed and self.config.codec != "av1"
                 and enc_name in ("h264_nvenc", "hevc_nvenc", "libx264", "libx265"))
 
-    def _build_command(self, backend: str, enc_name: str, mon: MonitorInfo) -> list[str]:
-        cfg = self.config
+    def _build_command(self, backend: str, enc_name: str, mon: MonitorInfo,
+                       *, rate_override: int | None = None) -> list[str]:
+        cfg = self.config if rate_override is None else replace(self.config, bitrate_mbps=rate_override)
         target_w, target_h = self._dimensions(mon)
         need_scale = (target_w != mon.width) or (target_h != mon.height)
         is_nvenc = enc_name.endswith("_nvenc")
@@ -280,9 +309,12 @@ class VideoEncoderPipeline:
 
     async def stop(self) -> None:
         """End the viewing session. A later connection must probe its own display."""
+        self._session_id += 1
         await self._stop_stream()
         self.native_only = False
         self._flv_failed = False
+        self._native_failed = False
+        self._warm_retry_after = 0.0
         self._hdr_device = None
         self._hdr_info = HdrInfo()
         self.config.hdr_mode = "off"
@@ -298,13 +330,38 @@ class VideoEncoderPipeline:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        if self._retiring is not None:
+            await self._retiring
+            self._retiring = None
         self.init_info = None
         self.active_backend = ""
         self.active_encoder = ""
 
     async def restart(self, new_config: VideoConfig | None = None) -> None:
         was_running = self._running
+        session_id = self._session_id
+        if was_running and new_config is not None:
+            new_config = new_config.sanitize()
+            bitrate = new_config.bitrate_mbps
+            if (bitrate != self.config.bitrate_mbps and
+                    replace(self.config, bitrate_mbps=bitrate, auto_bitrate=new_config.auto_bitrate) == new_config):
+                if self.hot_bitrate:
+                    session = self._native
+                    applied = await session.set_bitrate(bitrate)
+                    if session_id != self._session_id:
+                        return
+                    if applied and self._native is session and session.alive:
+                        self.config = new_config
+                        return
+                    # Never advertise a change that wasn't acknowledged by the driver.
+                    self._native_failed = True
+                elif await self._warm_switch(new_config):
+                    return
+        if session_id != self._session_id:
+            return
         await self._stop_stream()
+        if session_id != self._session_id:
+            return
         if new_config is not None:
             new_config = new_config.sanitize()
             # Re-read reference white on explicit activation. Keep the probe
@@ -314,6 +371,59 @@ class VideoEncoderPipeline:
             self.config = new_config
         if was_running:
             await self.start()
+
+    async def _warm_switch(self, cfg: VideoConfig) -> bool:
+        """Start one compatible replacement while the previous FFmpeg still streams.
+
+        Only for a rate-only edit. No copying of capture handles or sharing
+        stderr readers between processes. The stream owner commits at a frame
+        boundary, after independently verifying the new init and key frame.
+        """
+        if self._retiring and not self._retiring.done():
+            # Back-to-back edits may arrive while the previous OS pipe drains.
+            # Keep streaming, and never start a third encoder in parallel.
+            await asyncio.wait({self._retiring}, timeout=0.4)
+        old, monitor = self._proc, self.active_monitor
+        if (not old or old.returncode is not None or monitor is None or not self.init_info
+                or self.active_backend not in ("ddagrab", "gdigrab", "testsrc")
+                or not self._active_codec or self._handoff is not None
+                or (self._retiring and not self._retiring.done())
+                or time.monotonic() < self._warm_retry_after):
+            return False
+
+        candidate = ticket = None
+        try:
+            cmd = self._build_command(self.active_backend, self._active_codec, monitor,
+                                      rate_override=cfg.bitrate_mbps)
+            async with asyncio.timeout(_WARM_TIMEOUT):
+                candidate = await asyncio.create_subprocess_exec(
+                    *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                dims = self._dimensions(monitor)
+                source = (read_flv_samples(candidate.stdout, *dims) if self._use_flv(self._active_codec)
+                          else _read_mp4_samples(candidate.stdout))
+                first = await anext(source)
+                info, sample = first
+                if (not sample.is_keyframe or not sample.sample_data or (info.width, info.height) != dims
+                        or self._proc is not old or self.init_info is None or info.codec != self.init_info.codec
+                        or bool(info.init_segment) != bool(self.init_info.init_segment)):
+                    raise ValueError("Replacement stream did not start on a compatible keyframe")
+                ticket = _Handoff(old, candidate, cfg, first, source, asyncio.get_running_loop().create_future())
+                self._handoff = ticket
+                async with asyncio.timeout(0.25):
+                    await ticket.accepted
+                return True
+        except Exception as exc:
+            self._warm_retry_after = time.monotonic() + 60
+            log.warning("Cannot overlap FFmpeg rate change (%s), using regular restart", type(exc).__name__)
+            return False
+        finally:
+            # The stream owner sets self._proc and resolves the ticket atomically.
+            if ticket is self._handoff:
+                self._handoff = None
+            if candidate is not None and self._proc is not candidate:
+                await self._terminate(candidate)
 
     @staticmethod
     async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
@@ -381,6 +491,7 @@ class VideoEncoderPipeline:
             "hdr_detected": self._hdr_info.enabled,
             "hdr_white_nits": float(self._hdr_info.sdr_white_nits),
             "encoder": enc_label,
+            "hot_bitrate": self.hot_bitrate,
             "monitor": mon.to_dict(),
             "fps_target": self.config.fps,
             "bitrate_mbps": self.config.bitrate_mbps,
@@ -402,21 +513,24 @@ class VideoEncoderPipeline:
 
         while not self._stop_event.is_set():
             backend = backends[min(backend_idx, len(backends) - 1)]
+            helper = get_nvenc_helper()
+            direct = (not self._native_failed and backend == "ddagrab" and bool(mon.device)
+                      and native_encode.compatible(self.config, enc_name, self.native_only, self._hdr_info.enabled)
+                      and helper.is_file())
+            if direct:
+                backend = "nvenc_d3d11"
             self.init_info = None
             self.active_backend = ""
             self.active_encoder = ""
-            use_flv = self._use_flv(enc_name)
+            use_flv = not direct and self._use_flv(enc_name)
+            self._active_codec = enc_name
             log.info("Starting video pipeline [%s -> %s -> %s] %s", backend, enc_name,
-                     "FLV" if use_flv else "fMP4", mon.name)
+                     "Annex B" if direct else "FLV" if use_flv else "fMP4", mon.name)
 
             stderr_lines: list[str] = []
             got_frame = False
             tasks = []
             try:
-                cmd = self._build_command(backend, enc_name, mon)
-                capture_cmd = self._capture_command(enc_name, mon) if backend == "hdr_gpu" else None
-                proc = await self._spawn(cmd, capture_cmd)
-
                 async def drain(stream) -> None:
                     while line := await stream.readline():
                         text = line.decode(errors="ignore").strip()
@@ -425,18 +539,41 @@ class VideoEncoderPipeline:
                             if len(stderr_lines) > 25:
                                 stderr_lines.pop(0)
 
-                tasks.append(asyncio.create_task(drain(proc.stderr)))
-                if self._capture_proc:
-                    tasks.append(asyncio.create_task(drain(self._capture_proc.stderr)))
-
-                assert proc.stdout is not None
-                samples = (read_flv_samples(proc.stdout, *self._dimensions(mon)) if use_flv
-                           else _read_mp4_samples(proc.stdout))
+                if direct:
+                    cmd = native_encode.command(helper, self.config, mon, self._dimensions(mon))
+                    self._native = await native_encode.NativeSession.launch(cmd)
+                    proc = self._native.proc
+                    samples = native_encode.samples(proc.stdout, self.config.codec, *self._dimensions(mon))
+                else:
+                    cmd = self._build_command(backend, enc_name, mon)
+                    capture_cmd = self._capture_command(enc_name, mon) if backend == "hdr_gpu" else None
+                    proc = await self._spawn(cmd, capture_cmd)
+                    tasks.append(asyncio.create_task(drain(proc.stderr)))
+                    if self._capture_proc:
+                        tasks.append(asyncio.create_task(drain(self._capture_proc.stderr)))
+                    samples = (read_flv_samples(proc.stdout, *self._dimensions(mon)) if use_flv
+                               else _read_mp4_samples(proc.stdout))
 
                 while not self._stop_event.is_set():
                     # Bound the time to a complete sample, including init and
                     # metadata. A hung native muxer must also fall back.
-                    if use_flv or (not got_frame and backend.startswith("hdr_")):
+                    ticket = self._handoff
+                    if (ticket and ticket.old is proc and not ticket.accepted.done()
+                            and ticket.new.returncode is None):
+                        # Swap ownership without awaiting termination of the old
+                        # producer or allowing a late frame from it to escape.
+                        self._handoff = None
+                        self._retiring = asyncio.create_task(self._terminate(proc), name="retire-ffmpeg")
+                        self._proc = proc = ticket.new
+                        self.config = ticket.config
+                        samples, item = ticket.remaining, ticket.first
+                        tasks = [task for task in tasks if not task.done()]
+                        tasks.append(asyncio.create_task(drain(proc.stderr)))
+                        ticket.accepted.set_result(True)
+                    elif direct:
+                        async with asyncio.timeout(_NATIVE_TIMEOUT):
+                            item = await anext(samples)
+                    elif use_flv or (not got_frame and backend.startswith("hdr_")):
                         async with asyncio.timeout(_FLV_TIMEOUT if use_flv else _HDR_STARTUP_TIMEOUT):
                             item = await anext(samples, None)
                     else:
@@ -502,6 +639,10 @@ class VideoEncoderPipeline:
                 await self._kill_proc()
                 if self._stop_event.is_set():
                     break
+                if direct:
+                    self._native_failed = True
+                    log.warning("D3D11/NVENC unavailable (%s). Falling back to FFmpeg.", type(exc).__name__)
+                    continue
                 if use_flv:
                     # Try this same capture backend, colors and encoder with
                     # the original mux before considering any other change.
@@ -515,6 +656,9 @@ class VideoEncoderPipeline:
                     continue
                 await asyncio.sleep(1.0)
             finally:
+                if self._native is not None:
+                    native, self._native = self._native, None
+                    await native.close()
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import audio
 from config import AppConfig, VideoConfig
 from easytier_mgr import EasyTierStatus
-from mp4_parser import StreamInitInfo
+from mp4_parser import MediaSample, StreamInitInfo
 from network_info import NetworkInfo
 from udp_proto import S_AUTH_OK, S_VIDEO_CONFIG
 from udp_server import UdpClient
@@ -304,6 +304,55 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.cfg.easytier.dual_stack)
             self.assertEqual(self.host.easytier.restart.await_count, 2)
 
+    async def test_request_idr_is_limited_to_live_client_and_never_restarts(self):
+        stale = UdpClient(self.client.addr, "replaced")
+        request = b'{"type":"request_keyframe"}'
+        with patch.object(self.video, "request_idr") as request_idr:
+            await self.udp._handle_ctrl_json(stale, request)
+            request_idr.assert_not_called()
+            await self.udp._handle_ctrl_json(self.client, request)
+            request_idr.assert_called_once()
+        self.video.restart.assert_not_called()
+
+    async def test_cancel_during_rate_update_keeps_runtime_in_sync(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def driver(vc):
+            started.set()
+            await finish.wait()
+            self.assertTrue(self.host._pipeline_lock.locked())
+            self.video.config = vc
+
+        self.video.restart.side_effect = driver
+        self.video.active_backend = "nvenc_d3d11"
+        self.video._native = Mock(alive=True)
+        task = asyncio.create_task(self.host.apply_video_settings({"bitrate_mbps": 12}, persist=False))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.host._last_runtime_meta["bitrate_mbps"], 12)
+        self.host._stopping = True
+        await self.host.apply_video_settings({"bitrate_mbps": 15}, persist=False)
+        self.assertEqual(self.video.config.bitrate_mbps, 12)
+
+    async def test_burst_of_ready_fragments_keeps_keyframe_chain_but_slow_socket_drops(self):
+        self.udp.clients.clear()
+        ws = AsyncMock(transport=None)
+        session = server.ClientSession(ws=ws, remote_ip="127.0.0.1")
+        self.host.clients[ws] = session
+        for i in range(3):
+            await self.host._on_video_frame(MediaSample(i == 0, i, b"video", b"box"), i)
+        await asyncio.sleep(0)
+        self.assertEqual(session.sent_frames, 3)
+        self.assertFalse(session.needs_keyframe)
+        session.sending_video = True
+        await self.host._on_video_frame(MediaSample(False, 3, b"video", b"box"), 3)
+        self.assertTrue(session.needs_keyframe)
+        self.assertEqual(session.dropped_frames, 1)
+
     async def test_auth_uses_live_settings_and_no_stale_codec_info(self):
         await self.send_udp(bitrate_mbps=10, persist=False)
         self.video.init_info = StreamInitInfo("video", "avc1.640033", "", b"", 1280, 720, 90000, b"")
@@ -314,7 +363,8 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.udp._send_auth_state(self.client.addr)
             self.assertEqual([call.args[1] for call in send.call_args_list], [S_AUTH_OK, S_VIDEO_CONFIG])
-            self.assertEqual(set(send.call_args_list[0].args[2]), {"monitors", "video_config"})
+            self.assertEqual(set(send.call_args_list[0].args[2]), {"monitors", "video_config", "hot_bitrate"})
+            self.assertFalse(send.call_args_list[0].args[2]["hot_bitrate"])
             self.host.easytier.get_status.assert_not_called()
             for call in send.call_args_list:
                 self.assertEqual(call.args[2]["video_config"]["bitrate_mbps"], 10)

@@ -22,6 +22,8 @@ public final class VideoPlayer implements AutoCloseable {
         void onVideoSize(int width, int height);
         void onVideoError(String safeMessage);
         void onFirstFrame();
+        /** Runs on the decoder worker, never on the WebSocket reader. */
+        void onMissingKeyFrame();
     }
 
     private static final String DECODE_ERROR = "手机无法解码当前视频，请改用 H.264、4:2:0 或较低画质。";
@@ -45,6 +47,8 @@ public final class VideoPlayer implements AutoCloseable {
         final int width, height;
         final String codec, description;
         final VideoFormat.Frames frames = new VideoFormat.Frames();
+        final VideoTimeline timing = new VideoTimeline();
+        long lastPacketMs = Long.MIN_VALUE, receivingSince;
         volatile boolean failed;
 
         Stream(JSONObject meta) {
@@ -63,6 +67,7 @@ public final class VideoPlayer implements AutoCloseable {
     }
 
     private final Runnable restart = this::start;
+    private final Runnable watchdog = this::checkPlayback;
     // Some device codecs accept a high chroma profile, then produce neither output nor an error.
     // Arm only after queueing the initial keyframe, never while waiting for the network or a GOP.
     private final Runnable firstFrameTimeout = () -> {
@@ -86,10 +91,53 @@ public final class VideoPlayer implements AutoCloseable {
     public void sample(byte[] packet) {
         synchronized (gate) {
             Stream s = current;
-            if (s == null || s.failed || !s.frames.offer(packet) || pumpPosted) return;
+            if (s == null || s.failed) return;
+            long now = millis();
+            if (s.lastPacketMs == Long.MIN_VALUE || now - s.lastPacketMs > 400) s.receivingSince = now;
+            s.lastPacketMs = now;
+            if (!s.frames.offer(packet, now) || pumpPosted) return;
             pumpPosted = true;
             worker.post(feed);
         }
+    }
+
+    private static long millis() { return System.nanoTime() / 1_000_000L; }
+
+    int receiveToDecodeMs() {
+        Stream s = current;
+        return s == null ? -1 : s.timing.delayMs();
+    }
+
+    // An IDR request makes the host withhold deltas. Request only when our
+    // reference chain was actually broken or the local decoder had to reset.
+    private void checkPlayback() {
+        Stream s = active;
+        if (s == null || s != current || decoder == null) return;
+        boolean broken;
+        VideoTimeline.Recovery action;
+        synchronized (gate) {
+            long now = millis();
+            action = s.timing.check(now, s.lastPacketMs, s.receivingSince);
+            broken = action == VideoTimeline.Recovery.NONE && s.lastPacketMs != Long.MIN_VALUE
+                    && now - s.lastPacketMs <= 400 && s.frames.takeRecovery();
+            if (action == VideoTimeline.Recovery.RESET) {
+                s.frames.discard();
+                s.timing.clear();
+            }
+        }
+        if (action == VideoTimeline.Recovery.INCOMPATIBLE) {
+            fail(s, DECODE_ERROR);
+            return;
+        }
+        if (action == VideoTimeline.Recovery.RESET) {
+            releaseDecoder();
+            // Recheck the reference chain on the next tick. A fresh keyframe
+            // might already arrive while the local codec is being recreated.
+            start();
+            return;
+        }
+        if (broken && s == current) listener.onMissingKeyFrame();
+        if (s == current) worker.postDelayed(watchdog, 200);
     }
 
     private static boolean validSize(int width, int height) {
@@ -129,6 +177,7 @@ public final class VideoPlayer implements AutoCloseable {
             decoder.setCallback(events, worker);
             decoder.configure(spec, surface, null, 0);
             decoder.start();
+            worker.postDelayed(watchdog, 200);
             reportSize(s, s.width, s.height);
         } catch (IOException | RuntimeException e) {
             fail(s, DECODE_ERROR);
@@ -140,12 +189,13 @@ public final class VideoPlayer implements AutoCloseable {
         if (s == null || decoder == null) return;
         try {
             while (!inputs.isEmpty()) {
-                byte[] packet;
+                VideoFormat.Frame frame;
                 synchronized (gate) {
                     if (current != s) return;
-                    packet = s.frames.poll();
+                    frame = s.frames.poll(millis());
                 }
-                if (packet == null) return;
+                if (frame == null) return;
+                byte[] packet = frame.packet;
                 int index = inputs.removeFirst();
                 ByteBuffer target = decoder.getInputBuffer(index);
                 if (target == null) throw new IllegalStateException();
@@ -153,6 +203,7 @@ public final class VideoPlayer implements AutoCloseable {
                 long pts = format.writeSample(packet, target);
                 int flags = (packet[1] & 1) == 1 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                 decoder.queueInputBuffer(index, 0, target.position(), pts, flags);
+                s.timing.submit(pts, frame.receivedMs, millis());
                 if (!firstFrame && !waitingForOutput && flags != 0) {
                     waitingForOutput = true;
                     worker.postDelayed(firstFrameTimeout, 5_000);
@@ -176,7 +227,7 @@ public final class VideoPlayer implements AutoCloseable {
             boolean render = surface.isValid() && (info.flags & (MediaCodec.BUFFER_FLAG_CODEC_CONFIG
                     | MediaCodec.BUFFER_FLAG_END_OF_STREAM)) == 0;
             try {
-                // Render immediately rather than mapping remote PTS to the phone's clock.
+                if (render) render = s.timing.render(info.presentationTimeUs, millis());
                 codec.releaseOutputBuffer(index, render);
                 if (render && !firstFrame) {
                     worker.removeCallbacks(firstFrameTimeout);
@@ -222,6 +273,7 @@ public final class VideoPlayer implements AutoCloseable {
 
     private void releaseDecoder() {
         worker.removeCallbacks(firstFrameTimeout);
+        worker.removeCallbacks(watchdog);
         waitingForOutput = false;
         MediaCodec old = decoder;
         decoder = null;

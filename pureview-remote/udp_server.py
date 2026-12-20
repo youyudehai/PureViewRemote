@@ -453,7 +453,7 @@ class PureViewUdpServer:
             return
 
         # Convert length-prefixed AVC/HEVC from either muxer to Annex-B. AV1 uses raw OBU.
-        if self._codec_id in (CODEC_H264, CODEC_HEVC):
+        if not sample.annex_b and self._codec_id in (CODEC_H264, CODEC_HEVC):
             prefix = self._annexb_headers if sample.is_keyframe else b""
             elem = mp4_sample_to_annexb(sample.sample_data, self._nal_len_size, header_prefix=prefix)
         else:
@@ -748,8 +748,14 @@ class PureViewUdpServer:
             msg = json.loads(raw.decode("utf-8"))
         except Exception:
             return
+        if not isinstance(msg, dict) or self.clients.get(client.addr) is not client:
+            return
         mtype = msg.get("type")
-        if mtype == "set_video":
+        if mtype == "request_keyframe":
+            # Only the live session can request a new IDR. Rate-limited across
+            # all viewers. Never pause the stream or restart FFmpeg for this.
+            self.parent.video.request_idr()
+        elif mtype == "set_video":
             # Native viewers handle congestion separately from browser ABR.
             if "hdr_mode" not in msg and msg.get("persist") is not False:
                 msg["auto_bitrate"] = False

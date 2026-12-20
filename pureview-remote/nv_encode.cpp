@@ -1,0 +1,254 @@
+// PureView SDR host for Windows native viewers. One process per encoder
+// session, with binary stdout and a small control protocol on stdin.
+#include "nv_session.h"
+#include <algorithm>
+#include <cstring>
+#include <string_view>
+#include <thread>
+#include <mmsystem.h>
+
+namespace {
+using namespace pv;
+
+template<class Char>
+UINT number(std::basic_string_view<Char> value, UINT lo, UINT hi) {
+    if (value.empty() || value.size() > 5) throw std::runtime_error("Invalid number");
+    UINT result = 0;
+    for (Char digit : value) {
+        if (digit < '0' || digit > '9') throw std::runtime_error("Invalid digit");
+        result = result * 10 + digit - '0';
+    }
+    if (result < lo || result > hi) throw std::runtime_error("Number out of range");
+    return result;
+}
+
+Options parse(int argc, wchar_t** argv) {
+    // The helper is never passed an arbitrary path, command, node or credential.
+    constexpr std::wstring_view keys[] = {L"--device", L"--width", L"--height", L"--fps",
+                                          L"--mbps", L"--codec", L"--preset", L"--gop"};
+    if (argc != 17) throw std::runtime_error("Invalid argument count");
+    for (int i = 0; i < 8; ++i) {
+        if (keys[i] != argv[1 + 2*i]) throw std::runtime_error("Invalid argument");
+    }
+    constexpr std::wstring_view prefix = L"\\\\.\\DISPLAY";
+    std::wstring_view device(argv[2]);
+    if (device.substr(0, prefix.size()) != prefix) throw std::runtime_error("Invalid monitor");
+    number(device.substr(prefix.size()), 1, 99999);
+    Options result{};
+    result.device = argv[2];
+    result.width = number<wchar_t>(argv[4], 320, 7680);
+    result.height = number<wchar_t>(argv[6], 240, 4320);
+    if ((result.width | result.height) & 1) throw std::runtime_error("NV12 requires even dimensions");
+    result.fps = number<wchar_t>(argv[8], 15, 144);
+    result.mbps = number<wchar_t>(argv[10], 2, 120);
+    std::wstring_view codec(argv[12]), preset(argv[14]);
+    if (codec != L"h264" && codec != L"hevc") throw std::runtime_error("Invalid codec");
+    result.hevc = codec == L"hevc";
+    if (preset == L"ull") result.preset = NV_ENC_PRESET_P1_GUID;
+    else if (preset == L"balanced") result.preset = NV_ENC_PRESET_P3_GUID;
+    else if (preset == L"hq") result.preset = NV_ENC_PRESET_P5_GUID;
+    else throw std::runtime_error("Invalid preset");
+    result.gop = number<wchar_t>(argv[16], result.fps, 10 * result.fps);
+    return result;
+}
+
+class Commands {
+    std::string partial_;
+public:
+    bool idr = false;
+    template<class Changed>
+    bool consume(std::string_view bytes, Changed setRate) {
+        for (char c : bytes) {
+            if (c != '\n') {
+                if (partial_.size() >= 12) throw std::runtime_error("Oversized command");
+                partial_.push_back(c);
+                continue;
+            }
+            if (partial_ == "quit") return false;
+            if (partial_ == "idr") idr = true;
+            else if (partial_.compare(0, 5, "rate ") == 0)
+                setRate(number(std::string_view(partial_).substr(5), 2, 120));
+            else throw std::runtime_error("Invalid command");
+            partial_.clear();
+        }
+        return true;
+    }
+
+    bool poll(HANDLE pipe, NvSession& encoder) {
+        DWORD pending = 0, received = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &pending, nullptr)) return false;
+        if (!pending) return true;
+        char bytes[256];
+        if (!ReadFile(pipe, bytes, std::min<DWORD>(pending, sizeof(bytes)), &received, nullptr) || !received)
+            return false;
+        return consume(std::string_view(bytes, received), [&](UINT mbps) {
+            encoder.rate(mbps);
+            std::fprintf(stderr, "rate %u\n", mbps);
+            std::fflush(stderr);
+        });
+    }
+};
+
+#pragma pack(push, 1)
+struct FrameHeader {
+    char magic[4];
+    uint32_t size;
+    uint64_t timestampUs;
+    uint32_t key;
+};
+#pragma pack(pop)
+static_assert(sizeof(FrameHeader) == 20 && sizeof(void*) == 8, "Expected Win64 <4sIQI");
+
+struct PipeWriter {
+    HANDLE output;
+    bool operator()(const void* data, uint32_t size, uint64_t stamp, bool isIdr) const noexcept {
+        if (!data || size <= 4 || size > 16u * 1024 * 1024) return false;
+        FrameHeader header{{'P','V','N','1'}, size, stamp, uint32_t(isIdr)};
+        DWORD written = 0;
+        return WriteFile(output, &header, sizeof(header), &written, nullptr) && written == sizeof(header)
+            && WriteFile(output, data, size, &written, nullptr) && written == size;
+    }
+};
+
+int capture(const Options& opts) {
+    HANDLE control = GetStdHandle(STD_INPUT_HANDLE);
+    PipeWriter write{GetStdHandle(STD_OUTPUT_HANDLE)};
+    if (GetFileType(control) != FILE_TYPE_PIPE || GetFileType(write.output) != FILE_TYPE_PIPE)
+        throw std::runtime_error("Expected host pipes");
+
+    Desktop display(opts.device.c_str());
+    auto pixels = texture(display.gpu.Get(), opts.width, opts.height, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
+    Converter converter(display.gpu.Get(), opts.width, opts.height, pixels.Get(), pixels.Get());
+    NvSession encoder;
+    encoder.open(opts, display.gpu.Get(), pixels.Get());
+    Commands commands;
+    auto deadline = Clock::now() + std::chrono::milliseconds(1400);
+    while (!display.update(50)) {
+        if (!commands.poll(control, encoder)) return 0;
+        if (Clock::now() >= deadline) throw std::runtime_error("No initial desktop frame");
+    }
+
+    struct Timer {
+        Timer() { timeBeginPeriod(1); }
+        ~Timer() { timeEndPeriod(1); }
+    } timer;
+    const auto period = std::chrono::nanoseconds(1000000000LL / opts.fps);
+    const auto start = Clock::now();
+    auto next = start;
+    bool first = true;
+    for (;;) {
+        if (!commands.poll(control, encoder)) return 0;
+        // Reuse the converted image for a static desktop. Keep output paced
+        // so the decoder gets regular IDRs and the viewer sees a live stream.
+        const bool fresh = first || display.update(0);
+        const auto now = Clock::now();
+        if (fresh) converter.draw(display.context.Get(), display.image.Get());
+        const auto pts = std::chrono::duration_cast<std::chrono::microseconds>(now - start).count();
+        if (!encoder.encode(first ? 0 : pts, commands.idr, write)) return 0;
+        commands.idr = first = false;
+        next += period;
+        // Skip missed capture times. Never emit a burst to catch up.
+        next = std::max(next, Clock::now());
+        std::this_thread::sleep_until(next);
+    }
+}
+
+// WARP is not required to expose multi-plane NV12 surfaces. Exercise exactly
+// the same shader and viewport code with two independently readable targets.
+void testShader() {
+    ComPtr<ID3D11Device> gpu;
+    ComPtr<ID3D11DeviceContext> context;
+    check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                            D3D11_SDK_VERSION, &gpu, nullptr, &context), "WARP");
+    constexpr uint32_t bands[] = {0xff000000u, 0xffffffffu, 0xffff0000u, 0xff0000ffu};
+    std::array<uint32_t, 16 * 4> source{};
+    for (size_t i = 0; i < source.size(); i++) source[i] = bands[(i % 16) / 4];
+    D3D11_SUBRESOURCE_DATA initial{source.data(), 64, 0};
+    auto desktop = texture(gpu.Get(), 16, 4, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, &initial);
+    ComPtr<ID3D11ShaderResourceView> image;
+    check(gpu->CreateShaderResourceView(desktop.Get(), nullptr, &image), "Synthetic SRV");
+
+    auto y = texture(gpu.Get(), 8, 2, DXGI_FORMAT_R8_UNORM, D3D11_BIND_RENDER_TARGET);
+    auto uv = texture(gpu.Get(), 4, 1, DXGI_FORMAT_R8G8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Converter converter(gpu.Get(), 8, 2, y.Get(), uv.Get());
+    converter.draw(context.Get(), image.Get());
+    auto verify = [&](ID3D11Texture2D* frame, std::array<int, 8> expected) {
+        D3D11_TEXTURE2D_DESC desc{};
+        frame->GetDesc(&desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> readback;
+        check(gpu->CreateTexture2D(&desc, nullptr, &readback), "Readback");
+        context->CopyResource(readback.Get(), frame);
+        D3D11_MAPPED_SUBRESOURCE data{};
+        check(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &data), "Map test frame");
+        bool correct = true;
+        for (UINT row = 0; row < desc.Height; ++row) {
+            const BYTE* p = static_cast<const BYTE*>(data.pData) + row * data.RowPitch;
+            for (size_t i = 0; i < expected.size(); ++i)
+                correct &= std::abs(int(p[i]) - expected[i]) <= 1;
+        }
+        context->Unmap(readback.Get(), 0);
+        if (!correct) throw std::runtime_error("Incorrect NV12 levels or color matrix");
+    };
+    verify(y.Get(), {16,16,235,235,63,63,32,32});
+    verify(uv.Get(), {128,128,128,128,102,240,240,118});
+}
+
+void testControl() {
+    for (bool hevc : {false, true}) {
+        Options opts{L"", 3840, 2160, 60, 10, 60, hevc, NV_ENC_PRESET_P1_GUID};
+        NV_ENC_CONFIG cfg{};
+        configure(cfg, opts);
+        Commands commands;
+        auto set = [&](UINT rate){ setBitrate(cfg, rate, opts.fps); };
+        if (!commands.consume("rate 1", set) || cfg.rcParams.averageBitRate != 10000000 ||
+            !commands.consume("2\nidr\n", set) || cfg.rcParams.averageBitRate != 12000000 ||
+            !commands.idr || cfg.gopLength != 60 || cfg.frameIntervalP != 1 ||
+            cfg.rcParams.enableLookahead || commands.consume("quit\n", set) ||
+            !(hevc ? cfg.encodeCodecConfig.hevcConfig.repeatSPSPPS :
+                     cfg.encodeCodecConfig.h264Config.repeatSPSPPS))
+            throw std::runtime_error("Invalid low-latency encoder configuration");
+        for (auto text : {"rate -2\n", "rate 999\n", "rate 8abc\n", "read\n", "0123456789012"}) {
+            bool rejected = false;
+            try { Commands{}.consume(text, set); }
+            catch (const std::runtime_error&) { rejected = true; }
+            if (!rejected) throw std::runtime_error("Invalid command accepted");
+        }
+    }
+
+    HANDLE in = nullptr, out = nullptr;
+    if (!CreatePipe(&in, &out, nullptr, 0)) throw std::runtime_error("CreatePipe");
+    constexpr BYTE payload[]{0,0,0,1,0x65,0xff};
+    constexpr BYTE expected[]{'P','V','N','1',6,0,0,0,0x34,0x12,0,0,0,0,0,0,1,0,0,0,0,0,0,1,0x65,0xff};
+    BYTE buffer[sizeof(expected)]{};
+    DWORD count = 0;
+    const bool sent = PipeWriter{out}(payload, sizeof(payload), 0x1234, true);
+    CloseHandle(out);
+    while (count < sizeof(buffer)) {
+        DWORD got = 0;
+        if (!ReadFile(in, buffer + count, DWORD(sizeof(buffer) - count), &got, nullptr) || !got)
+            break;
+        count += got;
+    }
+    CloseHandle(in);
+    if (!sent || count != sizeof(expected) || std::memcmp(expected, buffer, sizeof(expected)))
+        throw std::runtime_error("Bad encoder frame layout");
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--self-test") {
+            testControl();
+            testShader();
+            std::puts("NVENC controls, Annex B envelope and WARP BT.709 conversion verified");
+            return 0;
+        }
+        return capture(parse(argc, argv));
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Native encoding unavailable: %s\n", ex.what());
+        return 1;
+    }
+}

@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from build_hdr import build_hdr
+from build_nvenc import build_nvenc
 from version_info import FILE_VERSION, PRODUCT_NAME, VERSION
 
 ROOT = Path(__file__).resolve().parent
@@ -80,6 +81,8 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
         add(et_dir / "Packet.dll", "bin/easytier", binary=True)
     add(stage / "ffmpeg.exe", "bin/ffmpeg", binary=True)
     add(stage / "hdr_capture.exe", "bin/hdr", binary=True)
+    add(stage / "nv_encode.exe", "bin/nvenc", binary=True)
+    add(ROOT / "nvcodec" / "LICENSE.txt", "bin/nvenc")
     add(sdl2_dll, "bin/sdl2", binary=True)
     cmd.append(str(ROOT / "gui_app.py"))
     return cmd
@@ -111,6 +114,7 @@ def build_single_exe() -> Path:
     with TemporaryDirectory(dir=BUILD_DIR) as tmp:
         stage = Path(tmp)
         build_hdr(stage)
+        build_nvenc(stage)
         shutil.copyfile(ffmpeg_src, stage / "ffmpeg.exe")
         subprocess.run(_build_command(stage, sdl2_dll), cwd=ROOT, check=True)
         (stage / exe_path.name).replace(exe_path)

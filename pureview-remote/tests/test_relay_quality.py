@@ -235,3 +235,141 @@ class RelayQualityTests(unittest.TestCase):
         self.route("direct")
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1], manual)
+
+    def test_hot_encoder_probes_without_restarting_for_gop_and_restores_after_direct(self):
+        self.v._hot_bitrate = True
+        self.v.video_config.update(bitrate_mbps=36)
+        self.start()
+        self.assertEqual(self.requests, [{"type": "set_video", "persist": False, "bitrate_mbps": 10}])
+        self.assertEqual(self.v.video_config["gop_seconds"], 2)
+        self.run_stats(5)
+        self.assertEqual(len(self.requests), 1)
+        self.run_stats(3)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 12)
+        self.confirm()
+        self.run_stats(4)
+        self.assertEqual(len(self.requests), 2)
+        self.run_stats(4)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 14)
+        self.confirm()
+        self.route("direct")
+        self.assertEqual(self.requests[-1], {"type": "set_video", "persist": False, "bitrate_mbps": 36})
+
+    def test_hot_encoder_requires_stability_and_does_not_accelerate_format_switches(self):
+        self.v._hot_bitrate = True
+        self.v.video_config.update(bitrate_mbps=12, chroma="444")
+        self.start()
+        self.run_stats(12)
+        self.assertEqual(len(self.requests), 1)  # chroma + GOP change requires a long window
+        self.run_stats(8)
+        self.assertEqual(self.requests[-1]["chroma"], "444")
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 12)
+
+    def test_hot_encoder_cannot_probe_from_idle_stale_or_unconfirmed_windows(self):
+        self.v._hot_bitrate = True
+        self.start()
+        self.run_stats(20, mbps=1)
+        self.run_stats(20, rtts=(8, 85))
+        self.run_stats(20, rtts=())
+        self.run_stats(20, frozen=True)
+        self.v._hdr_pending_until = self.now + 10
+        self.run_stats(12)
+        for _ in range(12):
+            self.v._decode_queue.dropped += 1
+            self.run_stats(1)
+        self.assertEqual(len(self.requests), 1)
+        self.run_stats(35)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_low_delay_but_persistent_video_loss_reduces_only_rate_after_two_windows(self):
+        self.v._hot_bitrate = True
+        self.v.server_fps = 60
+        self.start()
+        self.run_stats(3)
+        for i in range(2):
+            self.assertEqual(len(self.requests), 1)
+            self.v._reassembler.incomplete_drops += 1
+            self.run_stats(1, fps=15, rtts=(5, 7))
+        self.assertEqual(self.requests[-1], {"type": "set_video", "persist": False, "bitrate_mbps": 8})
+        self.confirm()
+        self.run_stats(20)
+        self.assertEqual(len(self.requests), 2)  # no immediate bounce
+        self.route("direct")
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 15)
+
+    def test_fallback_uses_longer_window_and_repair_retries_are_one_event(self):
+        self.v.server_fps = 60
+        self.start()
+        self.run_stats(7)
+        for _ in range(6):
+            self.v._record_repair(1, self.now)
+            self.run_stats(1, fps=18, rtts=(4, 7))
+        for fid in range(2, 5):
+            self.assertEqual(len(self.requests), 1)
+            self.v._record_repair(fid, self.now)
+            self.run_stats(1, fps=18, rtts=(4, 7))
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 8)
+        for _ in range(15):  # unconfirmed request
+            self.v._reassembler.incomplete_drops += 1
+            self.run_stats(1, fps=0, rtts=(4, 7))
+        self.assertEqual(len(self.requests), 2)
+
+    def test_video_pressure_needs_network_evidence_without_local_bottlenecks(self):
+        self.v._hot_bitrate = True
+        self.v.server_fps = 60
+        self.start()
+        self.run_stats(10, fps=10, rtts=(5, 7))
+        for field, value in (
+            ("_playback_visible", False), ("_relay_pending", True), ("_hdr_pending_until", 500),
+            ("server_fps", 10), ("_user_manual_config", True),
+        ):
+            with self.subTest(field=field), patch.object(self.v, field, value):
+                for _ in range(6):
+                    self.v._reassembler.incomplete_drops += 1
+                    self.run_stats(1, fps=10, rtts=(5, 7))
+                self.assertEqual(len(self.requests), 1)
+        for reason in ("missing PONG", "local queue", "slow decode", "slow display", "one burst", "frozen"):
+            with self.subTest(reason=reason):
+                self.run_stats(2)
+                for i in range(6):
+                    if i == 0 or reason != "one burst":
+                        self.v._reassembler.incomplete_drops += 1
+                    if reason == "local queue":
+                        self.v._decode_queue.dropped += 1
+                    if reason == "slow decode":
+                        self.v._decode_samples.append((self.now + 1000.2, 28))
+                    if reason == "slow display":
+                        for j in range(48):
+                            self.v._decode_samples.append((self.now + 1000.01 + j / 60, 2))
+                    self.run_stats(1, fps=10, rtts=() if reason == "missing PONG" else (5, 7),
+                                   frozen=reason == "frozen")
+                self.assertEqual(len(self.requests), 1)
+
+    def test_failed_hot_trial_rolls_back_and_does_not_hunt_for_the_same_bad_rate(self):
+        self.v._hot_bitrate = True
+        self.v.server_fps = 60
+        self.start()
+        self.run_stats(7)
+        self.confirm()
+        self.assertEqual(self.v.video_config["bitrate_mbps"], 12)
+        for _ in range(2):
+            self.v._reassembler.incomplete_drops += 1
+            self.run_stats(1, fps=24, rtts=(6, 8))
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 10)
+        self.confirm()
+        self.run_stats(60)
+        self.assertEqual(len(self.requests), 3)
+
+    def test_repeated_video_loss_respects_minimum_and_external_edits(self):
+        self.v._hot_bitrate = True
+        self.v.server_fps = 60
+        self.v.video_config.update(bitrate_mbps=3)
+        self.route("relay")
+        self.v._ever_decoded = True
+        self.v._waiting_key = self.v._reassembler.waiting_keyframe = False
+        for current in (3, 2, 7):  # initial, minimum, then the host changes it
+            self.v.video_config.update(bitrate_mbps=current)
+            for _ in range(8):
+                self.v._reassembler.incomplete_drops += 1
+                self.run_stats(1, fps=15, rtts=(4, 6))
+            self.assertEqual(self.requests, [{"type": "set_video", "persist": False, "bitrate_mbps": 2}])

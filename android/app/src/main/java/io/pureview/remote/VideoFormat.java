@@ -118,38 +118,70 @@ final class VideoFormat {
         return pts;
     }
 
-    /** Called under the player's queue lock. Never resume from a delta after dropping its reference. */
+    static final class Frame {
+        final byte[] packet;
+        final long receivedMs;
+
+        Frame(byte[] packet, long receivedMs) {
+            this.packet = packet;
+            this.receivedMs = receivedMs;
+        }
+    }
+
+    /** Called under the player's queue lock. Never skip a reference and resume on a delta. */
     static final class Frames {
         private static final int MAX_FRAMES = 6;
-        private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
+        // Prefer decoding a short burst to waiting for a periodic keyframe.
+        private static final int MAX_AGE_MS = 180;
+        private final ArrayDeque<Frame> queue = new ArrayDeque<>();
         private int bytes, next;
         private boolean needsKey = true;
+        private boolean requested;
 
-        boolean offer(byte[] packet) {
+        void discard() {
+            queue.clear();
+            bytes = 0;
+            needsKey = true;
+        }
+
+        private boolean expired(long now) {
+            Frame first = queue.peekFirst();
+            return first != null && now - first.receivedMs >= MAX_AGE_MS;
+        }
+
+        boolean offer(byte[] packet, long now) {
             if (!valid(packet)) {
-                needsKey = true;
+                discard();
                 return false;
             }
             int seq = ByteBuffer.wrap(packet).getInt(2);
             if ((packet[1] & 1) != 0) {
                 queue.clear();
                 bytes = 0;
-                needsKey = false;
+                needsKey = requested = false;
             } else if (needsKey || seq != next || queue.size() >= MAX_FRAMES
-                    || bytes + packet.length > MAX_PACKET) {
-                needsKey = true;
+                    || bytes + packet.length > MAX_PACKET || expired(now)) {
+                discard();
                 return false;
             }
             next = seq + 1;
-            queue.addLast(packet);
+            queue.addLast(new Frame(packet, now));
             bytes += packet.length;
             return true;
         }
 
-        byte[] poll() {
-            byte[] data = queue.pollFirst();
-            if (data != null) bytes -= data.length;
-            return data;
+        Frame poll(long now) {
+            if (expired(now)) discard();
+            Frame frame = queue.pollFirst();
+            if (frame != null) bytes -= frame.packet.length;
+            return frame;
+        }
+
+        /** One request per broken reference chain, even if deltas keep arriving. */
+        boolean takeRecovery() {
+            if (!needsKey || requested) return false;
+            requested = true;
+            return true;
         }
     }
 }

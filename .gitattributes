@@ -1,1 +1,2 @@
 *.bat text eol=crlf
+pureview-remote/nvcodec/nvEncodeAPI.h -text -diff
