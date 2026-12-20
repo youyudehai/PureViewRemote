@@ -10,6 +10,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayDeque;
 import java.util.Base64;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -34,6 +35,7 @@ public final class RemoteSession implements AutoCloseable {
         void onStatus(String text);
         void onAuthenticated();
         default void onInitialVideo(JSONObject config) {}
+        default void onVideoState(JSONObject config, JSONObject runtime) {}
         void onStream(JSONObject stream);
         void onVideo(byte[] packet);
         void onClosed(String safeMessage);
@@ -55,8 +57,10 @@ public final class RemoteSession implements AutoCloseable {
     private volatile WebSocket socket;
     private AuthProof auth;
     private ScheduledFuture<?> deadline;
-    private volatile long pingAt;
-    private volatile long rtt = 35;
+    private final RoundTrips probes = new RoundTrips();
+    private volatile MobileVideoLink mobile;
+    private volatile int generation = -1;
+    private boolean offerSeen;
     private long lastKeyRequest = Long.MIN_VALUE;
 
     public RemoteSession(Pairing target, Listener listener) {
@@ -209,7 +213,8 @@ public final class RemoteSession implements AutoCloseable {
         }
 
         @Override public void onMessage(WebSocket ws, ByteString data) {
-            if (phase != Phase.ACTIVE || ws != socket || data.size() <= 18 || data.getByte(0) != 1) return;
+            if (phase != Phase.ACTIVE || ws != socket || mobile != null
+                    || data.size() <= 18 || data.getByte(0) != 1) return;
             if (data.size() > 16 * 1024 * 1024) { finish("视频帧过大，请降低画质后重试。"); return; }
             // ACK the network-order frame number before submitting to the decoder.
             send(new byte[]{0x14, data.getByte(2), data.getByte(3), data.getByte(4), data.getByte(5)});
@@ -267,21 +272,139 @@ public final class RemoteSession implements AutoCloseable {
             if (config != null) listener.onInitialVideo(config);
             listener.onAuthenticated();
         } else if (phase == Phase.ACTIVE) {
-            if ("video_init".equals(type)) {
+            if ("mobile_offer".equals(type)) {
+                openVideo(msg);
+            } else if ("mobile_init".equals(type)) {
+                configureVideo(msg);
+            } else if ("mobile_wss".equals(type)) {
+                stopVideo();
+                listener.onStatus("UDP 视频不可用，正在切回 WSS…");
+            } else if ("video_init".equals(type)) {
+                stopVideo();
+                report(msg);
                 listener.onStream(msg.getJSONObject("stream"));
+            } else if ("config_updated".equals(type)) {
+                report(msg);
             } else if ("pong".equals(type)) {
                 long sent = msg.optLong("t", -1);
-                if (sent == pingAt) rtt = Math.max(0, Math.min(3000, millis() - sent));
+                if (probes.reply(sent, millis())) {
+                    if (msg.has("runtime")) report(msg);
+                }
             }
         }
+    }
+
+    public boolean isUdpVideo() { return generation >= 0; }
+    public long rttMs() { return probes.read(millis()); }
+
+    // A delayed pong can arrive several probes later on a congested relay.
+    // Don't keep showing the last fast measurement during a long stall.
+    static final class RoundTrips {
+        private final ArrayDeque<Long> pending = new ArrayDeque<>();
+        private long lastReply, rtt;
+
+        synchronized void sent(long now) {
+            if (pending.size() == 12) pending.removeFirst();
+            pending.addLast(now);
+        }
+
+        synchronized boolean reply(long sent, long now) {
+            if (sent > now || !pending.contains(sent)) return false;
+            while (!pending.isEmpty() && pending.peekFirst() <= sent) pending.removeFirst();
+            lastReply = now;
+            rtt = Math.max(1, now - sent);
+            return true;
+        }
+
+        synchronized long read(long now) { return now - lastReply < 3000 ? rtt : 0; }
+    }
+    public long lostFrames() {
+        MobileVideoLink link = mobile;
+        return link == null ? 0 : link.lostFrames();
+    }
+    public long receivedFrames() {
+        MobileVideoLink link = mobile;
+        return link == null ? 0 : link.receivedFrames();
+    }
+
+    private void report(JSONObject msg) throws JSONException {
+        JSONObject config = msg.optJSONObject("video_config");
+        JSONObject runtime = msg.optJSONObject("runtime");
+        if (runtime == null) runtime = new JSONObject();
+        if (msg.has("hot_bitrate")) runtime.put("hot_bitrate", msg.optBoolean("hot_bitrate"));
+        listener.onVideoState(config == null ? new JSONObject() : config, runtime);
+    }
+
+    // Exactly one offer per authenticated WebSocket. Only the paired PC or
+    // our own forwarder may receive probes, even if an offer contains a URL.
+    private synchronized void openVideo(JSONObject offer) {
+        if (phase != Phase.ACTIVE || offerSeen) return;
+        offerSeen = true;
+        try {
+            if (target.port >= 65535) throw new JSONException("视频端口不可用");
+            mobile = new MobileVideoLink(target.mesh ? "127.0.0.1" : target.host,
+                    target.mesh ? loopbackPort : target.port + 1, offer, new MobileVideoLink.Listener() {
+                @Override public void ready() { /* Wait for the host's WSS confirmation. */ }
+                @Override public void video(byte[] frame, int gen) {
+                    synchronized (RemoteSession.this) {
+                        if (phase == Phase.ACTIVE && mobile != null && gen == generation)
+                            listener.onVideo(frame);
+                    }
+                }
+                @Override public void requestKey() {
+                    if (isUdpVideo()) requestKeyFrame();
+                }
+                @Override public void failed() {
+                    synchronized (RemoteSession.this) {
+                        if (mobile != null) fallback();
+                    }
+                }
+            });
+            mobile.start();
+        } catch (JSONException | RuntimeException invalid) {
+            fallback();
+        }
+    }
+
+    private synchronized void configureVideo(JSONObject msg) throws JSONException {
+        if (phase != Phase.ACTIVE || mobile == null) return;
+        int gen = msg.optInt("generation", -1), codec = msg.optInt("codec_id", -1);
+        JSONObject stream = msg.optJSONObject("stream");
+        if (gen < 0 || gen > 255 || (codec != 0 && codec != 1) || stream == null
+                || !stream.optBoolean("annex_b")
+                || !(codec == 0 ? "avc1" : "hvc1").equals(stream.optString("codec"))) {
+            fallback();
+            return;
+        }
+        generation = gen;
+        stream.put("stream_gen", gen);
+        report(msg);
+        listener.onStream(stream);
+        if (mobile != null) mobile.configure(gen, codec);
+    }
+
+    private synchronized void stopVideo() {
+        generation = -1;
+        MobileVideoLink link = mobile;
+        mobile = null;
+        if (link != null) link.close();
+    }
+
+    private void fallback() {
+        stopVideo();
+        if (phase == Phase.ACTIVE && !socket.send("{\"type\":\"mobile_fallback\"}"))
+            finish("无法恢复视频连接。");
     }
 
     private static long millis() { return System.nanoTime() / 1_000_000L; }
 
     private void ping() {
         try {
-            pingAt = millis();
-            sendJson(new JSONObject().put("type", "ping").put("t", pingAt).put("rtt", rtt));
+            long pingAt = millis(), rtt = rttMs();
+            probes.sent(pingAt);
+            JSONObject ping = new JSONObject().put("type", "ping").put("t", pingAt);
+            if (rtt > 0) ping.put("rtt", rtt);
+            sendJson(ping);
         } catch (JSONException invalid) {
             finish("连接状态检查失败。");
         }
@@ -309,6 +432,7 @@ public final class RemoteSession implements AutoCloseable {
             if (phase == Phase.CLOSED) return;
             boolean active = phase == Phase.ACTIVE;
             phase = Phase.CLOSED;
+            stopVideo();
             if (auth != null) auth.close();
             auth = null;
             if (deadline != null) deadline.cancel(false);

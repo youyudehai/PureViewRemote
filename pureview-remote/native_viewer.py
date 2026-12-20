@@ -1167,7 +1167,9 @@ class NativeRemoteViewer(ViewerPath):
                         auth_pkt = _auth_packet(dict(auth, nonce=nonce, signature=signature))
                     # Both UDP retries and duplicate challenges replay the same proof.
                     self._send(auth_pkt)
-                    next_auth_send = now + (2.0 if approval_pending else 0.45)
+                    # A busy CPU can take longer than the retry interval to
+                    # prepare the response. Start the timer at actual send.
+                    next_auth_send = time.monotonic() + (2.0 if approval_pending else 0.45)
                     continue
                 if self._password_mode and signed_challenge is None:
                     self.auth_error = "对方未提供密码验证，请确认双方都已升级。"

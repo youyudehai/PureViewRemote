@@ -1,0 +1,255 @@
+package io.pureview.remote;
+
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** Single-use video transport. Authentication and stream selection stay on the pinned WSS session. */
+final class MobileVideoLink implements AutoCloseable {
+    interface Listener {
+        void ready();
+        void video(byte[] packet, int generation);
+        void requestKey();
+        void failed();
+    }
+
+    private static final int RETRY_MS = 350;
+    private static final int MAX_PACKET = 1200;
+    private final InetSocketAddress destination;
+    private final byte[] id, key, proof;
+    private final Listener listener;
+    private boolean started;
+    private DatagramSocket socket;
+    private volatile boolean closed;
+    private volatile Config requested;
+    private volatile long lost, received;
+
+    private static final class Config {
+        final int generation, codec;
+        Config(int generation, int codec) {
+            this.generation = generation;
+            this.codec = codec;
+        }
+    }
+
+    MobileVideoLink(String host, int port, JSONObject offer, Listener listener) throws JSONException {
+        // The host comes from the verified pairing or our own local forwarder.
+        // Never take an endpoint from the offer or perform DNS resolution here.
+        if (port < 1 || port > 65535 || host == null || !host.matches("[0-9]{1,3}(?:\\.[0-9]{1,3}){3}"))
+            throw new JSONException("视频地址无效");
+        String[] octets = host.split("\\.");
+        byte[] ip = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            int value = Integer.parseInt(octets[i]);
+            if (value > 255 || !octets[i].equals(Integer.toString(value))) throw new JSONException("视频地址无效");
+            ip[i] = (byte)value;
+        }
+        try {
+            InetAddress address = InetAddress.getByAddress(ip);
+            if (!address.isSiteLocalAddress() && !"127.0.0.1".equals(host)) throw new JSONException("视频地址无效");
+            destination = new InetSocketAddress(address, port);
+        } catch (UnknownHostException invalid) {
+            throw new JSONException("视频地址无效");
+        }
+        id = field(offer, "id", 8);
+        key = field(offer, "key", 32);
+        proof = field(offer, "proof", 32);
+        this.listener = listener;
+    }
+
+    private static byte[] field(JSONObject offer, String name, int size) throws JSONException {
+        Object value = offer == null ? null : offer.opt(name);
+        if (!(value instanceof String)) throw new JSONException("视频通道参数无效");
+        String hex = (String)value;
+        if (hex.length() != size * 2 || !hex.matches("[0-9a-fA-F]+")) throw new JSONException("视频通道参数无效");
+        byte[] result = new byte[size];
+        for (int i = 0; i < size; i++) {
+            int high = Character.digit(hex.charAt(i * 2), 16);
+            result[i] = (byte)((high << 4) | Character.digit(hex.charAt(i * 2 + 1), 16));
+        }
+        return result;
+    }
+
+    synchronized void start() {
+        if (closed || started) return;
+        started = true;
+        Thread worker = new Thread(this::run, "PureView-UDP");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    synchronized void configure(int gen, int codecId) {
+        if (closed || !started || gen < 0 || gen > 255 || codecId < 0 || codecId > 1) return;
+        if (requested == null || gen != requested.generation || codecId != requested.codec)
+            requested = new Config(gen, codecId);
+    }
+
+    long lostFrames() { return lost; }
+    long receivedFrames() { return received; }
+
+    private static long millis() { return System.nanoTime() / 1_000_000L; }
+
+    private static int receive(DatagramSocket link, DatagramPacket packet) throws IOException {
+        // DatagramPacket retains the length of the previous receive. Keep one
+        // extra byte so an oversized datagram can never pass as a valid one.
+        packet.setLength(MAX_PACKET + 1);
+        try {
+            link.receive(packet);
+            return packet.getLength();
+        } catch (SocketTimeoutException idle) {
+            return 0;
+        }
+    }
+
+    private void send(DatagramSocket link, byte[] packet) throws IOException {
+        link.send(new DatagramPacket(packet, packet.length, destination));
+    }
+
+    private byte[] handshake(DatagramSocket link, DatagramPacket packet)
+            throws IOException, GeneralSecurityException {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(proof, "HmacSHA256"));
+        SecureRandom random = new SecureRandom();
+        byte[] nonce = new byte[16];
+        // The host keeps each challenge alive for two seconds. A reply to
+        // any of this handshake's six probes may arrive after a later probe.
+        ArrayList<byte[]> probes = new ArrayList<>(6);
+        byte[] hello = ByteBuffer.allocate(59).put((byte)'P').put((byte)'V').put((byte)0x30).put(id).array();
+        link.setSoTimeout(50);
+        long retry = millis(), deadline = retry + 2000;
+        while (!closed && millis() < deadline) {
+            if (millis() >= retry) {
+                random.nextBytes(nonce);
+                System.arraycopy(nonce, 0, hello, 11, nonce.length);
+                mac.update(hello, 0, 27);
+                mac.doFinal(hello, 27);
+                send(link, hello);
+                probes.add(Arrays.copyOfRange(hello, 3, 27));
+                retry = millis() + RETRY_MS;
+            }
+            if (receive(link, packet) != 75 || closed || millis() >= deadline) continue;
+            byte[] challenge = packet.getData();
+            if (challenge[0] != 'P' || challenge[1] != 'V' || challenge[2] != (byte)0xb0) continue;
+            byte[] echo = Arrays.copyOfRange(challenge, 3, 27);
+            boolean known = false;
+            for (byte[] probe : probes) if (Arrays.equals(probe, echo)) known = true;
+            if (!known) continue;
+            mac.update(challenge, 0, 43);
+            if (!MessageDigest.isEqual(mac.doFinal(), Arrays.copyOfRange(challenge, 43, 75))) continue;
+            byte[] confirm = Arrays.copyOf(challenge, 75);
+            confirm[2] = 0x31;
+            mac.update(confirm, 0, 43);
+            mac.doFinal(confirm, 43);
+            send(link, confirm);
+            return confirm;
+        }
+        return null;
+    }
+
+    private void stream(DatagramSocket link, DatagramPacket packet, byte[] confirm, VideoDatagrams video)
+            throws IOException {
+        long sent = millis(), retry = sent + RETRY_MS, deadline = sent + 6000;
+        long nextKey = sent;
+        Config active = null;
+        listener.ready();
+        while (!closed && millis() < deadline) {
+            long now = millis();
+            if (requested == null && now >= retry && now - sent < 2000) {
+                send(link, confirm);
+                retry = now + RETRY_MS;
+            }
+            int size = receive(link, packet);
+            now = millis();
+            Config latest = requested;
+            if (closed || now >= deadline) return;
+            if (latest == null) continue;
+            if (active != latest) {
+                if (active == null) {
+                    link.setSoTimeout(15);
+                    deadline = now + 4000;
+                }
+                video.configure(latest.generation, latest.codec);
+                active = latest;
+                nextKey = Math.max(nextKey, now + 300);
+            }
+            if (size > 0 && size <= MAX_PACKET) video.accept(packet.getData(), size, now);
+            // A repair can release several dependent frames. An idle tick can
+            // also expire a missing reference. Only this thread owns video.
+            while (!closed && active == requested) {
+                byte[] frame = video.poll(now);
+                received = video.receivedFrames();
+                lost = video.lostFrames();
+                if (frame == null || closed || active != requested) break;
+                deadline = now + 4000;
+                listener.video(frame, active.generation);
+            }
+            if (!closed && active == requested && now >= nextKey && video.needsKeyframe()) {
+                nextKey = now + 500;
+                listener.requestKey();
+            }
+        }
+    }
+
+    private void run() {
+        try (DatagramSocket link = new DatagramSocket()) {
+            synchronized (this) {
+                if (closed) return;
+                socket = link;
+            }
+            link.setBroadcast(false);
+            link.setReceiveBufferSize(2 * 1024 * 1024);
+            link.connect(destination);
+            DatagramPacket packet = new DatagramPacket(new byte[MAX_PACKET + 1], MAX_PACKET + 1);
+            byte[] confirm = handshake(link, packet);
+            if (confirm == null || closed) return;
+            VideoDatagrams video = new VideoDatagrams(key);
+            try {
+                clearSecrets();
+                if (!closed) stream(link, packet, confirm, video);
+            } finally {
+                video.close();
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException failure) {
+            // The authenticated WSS owner handles fallback. Do not log session material.
+        } finally {
+            clearSecrets();
+            boolean notify;
+            synchronized (this) {
+                socket = null;
+                notify = !closed;
+                closed = true;
+            }
+            if (notify) listener.failed();
+        }
+    }
+
+    private void clearSecrets() {
+        Arrays.fill(key, (byte)0);
+        Arrays.fill(proof, (byte)0);
+    }
+
+    @Override public void close() {
+        DatagramSocket current;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            current = socket;
+            if (!started) clearSecrets();
+        }
+        if (current != null) current.close(); // unblocks receive, never joins the worker
+    }
+}

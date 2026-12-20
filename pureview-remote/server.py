@@ -32,7 +32,9 @@ from monitors import detect_gpu_info, list_monitors
 from mp4_parser import MediaSample, StreamInitInfo
 from network_info import NetworkInfo, get_network_info, qr_to_svg
 from tls_cert import create_ssl_context, ensure_tls_cert, get_cert_spki_pin
-from udp_server import PureViewUdpServer
+from mobile_video import MobileVideo
+from udp_proto import CODEC_H264, CODEC_HEVC
+from udp_server import PureViewUdpServer, _UdpPacer
 
 log = logging.getLogger("pureview.server")
 
@@ -112,6 +114,9 @@ class ClientSession:
     window_sent: int = 0
     window_drops: int = 0
     sending_video: bool = False
+    mobile: MobileVideo | None = field(default=None, repr=False)
+    mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    last_init: StreamInitInfo | None = field(default=None, repr=False)
     connected_at: float = field(default_factory=time.monotonic)
 
 
@@ -385,15 +390,16 @@ class PureViewServer:
     async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
             if not self._stopping and self._has_any_client():
+                needs_mp4 = any(s.mobile is None for s in self.clients.values())
                 if not self.video.is_running:
                     # Native viewers use individual access units. A browser may
                     # require MSE init + fragment boxes for this same stream.
-                    self.video.native_only = not self.clients
+                    self.video.native_only = not needs_mp4
                     # A native viewer's cursor preference only applies to this stream.
                     if single_cursor:
                         self.video.config.draw_mouse = False
                     await self.video.start()
-                elif self.clients and self.video.native_only:
+                elif needs_mp4 and self.video.native_only:
                     # Keep the compatible container until idle. A browser
                     # leaving or a second one joining must not trigger a restart.
                     self.video.native_only = False
@@ -401,7 +407,7 @@ class PureViewServer:
                         await self.video.restart(self.video.config)
                 if self.config.audio.enabled and not self.audio.is_running:
                     await self.audio.start()
-                if self.clients and (self._abr_task is None or self._abr_task.done()):
+                if needs_mp4 and (self._abr_task is None or self._abr_task.done()):
                     self._abr_clean_ticks = 0
                     self._abr_task = asyncio.create_task(self._abr_loop(), name="auto-abr")
 
@@ -424,11 +430,19 @@ class PureViewServer:
                 self._abr_last_change = 0.0
                 await self.audio.stop()
 
-    async def apply_video_settings(self, updates: dict, *, persist: bool = True) -> VideoConfig:
+    async def apply_video_settings(self, updates: dict, *, persist: bool = True,
+                                   mobile_auto: ClientSession | None = None) -> VideoConfig:
         """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
         async with self._pipeline_lock:
             if self._stopping:
                 return self.video.config
+            if mobile_auto is not None:
+                if (self.clients.get(mobile_auto.ws) is not mobile_auto or not mobile_auto.mobile
+                        or not mobile_auto.mobile.ready or len(self.clients) + self.udp.client_count != 1
+                        or not self.video.hot_bitrate):
+                    return self.video.config
+                persist = False
+                updates = {"bitrate_mbps": updates.get("bitrate_mbps")}
             if (not persist or "hdr_mode" in updates) and not self._has_any_client():
                 # A delayed congestion report must not affect the next session.
                 return self.video.config
@@ -526,6 +540,8 @@ class PureViewServer:
                 total_drops = 0
                 max_rtt = 0.0
                 for sess in list(self.clients.values()):
+                    if sess.mobile is not None:
+                        continue
                     total_sent += sess.window_sent
                     total_drops += sess.window_drops
                     sess.window_sent = 0
@@ -596,6 +612,88 @@ class PureViewServer:
             except Exception:
                 pass
 
+    def _viewer_status(self) -> dict:
+        return {"viewer_count": len(self.clients) + self.udp.client_count,
+                "hot_bitrate": self.video.hot_bitrate}
+
+    def _can_offer_mobile(self, sess: ClientSession, auth: dict) -> bool:
+        return (auth.get("mobile_video") == 1 and sess.mode == "webcodecs"
+                and self.config.use_tls and self.udp._raw_sock is not None
+                and self.udp.port == self.config.port + 1
+                and self.video.config.codec in ("hevc", "h264")
+                and sess.ws.transport.get_extra_info("ssl_object") is not None)
+
+    @staticmethod
+    def _close_mobile(sess: ClientSession) -> None:
+        if sess.mobile_timer:
+            sess.mobile_timer.cancel()
+            sess.mobile_timer = None
+        if sess.mobile is not None:
+            sess.mobile.close()
+            sess.mobile = None
+            sess.last_init = None
+
+    async def _fallback_mobile(self, sess: ClientSession, path: MobileVideo) -> None:
+        if self._stopping or self.clients.get(sess.ws) is not sess or sess.mobile is not path:
+            return
+        self._close_mobile(sess)
+        sess.needs_keyframe = True
+        await self._send_json(sess.ws, {"type": "mobile_wss"})
+        await self._ensure_pipelines_started()
+        if self.video.init_info is not None:
+            await self._send_stream(sess, self.video.init_info)
+
+    def _mobile_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self._stopping:
+            return
+        for sess in self.clients.values():
+            path = sess.mobile
+            if not path or path.id != data[3:11] or path.ready:
+                continue
+            reply = path.handle(data, addr, time.monotonic())
+            if reply:
+                self.udp._send(addr, reply)
+            if path.ready:
+                if sess.mobile_timer:
+                    sess.mobile_timer.cancel()
+                    sess.mobile_timer = None
+                try:
+                    path.start(self.udp._raw_sock)
+                except Exception:
+                    asyncio.create_task(self._fallback_mobile(sess, path))
+                    return
+                if self.video.init_info is not None:
+                    asyncio.create_task(self._send_stream(sess, self.video.init_info))
+            return
+
+    async def _send_stream(self, sess: ClientSession, info: StreamInitInfo) -> None:
+        if (self._stopping or self.clients.get(sess.ws) is not sess or sess.last_init is info
+                or self.video.init_info is not None and self.video.init_info is not info):
+            return
+        path = sess.mobile
+        if path is not None:
+            if not path.ready:
+                return
+            codec = self.udp._codec_id
+            if codec not in (CODEC_H264, CODEC_HEVC):
+                # Avoid awaiting a pipeline restart inside its init callback.
+                asyncio.create_task(self._fallback_mobile(sess, path))
+                return
+            msg = {"type": "mobile_init", "generation": self.udp._stream_gen, "codec_id": codec,
+                   "stream": {"codec": "hvc1" if codec == CODEC_HEVC else "avc1",
+                              "width": info.width, "height": info.height,
+                              "annex_b": True, "description_b64": ""}}
+        elif info.init_segment:
+            msg = {"type": "video_init", "stream": info.to_meta_dict()}
+        else:
+            return
+        sess.last_init = info
+        sess.needs_keyframe = True
+        await self._send_json(sess.ws, {**msg, "video_config": asdict(self.video.config),
+                                        "runtime": {**self._last_runtime_meta, **self._viewer_status()}})
+        if path is not None and sess.mobile is path:
+            self.video.request_idr()
+
     async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
         self._last_runtime_meta = runtime_meta
         if runtime_meta.get("hdr_fallback"):
@@ -603,17 +701,8 @@ class PureViewServer:
             self.udp.notify_video_settings(update)
             await self._broadcast_json(update)
         self.udp.on_video_init(info, runtime_meta)
-        if not info.init_segment:
-            # A new web client may still be waiting for the pipeline lock.
-            return
-        msg = {
-            "type": "video_init",
-            "stream": info.to_meta_dict(),
-            "runtime": runtime_meta,
-        }
-        for sess in self.clients.values():
-            sess.needs_keyframe = True
-        await self._broadcast_json(msg)
+        for sess in list(self.clients.values()):
+            await self._send_stream(sess, info)
 
     async def _on_video_error(self, message: str) -> None:
         await self._broadcast_json({"type": "notice", "level": "warn", "message": message})
@@ -621,6 +710,21 @@ class PureViewServer:
     async def _on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
         if self.udp.client_count > 0:
             await self.udp.on_video_frame(sample, capture_ts_ms)
+        elem = None
+        for sess in self.clients.values():
+            path = sess.mobile
+            if not path or not path.ready or sess.last_init is None or sess.last_init is not self.video.init_info:
+                continue
+            try:
+                if elem is None:
+                    elem = self.udp.video_payload(sample)
+                path.send(elem, sample.is_keyframe, self.udp._codec_id, self.udp._stream_gen,
+                          capture_ts_ms, sample.timestamp_us, self.video.config.fps)
+                if not path.ready:
+                    asyncio.create_task(self._fallback_mobile(sess, path))
+            except Exception:
+                path.close()
+                asyncio.create_task(self._fallback_mobile(sess, path))
         if not self.clients or not sample.raw_fragment:
             return
 
@@ -634,6 +738,8 @@ class PureViewServer:
         if any(session.sending_video for session in self.clients.values()):
             await asyncio.sleep(0)
         for ws, sess in list(self.clients.items()):
+            if sess.mobile is not None:
+                continue
             # Check socket backpressure (tight 192KB ceiling prevents multi-second TCP bufferbloat!)
             buf_size = 0
             try:
@@ -840,6 +946,8 @@ class PureViewServer:
         mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
         audio_en = bool(auth.get("audio", True))
         sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en)
+        if self._can_offer_mobile(sess, auth):
+            sess.mobile = MobileVideo(_UdpPacer())
         self.clients[ws] = sess
         self._sessions_by_id[sess.session_id] = sess
         log.info("Client connected from %s (%s, mode=%s, total=%d)", client_name, ip, mode, len(self.clients))
@@ -848,15 +956,16 @@ class PureViewServer:
 
         try:
             await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **state})
-            await self._ensure_pipelines_started()
+            if sess.mobile is not None:
+                path = sess.mobile
+                sess.mobile_timer = asyncio.get_running_loop().call_later(
+                    4, lambda: asyncio.create_task(self._fallback_mobile(sess, path)))
+                await self._send_json(ws, path.offer)
+            await self._ensure_pipelines_started(single_cursor=sess.mobile is not None)
 
             # Send current init info immediately if encoder was already running
-            if self.video.init_info is not None and self.video.init_info.init_segment:
-                await self._send_json(ws, {
-                    "type": "video_init",
-                    "stream": self.video.init_info.to_meta_dict(),
-                    "runtime": self._last_runtime_meta,
-                })
+            if self.video.init_info is not None:
+                await self._send_stream(sess, self.video.init_info)
             await self._send_json(ws, {"type": "audio_meta", "audio": self.audio.meta})
 
             async for msg in ws:
@@ -870,6 +979,7 @@ class PureViewServer:
             log.debug("Client session ended (%s): %s", ip, exc)
         finally:
             self.clients.pop(ws, None)
+            self._close_mobile(sess)
             self._sessions_by_id.pop(sess.session_id, None)
             if sess.ctrl_ws is not None:
                 try:
@@ -963,7 +1073,10 @@ class PureViewServer:
                 "dropped": sess.dropped_frames,
                 "in_flight": max(0, sess.last_sent_seq - sess.last_acked_seq),
                 "cur_mbps": self.video.config.bitrate_mbps,
+                "runtime": self._viewer_status(),
             })
+        elif mtype == "mobile_fallback" and reply_ws is sess.ws and sess.mobile is not None:
+            await self._fallback_mobile(sess, sess.mobile)
         elif mtype == "key":
             code = str(msg.get("code", ""))
             down = bool(msg.get("down", False))
@@ -985,7 +1098,10 @@ class PureViewServer:
             sess.audio_enabled = bool(msg.get("enabled", True))
         elif mtype == "set_video":
             try:
-                await self.apply_video_settings(msg, persist=msg.get("persist") is not False)
+                if msg.get("mobile_auto") is True:
+                    await self.apply_video_settings(msg, persist=False, mobile_auto=sess)
+                else:
+                    await self.apply_video_settings(msg, persist=msg.get("persist") is not False)
             except (TypeError, ValueError, OverflowError, OSError):
                 log.exception("Unable to apply WebSocket video settings")
                 await self._send_json(out_ws, {"type": "notice", "level": "warn", "message": "画质配置未能保存，请检查参数和文件权限"})
@@ -1007,6 +1123,9 @@ class PureViewServer:
             await self._send_json(sess.ws, {"type": "notice", "level": "info", "message": message})
         elif mtype == "request_keyframe":
             sess.needs_keyframe = True
+            if sess.mobile is not None:
+                self.video.request_idr()
+                return
             # Fast IDR restart if requested explicitly after decoder reset
             if msg.get("force_restart"):
                 async with self._pipeline_lock:
@@ -1091,6 +1210,8 @@ class PureViewServer:
         if self._lan_responder is not None:
             self._lan_responder.stop()
             self._lan_responder = None
+        for sess in self.clients.values():
+            self._close_mobile(sess)
         await self.udp.stop()
         for ws in list(self.clients.keys()):
             try:

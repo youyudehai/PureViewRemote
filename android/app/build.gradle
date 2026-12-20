@@ -13,8 +13,8 @@ android {
         applicationId 'io.pureview.remote'
         minSdk 26
         targetSdk 35
-        versionCode 10900
-        versionName '1.9'
+        versionCode 20000
+        versionName '2.0'
         manifestPlaceholders = [appAuthRedirectScheme: 'msauth', redirectPath: '/' + callbackHash]
         resValue 'string', 'login_signature', callbackHash
         ndk { abiFilters 'arm64-v8a' }

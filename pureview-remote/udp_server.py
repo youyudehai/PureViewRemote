@@ -444,6 +444,13 @@ class PureViewUdpServer:
             meta = self._stream_metadata(video.init_info, self.parent._last_runtime_meta)
             self._send_json(addr, S_VIDEO_CONFIG, meta)
 
+    def video_payload(self, sample: MediaSample) -> bytes:
+        """Use the same in-band parameter sets for desktop and mobile decoders."""
+        if not sample.annex_b and self._codec_id in (CODEC_H264, CODEC_HEVC):
+            prefix = self._annexb_headers if sample.is_keyframe else b""
+            return mp4_sample_to_annexb(sample.sample_data, self._nal_len_size, header_prefix=prefix)
+        return sample.sample_data
+
     async def on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
         if not self.clients or self._transport is None:
             return
@@ -452,12 +459,7 @@ class PureViewUdpServer:
         if not targets:
             return
 
-        # Convert length-prefixed AVC/HEVC from either muxer to Annex-B. AV1 uses raw OBU.
-        if not sample.annex_b and self._codec_id in (CODEC_H264, CODEC_HEVC):
-            prefix = self._annexb_headers if sample.is_keyframe else b""
-            elem = mp4_sample_to_annexb(sample.sample_data, self._nal_len_size, header_prefix=prefix)
-        else:
-            elem = sample.sample_data
+        elem = self.video_payload(sample)
 
         fid = (self._frame_id + 1) & 0xFFFFFFFF
         chunks = pack_video_chunks(
@@ -537,6 +539,12 @@ class PureViewUdpServer:
         if len(data) < 3 or data[:2] != MAGIC:
             return
         ptype = data[2]
+        if ptype in (0x30, 0x31):
+            # This exchange proves a video return path only. Never add it to
+            # the desktop client table, which is also allowed to send input.
+            if len(data) in (59, 75):
+                self.parent._mobile_datagram(data, addr)
+            return
         body = data[3:]
 
         if ptype in (session_path.PROBE, session_path.COMMIT):

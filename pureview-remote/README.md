@@ -1,10 +1,10 @@
-# PureView Remote · Windows v1.9.1
+# PureView Remote · Windows v2.0
 
-[下载 Windows x64 EXE · v1.9.1](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [Windows v1.9.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9.1)
+[下载 Windows x64 EXE · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.0/PureViewRemote.apk) · [Windows v2.0 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.0)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
-v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，先查看[启动权限与系统提示](#启动权限与系统提示)。
+v2.0 为[安卓控制端](../android/README.md)增加加密 UDP 视频。手机和被控电脑都应更新到 v2.0。Windows 与安卓控制端均可在电脑保持 HDR 开启时手动转换为 SDR，并在符合条件时使用[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
 
 ## 升级前检查
 
@@ -18,7 +18,7 @@ v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动�
 1. 在两台 Windows x64 电脑上分别打开 `PureViewRemote.exe`。EXE 包含 EasyTier、FFmpeg、SDL2 和 Python 运行环境，无需单独安装。硬件加速需要兼容的显卡和驱动。
 2. 两端默认都会启动被控服务。仅用来控制其他电脑的一端可以点击「暂停服务」。请通过私密渠道传递凭据。
 3. 在控制端右侧输入设备码，或在主页的「同步设备」「最近连接」中选择电脑。用授权码或连接密码验证。[安卓控制端](../android/README.md) 自带跨网组网，浏览器扫码限可信局域网。
-4. **仅在可信局域网或加密的 EasyTier 通道内使用。** 原生 UDP 直连本身不提供 TLS，请勿将控制端口直接映射到公网。
+4. **仅在可信局域网或加密的 EasyTier 通道内使用。** Windows 控制端的原生 UDP 直连本身不提供 TLS，请勿将控制端口直接映射到公网。
 
 | 快捷键 | 功能 |
 | --- | --- |
@@ -26,6 +26,14 @@ v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动�
 | F11 或 Alt+Enter | 切换全屏 |
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
+
+### 从安卓手机连接
+
+1. 电脑端从系统托盘退出旧程序，更新并启动 v2.0，确认被控服务已开启。手机安装同版本签名 APK。需要跨网时，在电脑上选择 **扫码 → 手机流量 · 内置组网**，用手机的 **扫码配对** 扫描，再按提示验证。建议在电脑旁关闭手机 Wi-Fi 测试一次。
+2. 电脑使用 HTTPS，视频编码选 H.264 或 HEVC。安卓的身份验证和控制始终使用加密 WebSocket（WSS）。视频可另行协商 UDP，端口为电脑 HTTPS 端口加一，默认 TCP 8443、UDP 8444。电脑和手机先验证双方都能收发数据，再通过确认的地址发送加密视频。无需把这些端口开放到公网。
+3. 在手机上点标题栏或 **详情**，核对视频走 UDP 还是 WSS。UDP 无法建立或长时间收不到有效视频时，会尝试回到 WSS。旧版手机、旧版电脑或 AV1 编码会使用兼容路径，实际能否播放取决于手机解码能力。若一直没有画面，先尝试 **画质 → 兼容**。
+
+手机可在 **画质 → 智能** 中手动启用动态调节。仅在手机是唯一观看者、视频已走 UDP 且被控端支持动态调码率时，智能档才自动调整码率。调整不会改变 Windows 显示模式。手机上的 **缩放** 只影响手机本地视图。[安卓画质档位、读数和实测步骤](../android/README.md#画面流畅度与恢复)
 
 ### 启动权限与系统提示
 
@@ -37,7 +45,7 @@ v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动�
 2. 如果从快捷方式启动，右键该快捷方式，打开 **属性 → 快捷方式 → 高级**，检查并按需取消「用管理员身份运行」。
 3. 在系统托盘右键 PureView，选择「退出」，再正常双击 EXE，返回「权限检查」核对结果。主窗口的 × 只会收起到托盘。受组织策略管理的电脑请联系管理员。
 
-**遇到 Windows 防火墙提示是否允许网络访问时**，核对程序路径和网络类型，再按实际需要选择。单文件版每次启动的临时解包路径可能变化。v1.9.1 在普通权限下尝试将内置 EasyTier 放在当前用户的 `%LOCALAPPDATA%\PureViewRemote\runtime\easytier\<组件摘要>`，校验通过后复用同一路径，减少因路径变化产生的重复提示。
+**遇到 Windows 防火墙提示是否允许网络访问时**，核对程序路径和网络类型，再按实际需要选择。单文件版每次启动的临时解包路径可能变化。程序在普通权限下尝试将内置 EasyTier 放在当前用户的 `%LOCALAPPDATA%\PureViewRemote\runtime\easytier\<组件摘要>`，校验通过后复用同一路径，减少因路径变化产生的重复提示。
 
 组件内容改变时会使用新的摘要目录。以管理员身份启动、无法确认权限、目录或文件校验不通过时，程序改用本次解包到临时目录的内置组件。首次启动、组件更新或系统策略变化时仍可能出现确认提示。程序不会自动批准系统提示，也不会关闭 UAC 或防火墙。若不认识提示中的文件，请先取消并核实来源。
 
@@ -92,9 +100,9 @@ v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动�
 
 ### HDR 画面发白或过曝
 
-1. 两台电脑都升级至 v1.9.1 后，被控端可以保持 Windows HDR 开启。开始采集或切换显示器时，程序检测 HDR 并提示。画面正常可选「暂不开启」。画面过曝时点击提示中的 **开启 HDR → SDR**，或按 **F8 → 开启 HDR → SDR**，无需再点「应用设置」。
+1. 被控端可以保持 Windows HDR 开启。开始采集或切换显示器时，程序检测 HDR 并提示。画面正常可选「暂不开启」。画面过曝时点击提示中的 **开启 HDR → SDR**，或按 **F8 → 开启 HDR → SDR**，无需再点「应用设置」。
 2. 点击开启后，兼容的 NVIDIA 显卡可用 D3D11 采集 FP16 scRGB 画面，按被控屏幕的 SDR 参考白映射高光，再将 NV12 视频交给 NVENC 编码。传给控制端的是 SDR 视频，控制端无需 HDR 屏幕。显示「未转换」时，程序尚未启用这项校色。
-3. 在 Windows 远控窗口观察标题栏，按 **F8** 查看转换状态。网页可在「画质设置」查看实际转换结果。若显卡或驱动无法使用原生路径，程序会尝试原有的 GPU 校色和 FFmpeg 编码。
+3. 在 Windows 远控窗口观察标题栏，按 **F8** 查看转换状态。网页可在「画质设置」查看实际转换结果。安卓请点 **HDR 转换 → 转为 SDR**，再点 **详情** 确认出现「HDR→SDR」。若显卡或驱动无法使用原生路径，程序会尝试原有的 GPU 校色和 FFmpeg 编码。
 
 | Windows 远控标题或 F8 状态 | 当前路径 |
 | --- | --- |
@@ -169,15 +177,15 @@ P95 表示近 10 秒内至少 95% 的样本不超过这个值。各阶段独立�
 
 ### 确认动态调码率是否可用
 
-1. 两端都更新至 v1.9.1。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。只有 Windows 原生 UDP 控制端观看时才尝试新模式。
-2. 被控端为 4K 屏幕时，建议先选 **被控端原画、HEVC、4:2:0、60 FPS**。按 F8 核对「色彩锐度 → 4:2:0 游戏推荐」，鼠标光标选单光标，避免把鼠标合成进视频。也可改用 H.264。需要校色时按上面的 [HDR 转换说明](#hdr-画面发白或过曝) 操作。
-3. 应用后再次按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
+1. 两端都更新至 v2.0。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。先断开其他观看端，再仅用 Windows 原生控制端或安卓 v2.0 控制端连接。用手机时，请确认详情里视频通道为 UDP。
+2. 被控端为 4K 屏幕时，Windows 控制端建议先选 **被控端原画、HEVC、4:2:0、60 FPS**。按 F8 核对「色彩锐度 → 4:2:0 游戏推荐」，鼠标光标选单光标，避免把鼠标合成进视频。安卓端保持「直接触控」，触控板需要把鼠标合成进画面，会影响原生编码。也可改用 H.264。需要校色时按上面的 [HDR 转换说明](#hdr-画面发白或过曝) 操作。
+3. 应用后，安卓端点 **详情** 查看是否显示「原生 NVENC」。Windows 控制端按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
 
-显示「暂不可用」时仍可正常连接。CPU 兼容转换、4:4:4、AV1、部分双显卡笔记本、显卡或驱动不兼容时会使用 FFmpeg。网页或安卓端加入时也可能切换到 FFmpeg，共享同一视频流。想重新尝试原生模式，先断开所有观看端，再用 Windows 控制端单独连接。
+显示「暂不可用」时仍可正常连接。CPU 兼容转换、4:4:4、AV1、部分双显卡笔记本、显卡或驱动不兼容时会使用 FFmpeg。网页端或通过 WSS 观看视频的手机加入时也可能切换到 FFmpeg，共享同一视频流。想重新尝试原生模式，先断开所有观看端，再单独连接。
 
 FFmpeg 使用 DDAGrab、GDI 或测试源 `testsrc` 时，如果只改码率，会尝试让原进程继续输出，同时启动第二路编码，待新关键帧通过检查后再切换。两路短暂并行会增加负载，资源不足或验证失败时回到常规重启。FFmpeg 的 HDR 转换路径不启动第二路预热。仅切换声音或重复应用相同参数不会重启视频编码器。
 
-**动态调码率表示编码器具备这项能力。** 手动改动码率、编码格式或画质预设后，本次连接优先沿用手动设置。想观察中继自动调节，可重新连接，保持画质设置不动。切换到 P2P 后，控制端会尝试撤销自动限速。最后一台设备断开后，被控端恢复保存的偏好。当前没有双机 4K 实测或与其他产品的同条件对比结果，画质和流畅度仍取决于硬件及线路。
+**动态调码率表示编码器具备这项能力。** 使用 Windows 控制端时，手动改动码率、编码格式或画质预设后，本次连接优先沿用手动设置。想观察中继自动调节，可重新连接，保持画质设置不动。切换到 P2P 后，控制端会尝试撤销自动限速。最后一台设备断开后，被控端恢复保存的偏好。当前没有双机 4K 实测或与其他产品的同条件对比结果，画质和流畅度仍取决于硬件及线路。
 
 ## 从源码生成 EXE
 
@@ -201,11 +209,13 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
 ```
 
-安装构建依赖并完成上述组件自检后，可单独检查 v1.9.1 的 NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
+安装构建依赖并完成上述组件自检后，可单独检查 v2.0 的安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
+.\.venv\Scripts\python.exe -m unittest tests.test_mobile_video tests.test_mobile_bridge tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
 ```
+
+安卓视频模块的离线测试使用模拟会话和发送队列，验证授权、握手、地址绑定、重放拒绝、丢片纠错、加密帧重组、关键帧等待、WSS 回退和智能调码条件。真实手机的网络、硬解和触控表现需要另行实测。
 
 运行 `python -m tests.bench_bitrate` 可用 3840×2160 合成画面在 10 和 12 Mbps 间切换，观察 FFmpeg 改码率时的新旧流交接间隔和最长解码间隔。该测试使用 CPU 编解码，不经过实际桌面采集、网络或显示器，不能据此估算双机操作延迟。
 

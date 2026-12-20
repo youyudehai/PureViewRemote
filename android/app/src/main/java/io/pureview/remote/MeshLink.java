@@ -3,6 +3,8 @@ package io.pureview.remote;
 import android.content.Context;
 import java.io.File;
 import java.io.IOException;
+import java.net.BindException;
+import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -22,6 +24,7 @@ import okhttp3.OkHttpClient;
 /** One foreground connection. No TUN, system routes, remote listeners or RPC portal. */
 public final class MeshLink implements AutoCloseable {
     private static final String PEERS = "udp://183.230.36.171:11010,tcp://183.230.36.171:11010";
+    private static final String LOCAL = "127.0.0.1";
     private static final String STUN = "stun.chat.bilibili.com:3478,stun.hitv.com:3478,"
             + "stun.miwifi.com:3478,stun.douyucdn.cn:18000";
     private final Pairing target;
@@ -90,8 +93,19 @@ public final class MeshLink implements AutoCloseable {
         env.put("ET_PEERS", PEERS);
         env.put("ET_STUN_SERVERS", STUN);
         env.put("ET_IPV4", "10.126.126." + (2 + new SecureRandom().nextInt(253)) + "/24");
-        env.put("ET_PORT_FORWARD", "tcp://127.0.0.1:" + port + "/" + target.host + ":" + target.port);
+        // EasyTier 2.6.4 accepts a comma-delimited list. Keep the WSS route
+        // alive while probing and playing video on the adjacent PC UDP port.
+        String path = LOCAL + ":" + port + "/" + target.host + ":";
+        String routes = "tcp://" + path + target.port;
+        if (target.port < 65535) routes += ",udp://" + path + (target.port + 1);
+        env.put("ET_PORT_FORWARD", routes);
         return builder;
+    }
+
+    static int reserve(ServerSocket tcp, DatagramSocket udp) throws IOException {
+        tcp.bind(new InetSocketAddress(LOCAL, 0));
+        if (udp != null) udp.bind(tcp.getLocalSocketAddress());
+        return tcp.getLocalPort();
     }
 
     /** Run on a worker. A listening loopback socket alone is not evidence that the PC is reachable. */
@@ -106,11 +120,20 @@ public final class MeshLink implements AutoCloseable {
             int port;
             ProcessBuilder builder;
             OkHttpClient client;
-            try (ServerSocket reservation = new ServerSocket()) {
-                reservation.bind(new InetSocketAddress("127.0.0.1", 0));
-                port = reservation.getLocalPort();
-                builder = command(mode, secret, port);
-                client = RemoteSession.client(target, port);
+            // The OS allocates independent TCP and UDP port spaces. If the
+            // chosen TCP number is busy on UDP, retry before deriving secrets.
+            // Keep both sockets until the native forwarder is ready to launch.
+            for (int attempt = 0; ; attempt++) {
+                checkCancelled();
+                try (ServerSocket tcp = new ServerSocket();
+                     DatagramSocket udp = target.port < 65535 ? new DatagramSocket(null) : null) {
+                    port = reserve(tcp, udp);
+                    builder = command(mode, secret, port);
+                    client = RemoteSession.client(target, port);
+                    break;
+                } catch (BindException busy) {
+                    if (attempt >= 7) throw busy;
+                }
             }
             checkCancelled();
             Process child;

@@ -15,6 +15,7 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.function.Consumer;
 
 /** A single surface-bound decoder. Codec lifecycle and input/output events run only on the worker. */
 public final class VideoPlayer implements AutoCloseable {
@@ -32,6 +33,7 @@ public final class VideoPlayer implements AutoCloseable {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final HandlerThread thread = new HandlerThread("PureView-Video");
     private final Handler worker;
+    private final DecoderSupport capabilities = new DecoderSupport();
     private final Object gate = new Object();
     private volatile Stream current;
     private boolean closed, pumpPosted;
@@ -45,7 +47,10 @@ public final class VideoPlayer implements AutoCloseable {
 
     private static final class Stream {
         final int width, height;
+        final int generation;
+        final boolean annexB;
         final String codec, description;
+        volatile String decoderLabel = "等待解码";
         final VideoFormat.Frames frames = new VideoFormat.Frames();
         final VideoTimeline timing = new VideoTimeline();
         long lastPacketMs = Long.MIN_VALUE, receivingSince;
@@ -56,6 +61,13 @@ public final class VideoPlayer implements AutoCloseable {
             height = meta.optInt("height");
             codec = meta.optString("codec");
             description = meta.optString("description_b64");
+            generation = meta.optInt("stream_gen", -1);
+            annexB = meta.optBoolean("annex_b", false);
+        }
+
+        boolean sameAs(Stream other) {
+            return width == other.width && height == other.height && generation == other.generation
+                    && annexB == other.annexB && codec.equals(other.codec) && description.equals(other.description);
         }
     }
 
@@ -78,10 +90,26 @@ public final class VideoPlayer implements AutoCloseable {
         pump();
     };
 
-    public void configure(JSONObject stream) {
+    void choose(MobileQuality.Mode mode, int w, int h, String codec, int rate, Consumer<MobileQuality> done) {
+        worker.post(() -> {
+            MobileQuality plan = MobileQuality.select(mode, w, h, codec, rate, capabilities);
+            main.post(() -> done.accept(plan));
+        });
+    }
+
+    String decoderLabel() {
+        Stream s = current;
+        return s == null ? "等待解码" : s.decoderLabel;
+    }
+
+    public void configure(JSONObject stream) { configure(stream, false); }
+
+    void configure(JSONObject stream, boolean retry) {
+        Stream next = new Stream(stream);
         synchronized (gate) {
             if (closed) return;
-            current = new Stream(stream);
+            if (!retry && current != null && !current.failed && current.sameAs(next)) return;
+            current = next;
             worker.removeCallbacks(restart);
             worker.post(restart);
         }
@@ -162,17 +190,25 @@ public final class VideoPlayer implements AutoCloseable {
             return;
         }
         try {
-            format = VideoFormat.parse(s.codec, Base64.decode(s.description, Base64.DEFAULT));
+            format = VideoFormat.parse(s.codec, Base64.decode(s.description, Base64.DEFAULT), s.annexB);
             if (current != s || !surface.isValid()) return;
             MediaFormat spec = MediaFormat.createVideoFormat(format.mime, s.width, s.height);
             if (format.csd0.length != 0) spec.setByteBuffer("csd-0", ByteBuffer.wrap(format.csd0));
             if (format.csd1 != null) spec.setByteBuffer("csd-1", ByteBuffer.wrap(format.csd1));
             spec.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,
                     Math.max(524_288, Math.min(4_194_304, s.width * s.height / 2)));
-            decoder = MediaCodec.createDecoderByType(format.mime);
+            String preferred = capabilities.find(format.mime, s.width, s.height, 60);
+            if (preferred == null) preferred = capabilities.find(format.mime, s.width, s.height, 0);
+            if (preferred != null) {
+                try { decoder = MediaCodec.createByCodecName(preferred); }
+                catch (IOException | RuntimeException unavailable) { /* Fall back to system selection. */ }
+            }
+            if (decoder == null) decoder = MediaCodec.createDecoderByType(format.mime);
+            s.decoderLabel = DecoderSupport.label(decoder.getCodecInfo());
             if (Build.VERSION.SDK_INT >= 30 && decoder.getCodecInfo().getCapabilitiesForType(format.mime)
                     .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
                 spec.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                s.decoderLabel += " · 低延迟";
             }
             decoder.setCallback(events, worker);
             decoder.configure(spec, surface, null, 0);

@@ -1,7 +1,7 @@
 """Shared product identity for the app, portable package and Windows resources."""
 
 PRODUCT_NAME = "PureView Remote"
-VERSION = "1.9.1"
+VERSION = "2.0"
 
 # The Windows fixed version always contains four unsigned 16-bit components.
 _PARTS = tuple(map(int, VERSION.split(".")))

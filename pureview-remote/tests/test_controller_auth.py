@@ -31,7 +31,7 @@ def challenge(mode="password", nonce=NONCE, device=DEVICE, addr=TARGET):
 
 
 class ControllerAuthTests(unittest.TestCase):
-    def exchange(self, *replies, device=DEVICE, password=None, key=None):
+    def exchange(self, *replies, device=DEVICE, password=None, key=None, first_delay=0.1):
         with (
             patch.object(viewer.socket, "socket"),
             patch.object(viewer, "disable_udp_connreset"),
@@ -39,13 +39,27 @@ class ControllerAuthTests(unittest.TestCase):
         ):
             v = viewer.NativeRemoteViewer(*TARGET, PIN, client_name="测试", controller_key=key,
                                           device_id=device, password=password)
-        v.sock.recvfrom.side_effect = [*replies, OSError()]
         with patch.object(viewer, "time") as clock:
-            clock.monotonic.side_effect = [0.0, *[n / 10 for n in range(len(replies) + 1)]]
+            # Advance with network events, independent of clock read count.
+            responses = iter(enumerate([*replies, OSError()]))
+            def receive(*_):
+                index, reply = next(responses)
+                clock.monotonic.return_value = first_delay + index / 10
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+            clock.monotonic.return_value = 0.0
+            v.sock.recvfrom.side_effect = receive
             clock.perf_counter.return_value = 1.0
             v._rx_loop()
         sent = [call.args[0] for call in v.sock.sendto.call_args_list]
         return v, [json.loads(pkt[3:]) for pkt in sent if pkt[2] == viewer.C_AUTH]
+
+    def test_delayed_challenge_does_not_immediately_duplicate_proof(self):
+        v, sent = self.exchange(challenge(), response(viewer.S_AUTH_OK), password=PASSWORD, first_delay=0.8)
+        self.assertTrue(v.authenticated)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("signature", sent[-1])
 
     def test_normal_pin_offers_device_proof_and_waits_for_approval(self):
         key = access_keys.Ed25519PrivateKey.generate()
@@ -69,7 +83,8 @@ class ControllerAuthTests(unittest.TestCase):
 
     def test_direct_ip_password_uses_challenged_id_once_and_retries_exact_proof(self):
         with patch.object(access_keys, "sign_challenge", wraps=access_keys.sign_challenge) as sign:
-            v, sent = self.exchange(challenge(), challenge(), *[TimeoutError()] * 4,
+            # Five 100 ms timeouts after the last response exceed the 450 ms retry threshold.
+            v, sent = self.exchange(challenge(), challenge(), *[TimeoutError()] * 5,
                                     response(viewer.S_AUTH_OK), password=PASSWORD, device="")
         self.assertTrue(v.authenticated)
         sign.assert_called_once()

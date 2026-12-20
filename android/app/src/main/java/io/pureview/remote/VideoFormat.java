@@ -27,6 +27,16 @@ final class VideoFormat {
         if (!valid) throw new IllegalArgumentException("Invalid video stream");
     }
 
+    static VideoFormat parse(String codec, byte[] config, boolean annexB) {
+        // UDP keyframes already carry in-band parameter sets. Never treat the
+        // start code as an MP4 NAL length, even when the host sent avcC/hvcC too.
+        if (annexB && !codec.startsWith("av01")) {
+            check(config.length <= MAX_DESCRIPTION);
+            return parse(codec, new byte[0]);
+        }
+        return parse(codec, config);
+    }
+
     static VideoFormat parse(String codec, byte[] config) {
         check(config.length <= MAX_DESCRIPTION);
         String tag = codec.contains(".") ? codec.substring(0, codec.indexOf('.')) : codec;

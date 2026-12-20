@@ -51,6 +51,12 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
     private int authenticated, width, closures, notices;
     private byte[] video;
     private String reason;
+    private JSONObject runtime, settings;
+
+    @Override public void onVideoState(JSONObject config, JSONObject info) {
+        settings = config;
+        runtime = info;
+    }
 
     @Override public void onStatus(String text) { notices++; }
     @Override public void onAuthenticated() { authenticated++; }
@@ -122,6 +128,62 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         int afterClose = ws.text.size();
         session.requestKeyFrame();
         assertEquals(afterClose, ws.text.size());
+    }
+
+    @Test public void invalidOfferFallsBackOnceWithoutReauthOrArbitraryUdp() throws Exception {
+        begin("token", target.token);
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("mobile_video"));
+        String invalid = "{\"type\":\"mobile_offer\",\"id\":\"invalid\",\"host\":\"invalid.invalid\"}";
+        ws.receive.onMessage(ws, invalid);
+        assertEquals(1, ws.text.size());
+        ws.receive.onMessage(ws, OK);
+        ws.receive.onMessage(ws, invalid);
+        ws.receive.onMessage(ws, invalid);
+        assertEquals(2, ws.text.size());
+        assertEquals("mobile_fallback", new JSONObject(ws.text.get(1)).getString("type"));
+        ws.receive.onMessage(ws, "{\"type\":\"mobile_wss\"}");
+        ws.receive.onMessage(ws, "{\"type\":\"mobile_init\",\"stream\":{\"width\":4096}}");
+        assertEquals(0, width);
+        assertFalse(session.isUdpVideo());
+        ws.receive.onMessage(ws, STREAM);
+        ws.receive.onMessage(ws, FRAME);
+        assertArrayEquals(FRAME.toByteArray(), video);
+        assertEquals(1, authenticated);
+        assertEquals(0, closures);
+        assertEquals(0, session.lostFrames());
+        assertEquals(0, session.receivedFrames());
+    }
+
+    @Test public void streamAndChangesExposeOnlyVideoState() throws Exception {
+        begin("pin", "123456");
+        ws.receive.onMessage(ws, OK);
+        ws.receive.onMessage(ws, new JSONObject(STREAM).put("runtime",
+                new JSONObject().put("hdr_detected", true).put("viewer_count", 1)).toString());
+        assertEquals(1, runtime.getInt("viewer_count"));
+        assertTrue(runtime.getBoolean("hdr_detected"));
+        assertEquals(0, settings.length());
+        ws.receive.onMessage(ws, "{\"type\":\"config_updated\",\"hot_bitrate\":true,"
+                + "\"video_config\":{\"bitrate_mbps\":24}}");
+        assertEquals(24, settings.getInt("bitrate_mbps"));
+        assertTrue(runtime.getBoolean("hot_bitrate"));
+    }
+
+    @Test public void delayedPongsExposeStallsAndStaleMeasurementsExpire() {
+        RemoteSession.RoundTrips probes = new RemoteSession.RoundTrips();
+        probes.sent(1000);
+        assertTrue(probes.reply(1000, 1008));
+        assertEquals(8, probes.read(1100));
+        probes.sent(2000);
+        probes.sent(3000);
+        assertFalse(probes.reply(3001, 3002));
+        assertTrue(probes.reply(2000, 3450));
+        assertEquals(1450, probes.read(3500));
+        assertFalse(probes.reply(2000, 3550));
+        assertEquals(0, probes.read(6800));
+        for (long t = 7000; t < 22000; t += 1000) probes.sent(t);
+        assertFalse(probes.reply(7000, 22000));
+        assertTrue(probes.reply(21000, 22000));
+        assertFalse(probes.reply(20000, 22050));
     }
 
     @Test public void rejectsEarlyGrantWithoutPasswordChallenge() throws Exception {

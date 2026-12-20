@@ -1,6 +1,8 @@
 package io.pureview.remote;
 
 import static io.pureview.remote.MainActivity.*;
+import static android.os.SystemClock.elapsedRealtime;
+import static io.pureview.remote.MobileQuality.Mode;
 
 import android.app.AlertDialog;
 import android.graphics.SurfaceTexture;
@@ -19,6 +21,8 @@ import android.widget.Toast;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.Locale;
+
 /** One foreground session. Only the video and network workers see encoded frames. */
 final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteSession.Listener,
         VideoPlayer.Listener, TouchController.Listener {
@@ -27,7 +31,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
-    private final TextView title, status, pointer;
+    private final TextView title, status, pointer, zoom, hdr;
+    private final MobileVideoState video = new MobileVideoState();
+    private final MobileBitrate adaptive = new MobileBitrate();
+    private Mode selected = Mode.ORIGINAL;
+    private int qualityTicket, firstWidth, firstHeight;
+    private long receivedAtTick, lostAtTick;
+    private String metrics = "等待画面统计";
+    private boolean zoomMode;
     private final LinearLayout tools;
     private Surface surface;
     private volatile VideoPlayer player;
@@ -52,12 +63,15 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         screen = new TextureView(ui);
         title = ui.label(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"), 13, WHITE, true);
         title.setMaxLines(2);
+        title.setOnClickListener(v -> details());
         status = ui.label("", 16, FADED, false);
         status.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8));
         status.setGravity(Gravity.CENTER);
         status.setBackground(ui.shape(0xe6151e32, 12));
         tools = ui.stack(false);
         pointer = ui.button("直接触控", SURFACE, MINT, this::togglePointer);
+        zoom = ui.button("缩放", PANEL, WHITE, () -> zoom(!zoomMode));
+        hdr = ui.button("HDR", PANEL, MINT, this::hdrSettings);
     }
 
     void open(FrameLayout root, String method, String secret) {
@@ -83,6 +97,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         tool("键盘", this::typeText);
         tool("右键", input::rightClick);
         tool("画质", this::quality);
+        tools.addView(zoom);
+        tool("复位", this::resetZoom);
+        tools.addView(hdr);
+        tool("详情", this::details);
         tool("回车", () -> input.key("Enter"));
         tool("退格", () -> input.key("Backspace"));
         tool("Esc", () -> input.key("Escape"));
@@ -151,13 +169,27 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onStatus(String text) { active(() -> message(text)); }
 
-    @Override public void onInitialVideo(JSONObject config) { initialVideo = config; }
+    @Override public void onInitialVideo(JSONObject config) {
+        initialVideo = config;
+        active(() -> video.update(config, null));
+    }
+
+    @Override public void onVideoState(JSONObject config, JSONObject runtime) {
+        active(() -> {
+            video.update(config, runtime);
+            refreshHdr();
+            if (video.hint()) {
+                Toast.makeText(ui, "检测到电脑开启 HDR。若画面过亮，请点下方 HDR 转为 SDR。", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
 
     private void videoLate() {
         if (ui.active(this)) message("还没有收到可显示的画面。请在「画质」中尝试兼容模式，或检查电脑端的屏幕采集。");
     }
 
     private void waitForVideo(String text) {
+        if (statsStartMs > 0) releaseInput();
         message(text);
         stage.removeCallbacks(statsTick);
         if (videoWidth > 0) title.setText(sourceTitle());
@@ -194,6 +226,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onVideoSize(int w, int h) {
         active(() -> {
+            if (firstWidth == 0) {
+                firstWidth = w;
+                firstHeight = h;
+            }
+            if (w != videoWidth || h != videoHeight) resetZoom();
             videoWidth = w;
             videoHeight = h;
             title.setText(sourceTitle());
@@ -202,19 +239,65 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private String sourceTitle() {
-        return (pc.mesh ? "跨网" : "局域网") + "   ·   " + videoWidth + " × " + videoHeight;
+        return (socket != null && socket.isUdpVideo() ? "UDP" : "WSS")
+                + " · " + videoWidth + "×" + videoHeight;
+    }
+
+    private boolean smartAllowed() {
+        return socket != null && MobileBitrate.eligible(socket.isUdpVideo(),
+                video.runtime.optBoolean("hot_bitrate"), video.runtime.optInt("viewer_count"));
+    }
+
+    private String bitrateState() {
+        if (selected != Mode.SMART) return "手动档";
+        if (!smartAllowed()) return "智能 · 调码暂停（需独享 UDP 热调）";
+        return "智能 · 动态调码中";
+    }
+
+    private void details() {
+        if (socket == null || player == null || !tools.isShown()) return;
+        String codec = video.config.optString("codec", "—").toUpperCase(Locale.ROOT);
+        String info = sourceTitle() + " · " + (pc.mesh ? "跨网" : "局域网") + " · " + codec
+                + "\n" + metrics + "\n" + player.decoderLabel()
+                + "\n\n" + video.hdr(elapsedRealtime())
+                + " · " + (video.runtime.optBoolean("native_nvenc") ? "原生 NVENC" : "普通编码")
+                + "\n" + bitrateState() + " · " + video.config.optInt("bitrate_mbps") + " Mbps"
+                + "\n\nFPS 按手机实际画面更新统计。解码耗时从手机收齐一帧起算，不含网络。"
+                + "\n丢帧率按接收端可见的缺帧估算，WSS 无法统计发送前丢弃的画面。";
+        ui.present(new AlertDialog.Builder(ui).setTitle("画面详情").setMessage(info)
+                .setPositiveButton("关闭", null).create());
     }
 
     // Count texture updates actually consumed by the UI, not network ACKs or codec submissions.
     private void showStats() {
         VideoPlayer current = player;
-        if (!ui.active(this) || current == null) return;
-        long now = android.os.SystemClock.elapsedRealtime();
-        long fps = Math.round(updates * 1000.0 / Math.max(1, now - statsStartMs));
+        if (!ui.active(this) || current == null || socket == null) return;
+        long now = elapsedRealtime();
+        long elapsed = Math.max(1, now - statsStartMs);
+        long fps = Math.round(updates * 1000.0 / elapsed);
+        long received = socket.receivedFrames(), lost = socket.lostFrames();
+        long count = Math.max(0, received - receivedAtTick), gaps = Math.max(0, lost - lostAtTick);
+        receivedAtTick = received;
+        lostAtTick = lost;
+        long rtt = socket.rttMs();
+        String latency = rtt > 0 ? rtt + " ms" : "—";
+        String loss = socket.isUdpVideo() && count + gaps > 0
+                ? String.format(Locale.ROOT, "%.1f%%", gaps * 100.0 / (count + gaps)) : "—";
         int delay = updates == 0 ? -1 : current.receiveToDecodeMs();
-        String summary = sourceTitle() + "\n" + fps + " FPS   ·   收帧到解码 "
-                + (delay < 0 ? "—" : delay + " ms");
+        String decoding = delay < 0 ? "—" : delay + " ms";
+        metrics = fps + " FPS · RTT " + latency + "\n丢帧 " + loss + " · 收帧到解码 " + decoding;
+        String summary = sourceTitle() + " · " + fps + " FPS · RTT " + latency
+                + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now);
         title.setText(summary);
+        refreshHdr();
+        if (selected == Mode.SMART) {
+            int rate = adaptive.sample(now, elapsed, count, gaps, updates, rtt, delay,
+                    video.config.optInt("bitrate_mbps"), smartAllowed());
+            if (rate > 0) {
+                try { socket.sendJson(MobileQuality.automaticRate(rate)); }
+                catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+            }
+        }
         statsStartMs = now;
         updates = 0;
         stage.postDelayed(statsTick, 1_000);
@@ -240,7 +323,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             stage.removeCallbacks(videoDeadline);
             stage.removeCallbacks(statsTick);
             updates = 0;
-            statsStartMs = android.os.SystemClock.elapsedRealtime();
+            statsStartMs = elapsedRealtime();
+            receivedAtTick = socket.receivedFrames();
+            lostAtTick = socket.lostFrames();
             stage.postDelayed(statsTick, 1_000);
             status.setVisibility(View.GONE);
             screen.setOnTouchListener(input);
@@ -258,19 +343,34 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         });
     }
 
+    private void zoom(boolean enabled) {
+        zoomMode = enabled;
+        input.setZoomMode(enabled);
+        zoom.setText(enabled ? "完成缩放" : "缩放");
+        if (enabled) Toast.makeText(ui, "双指缩放，单指平移。点「完成缩放」后操作电脑。", Toast.LENGTH_SHORT).show();
+    }
+
+    private void resetZoom() {
+        zoomMode = false;
+        input.resetZoom();
+        zoom.setText("缩放");
+    }
+
     private void togglePointer() {
+        if (zoomMode) zoom(false);
         trackpad = !trackpad;
         input.setTrackpad(trackpad);
         pointer.setText(trackpad ? "触控板" : "直接触控");
         try {
-            socket.sendJson(settings().put("draw_mouse", true));
+            if (socket != null) socket.sendJson(MobileQuality.settings()
+                    .put("draw_mouse", trackpad || !socket.isUdpVideo()));
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
         Toast.makeText(ui, trackpad ? "单指移动鼠标，轻点点击" : "轻点点击，滑动拖拽", Toast.LENGTH_SHORT).show();
     }
 
     private void help() {
         ui.present(new AlertDialog.Builder(ui).setTitle("触控操作")
-                .setMessage("轻点点击，长按右键，双指上下滚动。\n\n直接触控时单指滑动可拖拽。点「直接触控」切换到触控板，滑动只移动指针。\n\n左右滑动下方工具栏可查看更多按键。返回或切到后台将断开连接。")
+                .setMessage("轻点点击，长按右键，双指上下滚动。\n\n直接触控时单指滑动可拖拽。点「直接触控」切换到触控板，滑动只移动指针。\n\n点「缩放」后双指缩放、单指平移，点「完成缩放」继续操作电脑。点「复位」恢复原比例。\n\n左右滑动下方工具栏可查看更多按键。返回或切到后台将断开连接。")
                 .setPositiveButton("知道了", null).create());
     }
 
@@ -285,51 +385,91 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         ui.present(dialog);
     }
 
-    private JSONObject settings() throws JSONException {
-        return new JSONObject().put("type", "set_video").put("persist", false);
+    private void refreshHdr() {
+        hdr.setText(video.converting() ? "HDR→SDR" :
+                video.runtime.optBoolean("hdr_detected") ? "HDR 转换" : "HDR");
+    }
+
+    private void hdrSettings() {
+        String action = video.toggleOff() ? "关闭转换" : "转为 SDR";
+        ui.present(new AlertDialog.Builder(ui).setTitle("HDR 色彩")
+                .setMessage(video.hdr(elapsedRealtime()) + "\n\n电脑开启 HDR 且画面过亮时可转换为 SDR。仅当前会话生效，同机观看者共享画面，切换时可能短暂停帧。")
+                .setPositiveButton(action, (d, which) -> {
+                    if (socket == null) return;
+                    try {
+                        JSONObject patch = video.toggleHdr(elapsedRealtime());
+                        if (patch != null) socket.sendJson(patch);
+                    } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+                }).setNegativeButton("取消", null).create());
     }
 
     private void quality() {
-        String[] presets = {"被控端原画  ·  恢复初始编码", "兼容模式  ·  H.264  最高 720p / 30 fps", "重新同步画面"};
+        Mode[] choices = Mode.values();
+        String[] presets = new String[choices.length];
+        for (int i = 0; i < choices.length; i++) {
+            presets[i] = (selected == choices[i] ? "✓ " : "") + choices[i].title;
+        }
         ui.present(new AlertDialog.Builder(ui).setTitle("临时画质 · 同机观看者共享")
-                .setItems(presets, (d, which) -> changeQuality(which))
+                .setItems(presets, (d, which) -> changeQuality(choices[which]))
                 .setNegativeButton("取消", null).create());
     }
 
-    private void changeQuality(int which) {
+    private void changeQuality(Mode mode) {
+        if (socket == null || player == null) return;
+        int ticket = ++qualityTicket;
+        if (mode == Mode.RESYNC || mode == Mode.ORIGINAL) {
+            apply(mode, null);
+            return;
+        }
+        JSONObject display = video.runtime.optJSONObject("monitor");
         JSONObject meta = metadata;
+        int w = firstWidth > 0 ? firstWidth : meta == null ? 0 : meta.optInt("width");
+        int h = firstHeight > 0 ? firstHeight : meta == null ? 0 : meta.optInt("height");
+        if (display != null && display.optInt("width") > 0 && display.optInt("height") > 0) {
+            w = display.optInt("width");
+            h = display.optInt("height");
+        }
+        if (w < 2 || h < 2) {
+            Toast.makeText(ui, "正在等待电脑报告画面尺寸，请稍后重试。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        JSONObject original = initialVideo == null ? video.config : initialVideo;
+        player.choose(mode, w, h, original.optString("codec", "hevc"),
+                original.optInt("bitrate_mbps", 15), plan -> {
+                    if (!ui.active(this) || ticket != qualityTicket || socket == null) return;
+                    if (plan == null) {
+                        Toast.makeText(ui, "手机未报告该尺寸和帧率的硬解能力，请尝试较低档位或兼容模式。", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    apply(mode, plan);
+                });
+    }
+
+    private void apply(Mode mode, MobileQuality plan) {
+        if (socket == null) return;
         try {
-            // The PC only sends another video_init if an encoder setting changed.
-            // Manually retry a failed decoder, never overwrite a newer init.
-            if (which == 2 || status.isShown()) {
+            // Manually retry the decoder even if the PC sees no settings change.
+            boolean retry = mode == Mode.RESYNC || status.isShown();
+            if (retry) {
                 synchronized (decoderLock) {
-                    if (metadata != null && player != null) player.configure(metadata);
+                    if (metadata != null && player != null) player.configure(metadata, true);
                 }
-                releaseInput();
                 waitForVideo("正在同步画面…");
             }
-            if (which < 2) {
-                JSONObject patch = settings();
-                int w = 0, h = 0;
-                if (which == 1) {
-                    w = meta == null ? 1280 : meta.optInt("width", 1280);
-                    h = meta == null ? 720 : meta.optInt("height", 720);
-                    float ratio = Math.min(1f, Math.min(1280f / Math.max(w,h), 720f / Math.min(w,h)));
-                    w = Math.max(320, (int)(w * ratio) & ~1);
-                    h = Math.max(240, (int)(h * ratio) & ~1);
-                    patch.put("codec", "h264").put("chroma", "420").put("fps", 30)
-                            .put("bitrate_mbps", 6).put("draw_mouse", true)
-                            .put("gop_seconds", 1).put("auto_bitrate", false);
-                } else if (initialVideo != null) {
-                    for (String key : new String[]{"codec", "chroma", "fps", "bitrate_mbps",
-                            "draw_mouse", "gop_seconds", "auto_bitrate"}) {
-                        if (initialVideo.has(key)) patch.put(key, initialVideo.get(key));
-                    }
-                    if (trackpad) patch.put("draw_mouse", true);
+            if (mode != Mode.RESYNC) {
+                JSONObject patch = mode == Mode.ORIGINAL
+                        ? MobileQuality.restore(initialVideo, trackpad)
+                        : plan.patch(trackpad || !socket.isUdpVideo());
+                selected = mode;
+                adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"));
+                socket.sendJson(patch);
+                if (mode == Mode.SMART) {
+                    Toast.makeText(ui, "智能档仅在独享 UDP 且编码器支持实时调码时自动调整。", Toast.LENGTH_LONG).show();
                 }
-                socket.sendJson(patch.put("width", w).put("height", h));
             }
-            socket.requestKeyFrame();
+            // A normal request makes the PC hold deltas until the next keyframe.
+            // An encoder change already supplies an IDR; only request one on manual retry.
+            if (retry) socket.requestKeyFrame();
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
     }
 

@@ -40,7 +40,7 @@ final class AuthProof implements AutoCloseable {
     boolean requiresProof() { return mode.equals("password"); }
 
     private JSONObject request() throws JSONException {
-        return new JSONObject().put("type", "auth").put("mode", "webcodecs")
+        return new JSONObject().put("type", "auth").put("mode", "webcodecs").put("mobile_video", 1)
                 .put("client_name", "PureView Android").put("audio", false);
     }
 

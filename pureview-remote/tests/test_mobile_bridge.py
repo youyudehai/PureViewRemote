@@ -1,0 +1,175 @@
+"""WSS grants, media negotiation and fallback without a screen or any live peers."""
+import asyncio
+import hmac
+import json
+import os
+import sys
+import unittest
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+from config import AppConfig
+from mobile_video import MobileVideo
+from mp4_parser import StreamInitInfo, MediaSample
+
+with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+    import server
+    import encoder
+
+
+class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cfg = AppConfig(pin="OfflineOnly012345", require_approval=False, unattended_enabled=True,
+                             token_secret="a" * 64, port=8443)
+        self.cfg.ensure_secrets()
+        self.cfg.audio.enabled = False
+        with (patch.object(server, "WindowsInputController"), patch.object(server, "EasyTierManager"),
+              patch.object(server, "AudioStreamer"), patch.object(encoder, "get_ffmpeg_exe", return_value="unused")):
+            self.host = server.PureViewServer(self.cfg, config_path=None)
+        self.host._get_state_payload = AsyncMock(return_value={})
+        self.host.audio.meta = {}
+        self.udp = self.host.udp
+        self.udp._raw_sock = Mock()
+        self.udp._send = Mock()
+        self.video = self.host.video
+        self.video._running = True
+        self.video.native_only = True
+        self.video.restart = AsyncMock()
+        self.video.request_idr = Mock()
+        self.ws = MagicMock()
+        self.addr = ("127.0.0.1", 22000)
+        self.ws.remote_address = self.addr
+        self.ws.request.path = "/ws"
+        self.ws.recv = AsyncMock(return_value=json.dumps({"type": "auth", "pin": self.cfg.pin,
+                                                         "mobile_video": 1, "audio": False}))
+        self.ws.send = AsyncMock()
+        self.ws.close = AsyncMock()
+        self.sess = server.ClientSession(self.ws, self.addr[0])
+        self.info = StreamInitInfo("video", "hvc1.1.6", "", b"", 3840, 2160, 1000, b"")
+        self.mp4 = StreamInitInfo("video", "avc1.640033", "", b"", 1920, 1080, 1000, b"mp4")
+
+    async def asyncTearDown(self):
+        if self.host._abr_task is not None:
+            self.host._abr_task.cancel()
+            await asyncio.gather(self.host._abr_task, return_exceptions=True)
+
+    def messages(self):
+        return [json.loads(c.args[0]) for c in self.ws.send.await_args_list]
+
+    def attach(self):
+        self.host.clients[self.ws] = self.sess
+        self.sess.mobile = MobileVideo(Mock())
+        self.addCleanup(self.host._close_mobile, self.sess)
+        return self.sess.mobile
+
+    async def confirm(self, path):
+        proof = bytes.fromhex(path.offer["proof"])
+        def sign(data):
+            return data + hmac.digest(proof, data, "sha256")
+        hello = b"PV\x30" + path.id + bytes(16)
+        self.udp.on_datagram(hello + bytes(32), self.addr)
+        self.udp._send.assert_not_called()
+        self.udp.on_datagram(sign(hello), self.addr)
+        challenge = self.udp._send.call_args.args[1]
+        confirm = sign(b"PV\x31" + challenge[3:-32])
+        self.udp.on_datagram(confirm, self.addr)
+        self.assertTrue(path.ready)
+        self.assertEqual(self.udp.client_count, 0)
+        await asyncio.sleep(0)
+
+    async def test_offer_requires_grant_tls_and_opt_in(self):
+        self.host._ensure_pipelines_started = AsyncMock()
+        self.host._maybe_stop_pipelines_if_idle = AsyncMock()
+        await self.host._handle_ws(self.ws)
+        self.assertEqual([r["type"] for r in self.messages()], ["auth_ok", "mobile_offer", "audio_meta"])
+        self.assertFalse(self.host.clients)
+        self.ws.send.reset_mock()
+        self.ws.transport.get_extra_info.return_value = None
+        await self.host._handle_ws(self.ws)
+        self.assertNotIn("mobile_offer", [r["type"] for r in self.messages()])
+        self.ws.send.reset_mock()
+        self.ws.transport.get_extra_info.return_value = object()
+        self.ws.recv.return_value = json.dumps({"type": "auth", "mobile_video": 1, "pin": "invalid"})
+        await self.host._handle_ws(self.ws)
+        self.assertEqual([r["type"] for r in self.messages()], ["auth_fail"])
+        self.assertFalse(self.host._can_offer_mobile(self.sess, {}))
+        self.udp.port += 1
+        self.assertFalse(self.host._can_offer_mobile(self.sess, {"mobile_video": 1}))
+
+    async def test_media_only_with_confirmed_address_and_stream(self):
+        path = self.attach()
+        self.video.init_info = self.info
+        await self.host._on_video_init(self.info, {"hdr_detected": True})
+        sample = MediaSample(True, 1000, b"\0\0\1\x65hello", b"", True)
+        await self.host._on_video_frame(sample, 789)
+        self.ws.send.assert_not_awaited()
+        path._pacer.enqueue.assert_not_called()
+        await self.confirm(path)
+        msg, = self.messages()
+        self.assertEqual((msg["type"], msg["codec_id"], msg["generation"]), ("mobile_init", 1, 1))
+        self.assertTrue(msg["runtime"]["hdr_detected"])
+        self.assertEqual(msg["runtime"]["viewer_count"], 1)
+        self.assertTrue(msg["stream"]["annex_b"])
+        await self.host._on_video_frame(sample, 789)
+        path._pacer.enqueue.assert_called_once()
+        self.assertNotIn(b"hello", path._pacer.enqueue.call_args.args[1][0])
+        self.video.request_idr.assert_called_once()
+        self.video.restart.assert_not_awaited()
+        self.video.init_info = self.mp4
+        await self.host._on_video_init(self.mp4, {})
+        self.assertEqual(self.messages()[-1]["generation"], 2)
+        await self.host._on_video_frame(MediaSample(True, 2000, b"\0\0\0\2\x65x", b"fragment"), 790)
+        self.assertEqual(path._pacer.enqueue.call_count, 2)
+        self.assertEqual(len(self.messages()), 2)
+
+    async def test_single_mobile_keeps_native_path_and_fallback_reuses_authority(self):
+        path = self.attach()
+        self.video._running = False
+        self.video.start = AsyncMock()
+        await self.host._ensure_pipelines_started()
+        self.assertTrue(self.video.native_only)
+        self.video._running = True
+        self.video.init_info = self.info
+        raw = '{"type":"mobile_fallback"}'
+        await self.host._handle_json_message(self.sess, raw, reply_ws=Mock())
+        self.assertIs(self.sess.mobile, path)
+        await self.host._handle_json_message(self.sess, raw, reply_ws=self.ws)
+        self.video.restart.assert_awaited_once()
+        self.assertFalse(self.video.native_only)
+        self.assertIsNone(self.sess.mobile)
+        self.video.init_info = self.mp4
+        await self.host._on_video_init(self.mp4, {})
+        await self.host._fallback_mobile(self.sess, path)
+        self.assertEqual([r["type"] for r in self.messages()], ["mobile_wss", "video_init"])
+        self.assertIs(self.host.clients[self.ws], self.sess)
+
+    async def test_existing_mp4_no_restart_on_timeout(self):
+        path = self.attach()
+        self.video.init_info = self.mp4
+        await self.host._fallback_mobile(self.sess, path)
+        self.assertEqual([r["type"] for r in self.messages()], ["mobile_wss", "video_init"])
+        self.video.restart.assert_not_awaited()
+
+    async def test_revoked_session_cannot_restart_pipeline(self):
+        path = self.attach()
+        self.host.clients.clear()
+        await self.host._fallback_mobile(self.sess, path)
+        self.ws.send.assert_not_awaited()
+        self.video.restart.assert_not_awaited()
+
+    async def test_mobile_auto_is_temporary_bitrate_only_and_rechecks_viewers(self):
+        path = self.attach()
+        await self.confirm(path)
+        self.video._native = Mock(alive=True)
+        self.video.active_backend = "hdr_gpu"
+        raw = '{"type":"set_video","bitrate_mbps":17,"mobile_auto":true,"width":400,"persist":true}'
+        saved = self.cfg.video.bitrate_mbps
+        peer = Mock()
+        self.host.clients[peer] = server.ClientSession(peer, "127.0.0.1")
+        await self.host._handle_json_message(self.sess, raw, self.ws)
+        self.video.restart.assert_not_awaited()
+        self.host.clients.pop(peer)
+        await self.host._handle_json_message(self.sess, raw, self.ws)
+        vc = self.video.restart.await_args.args[0]
+        self.assertEqual(vc.bitrate_mbps, 17)
+        self.assertEqual(vc.width, self.cfg.video.width)
+        self.assertEqual(self.cfg.video.bitrate_mbps, saved)

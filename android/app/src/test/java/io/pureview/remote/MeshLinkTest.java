@@ -4,6 +4,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.BindException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -52,10 +55,39 @@ public final class MeshLinkTest {
         worker.shutdownNow();
     }
 
-    private int localPort(ProcessBuilder builder) {
+    private int localPort(ProcessBuilder builder, Pairing pc) {
         String route = builder.environment().get("ET_PORT_FORWARD");
-        assertTrue(route.matches("tcp://127\\.0\\.0\\.1:[0-9]+/10\\.126\\.126\\.1:8443"));
-        return Integer.parseInt(route.substring("tcp://127.0.0.1:".length(), route.lastIndexOf('/')));
+        String prefix = "tcp://127.0.0.1:";
+        assertTrue(route.startsWith(prefix));
+        int port = Integer.parseInt(route.substring(prefix.length(), route.indexOf('/', prefix.length())));
+        assertTrue(port > 0 && port <= 65535);
+        String expected = prefix + port + "/10.126.126.1:" + pc.port;
+        if (pc.port < 65535) expected += ",udp://127.0.0.1:" + port + "/10.126.126.1:" + (pc.port + 1);
+        assertEquals(expected, route);
+        return port;
+    }
+
+    @Test public void holdsBothReservationsOnOneLoopbackPort() throws Exception {
+        try (ServerSocket tcp = new ServerSocket(); DatagramSocket udp = new DatagramSocket(null);
+             ServerSocket otherTcp = new ServerSocket(); DatagramSocket otherUdp = new DatagramSocket(null)) {
+            int port = MeshLink.reserve(tcp, udp);
+            InetSocketAddress expected = new InetSocketAddress("127.0.0.1", port);
+            assertEquals(expected, tcp.getLocalSocketAddress());
+            assertEquals(expected, udp.getLocalSocketAddress());
+            assertThrows(BindException.class, () -> otherTcp.bind(expected));
+            assertThrows(BindException.class, () -> otherUdp.bind(expected));
+        }
+    }
+
+    @Test public void customPcPortsAndNoUdpOverflowAt65535() throws Exception {
+        for (int port : new int[]{9443, 65534, 65535}) {
+            Pairing pc = Pairing.parse(MESH.replace(":8443/", ":" + port + "/"));
+            link = new MeshLink(pc, FAKE, null, builder -> {
+                localPort(builder, pc);
+                throw new IOException("test stop");
+            });
+            assertThrows(IOException.class, () -> link.start("pin", "123456"));
+        }
     }
 
     @Test public void matchesWindowsMeshAndKeepsSecretsOutOfCommandLine() {
@@ -72,7 +104,7 @@ public final class MeshLinkTest {
                 assertEquals("1", env.get("PUREVIEW_PARENT_PIPE"));
                 assertEquals(ProcessBuilder.Redirect.PIPE, builder.redirectInput());
                 assertFalse(env.containsValue(value));
-                assertTrue(localPort(builder) > 0);
+                localPort(builder, target);
                 String local = env.get("ET_IPV4");
                 assertTrue(local.startsWith("10.126.126.") && local.endsWith("/24"));
                 int octet = Integer.parseInt(local.split("[./]")[3]);
@@ -132,7 +164,7 @@ public final class MeshLinkTest {
         listener.setSoTimeout(5000);
         CountDownLatch bound = new CountDownLatch(1);
         link = new MeshLink(pairing, FAKE, null, builder -> {
-            listener.bind(new InetSocketAddress("127.0.0.1", localPort(builder)));
+            listener.bind(new InetSocketAddress("127.0.0.1", localPort(builder, pairing)));
             bound.countDown();
             return child;
         });
@@ -147,6 +179,19 @@ public final class MeshLinkTest {
             try (Socket peer = local.accept()) {
                 peer.setSoTimeout(4000);
                 assertEquals(22, peer.getInputStream().read()); // TLS ClientHello
+                // UDP packets on the very same loopback port must neither
+                // replace nor satisfy the independent TLS verification.
+                InetSocketAddress endpoint = (InetSocketAddress) local.getLocalSocketAddress();
+                try (DatagramSocket video = new DatagramSocket(endpoint);
+                     DatagramSocket client = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+                    byte[] bytes = {1, 2, 3};
+                    client.send(new DatagramPacket(bytes, bytes.length, endpoint));
+                    video.setSoTimeout(1000);
+                    DatagramPacket packet = new DatagramPacket(new byte[bytes.length], bytes.length);
+                    video.receive(packet);
+                    assertArrayEquals(bytes, packet.getData());
+                    assertEquals(client.getLocalSocketAddress(), packet.getSocketAddress());
+                }
                 assertFalse(startup.isDone());
                 link.close();
                 cancelled(startup);
