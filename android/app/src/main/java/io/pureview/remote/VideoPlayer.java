@@ -1,0 +1,249 @@
+package io.pureview.remote;
+
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.util.Base64;
+import android.view.Surface;
+
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+
+/** A single surface-bound decoder. Codec lifecycle and input/output events run only on the worker. */
+public final class VideoPlayer implements AutoCloseable {
+    public interface Listener {
+        void onVideoSize(int width, int height);
+        void onVideoError(String safeMessage);
+        void onFirstFrame();
+    }
+
+    private static final String DECODE_ERROR = "手机无法解码当前视频，请改用 H.264、4:2:0 或较低画质。";
+    private final Surface surface;
+    private final Listener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final HandlerThread thread = new HandlerThread("PureView-Video");
+    private final Handler worker;
+    private final Object gate = new Object();
+    private volatile Stream current;
+    private boolean closed, pumpPosted;
+
+    // Accessed only on the video thread.
+    private Stream active;
+    private VideoFormat format;
+    private MediaCodec decoder;
+    private final ArrayDeque<Integer> inputs = new ArrayDeque<>();
+    private boolean firstFrame, waitingForOutput;
+
+    private static final class Stream {
+        final int width, height;
+        final String codec, description;
+        final VideoFormat.Frames frames = new VideoFormat.Frames();
+        volatile boolean failed;
+
+        Stream(JSONObject meta) {
+            width = meta.optInt("width");
+            height = meta.optInt("height");
+            codec = meta.optString("codec");
+            description = meta.optString("description_b64");
+        }
+    }
+
+    public VideoPlayer(Surface surface, Listener listener) {
+        this.surface = surface;
+        this.listener = listener;
+        thread.start();
+        worker = new Handler(thread.getLooper());
+    }
+
+    private final Runnable restart = this::start;
+    // Some device codecs accept a high chroma profile, then produce neither output nor an error.
+    // Arm only after queueing the initial keyframe, never while waiting for the network or a GOP.
+    private final Runnable firstFrameTimeout = () -> {
+        if (waitingForOutput && active != null && active == current) fail(active, DECODE_ERROR);
+    };
+    private final Runnable feed = () -> {
+        synchronized (gate) { pumpPosted = false; }
+        pump();
+    };
+
+    public void configure(JSONObject stream) {
+        synchronized (gate) {
+            if (closed) return;
+            current = new Stream(stream);
+            worker.removeCallbacks(restart);
+            worker.post(restart);
+        }
+    }
+
+    /** Takes ownership of one complete binary packet. Acknowledgements stay on the network path. */
+    public void sample(byte[] packet) {
+        synchronized (gate) {
+            Stream s = current;
+            if (s == null || s.failed || !s.frames.offer(packet) || pumpPosted) return;
+            pumpPosted = true;
+            worker.post(feed);
+        }
+    }
+
+    private static boolean validSize(int width, int height) {
+        return width > 0 && height > 0 && width <= 8192 && height <= 8192
+                && (long) width * height <= 33_554_432;
+    }
+
+    private void reportSize(Stream s, int w, int h) {
+        main.post(() -> {
+            if (s == current && !s.failed) listener.onVideoSize(w, h);
+        });
+    }
+
+    private void start() {
+        Stream s = current;
+        if (s == null || s == active || s.failed) return;
+        releaseDecoder();
+        active = s;
+        firstFrame = false;
+        if (s.description.length() > 180_000 || !validSize(s.width, s.height) || s.codec.length() > 128) {
+            fail(s, "电脑发送的视频参数超出支持范围。");
+            return;
+        }
+        try {
+            format = VideoFormat.parse(s.codec, Base64.decode(s.description, Base64.DEFAULT));
+            if (current != s || !surface.isValid()) return;
+            MediaFormat spec = MediaFormat.createVideoFormat(format.mime, s.width, s.height);
+            if (format.csd0.length != 0) spec.setByteBuffer("csd-0", ByteBuffer.wrap(format.csd0));
+            if (format.csd1 != null) spec.setByteBuffer("csd-1", ByteBuffer.wrap(format.csd1));
+            spec.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,
+                    Math.max(524_288, Math.min(4_194_304, s.width * s.height / 2)));
+            decoder = MediaCodec.createDecoderByType(format.mime);
+            if (Build.VERSION.SDK_INT >= 30 && decoder.getCodecInfo().getCapabilitiesForType(format.mime)
+                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                spec.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            }
+            decoder.setCallback(events, worker);
+            decoder.configure(spec, surface, null, 0);
+            decoder.start();
+            reportSize(s, s.width, s.height);
+        } catch (IOException | RuntimeException e) {
+            fail(s, DECODE_ERROR);
+        }
+    }
+
+    private void pump() {
+        Stream s = active;
+        if (s == null || decoder == null) return;
+        try {
+            while (!inputs.isEmpty()) {
+                byte[] packet;
+                synchronized (gate) {
+                    if (current != s) return;
+                    packet = s.frames.poll();
+                }
+                if (packet == null) return;
+                int index = inputs.removeFirst();
+                ByteBuffer target = decoder.getInputBuffer(index);
+                if (target == null) throw new IllegalStateException();
+                target.clear();
+                long pts = format.writeSample(packet, target);
+                int flags = (packet[1] & 1) == 1 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                decoder.queueInputBuffer(index, 0, target.position(), pts, flags);
+                if (!firstFrame && !waitingForOutput && flags != 0) {
+                    waitingForOutput = true;
+                    worker.postDelayed(firstFrameTimeout, 5_000);
+                }
+            }
+        } catch (RuntimeException e) {
+            fail(s, DECODE_ERROR);
+        }
+    }
+
+    private final MediaCodec.Callback events = new MediaCodec.Callback() {
+        @Override public void onInputBufferAvailable(MediaCodec codec, int index) {
+            if (codec != decoder || active != current) return;
+            inputs.addLast(index);
+            pump();
+        }
+
+        @Override public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
+            if (codec != decoder || active != current) return;
+            Stream s = active;
+            boolean render = surface.isValid() && (info.flags & (MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    | MediaCodec.BUFFER_FLAG_END_OF_STREAM)) == 0;
+            try {
+                // Render immediately rather than mapping remote PTS to the phone's clock.
+                codec.releaseOutputBuffer(index, render);
+                if (render && !firstFrame) {
+                    worker.removeCallbacks(firstFrameTimeout);
+                    waitingForOutput = false;
+                    firstFrame = true;
+                    main.post(() -> {
+                        if (s == current && !s.failed) listener.onFirstFrame();
+                    });
+                }
+            } catch (RuntimeException e) {
+                fail(s, DECODE_ERROR);
+            }
+        }
+
+        @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat output) {
+            if (codec != decoder || active != current) return;
+            try {
+                int w = output.getInteger(MediaFormat.KEY_WIDTH);
+                int h = output.getInteger(MediaFormat.KEY_HEIGHT);
+                if (output.containsKey("crop-right") && output.containsKey("crop-left")
+                        && output.containsKey("crop-top") && output.containsKey("crop-bottom")) {
+                    w = output.getInteger("crop-right") - output.getInteger("crop-left") + 1;
+                    h = output.getInteger("crop-bottom") - output.getInteger("crop-top") + 1;
+                }
+                if (validSize(w, h)) reportSize(active, w, h);
+            } catch (RuntimeException ignored) {
+                // Stream initialization already supplied the visible dimensions.
+            }
+        }
+
+        @Override public void onError(MediaCodec codec, MediaCodec.CodecException error) {
+            if (codec == decoder) fail(active, DECODE_ERROR);
+        }
+    };
+
+    private void fail(Stream s, String message) {
+        s.failed = true;
+        releaseDecoder();
+        main.post(() -> {
+            if (s == current) listener.onVideoError(message);
+        });
+    }
+
+    private void releaseDecoder() {
+        worker.removeCallbacks(firstFrameTimeout);
+        waitingForOutput = false;
+        MediaCodec old = decoder;
+        decoder = null;
+        active = null;
+        format = null;
+        inputs.clear();
+        if (old != null) {
+            try { old.release(); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    /** The Activity owns the surface. Invalidate callbacks immediately and release off the UI thread. */
+    @Override public void close() {
+        synchronized (gate) {
+            if (closed) return;
+            closed = true;
+            current = null;
+            worker.removeCallbacksAndMessages(null);
+            worker.post(() -> {
+                releaseDecoder();
+                thread.quitSafely();
+            });
+        }
+    }
+}

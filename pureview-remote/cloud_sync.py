@@ -319,6 +319,22 @@ class SyncService:
             self._check_current()
             self._refresh(sign_in, target, label)
 
+    def publish_mobile(self, record):
+        """Explicit account-only action. Never modify or re-enroll a directory entry."""
+        from mobile_pairing import MobileRecord
+
+        if not self.state.uses_account or not isinstance(record, MobileRecord) or record.did != self.did:
+            raise UserSyncError("只能在账号同步中发布本机的手机配对信息。")
+        with self.local.lock():
+            self._check_current()
+            if self.did not in self.state.items:
+                raise UserSyncError("请先将本机添加到账号设备列表。")
+            # Check for remote removals and provider conflicts before writing.
+            self._refresh(False, None, None)
+            if self.did not in self.state.items:
+                raise UserSyncError("本机已从账号设备列表移除，未写入手机配对信息。")
+            self._store.put_mobile(record)
+
     def _refresh(self, sign_in, target, label):
         if self._store is None or sign_in:
             self._store, self._login = self._open(self._data, sign_in)

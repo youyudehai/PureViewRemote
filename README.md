@@ -1,10 +1,19 @@
 # PureView Remote
 
-Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。
+Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
 **[下载最新正式版 PureViewRemote.exe](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe)** · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases)
 
-## v1.7 我的设备
+**[下载安卓控制端 APK · v1.8](https://github.com/youyudehai/PureViewRemote/releases/download/v1.8/PureViewRemote.apk)** · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v1.8 同步设备和串流分辨率
+
+- Windows 主页右下角新增「同步设备」，只显示其他电脑。点「连接」可使用这台电脑已保存的凭据，或按提示验证。列表可切回「最近连接」。
+- 连接前选「被控端原画」或「适配控制端」。后者按比例缩小视频，适合小屏幕。连接中按 F8 可以切换。这些选项只改变视频流，不切换 Windows 显示模式。
+- 「我的设备 → 账号同步」并列提供「本机 OneDrive 目录」与「登录微软账号」。两种入口对应独立目录。微软网页登录需要注册应用，已有 OneDrive 目录继续可用。
+- 安卓 8.0 以上 ARM64 手机可通过「扫码 → 手机流量 · 内置组网」连接电脑，无需另装 VPN。也可在 Windows「我的设备」确认「同步手机配对」，在手机上选取设备列表与公开配对文件。远控仍需单独验证。
+
+## 我的设备
 
 **账号同步免取密钥，密钥同步免登录微软账号。** 两种方式独立，首次设置默认选中账号同步，点击启用后才开始同步。也可以继续只用设备码和「最近连接」。
 
@@ -64,13 +73,13 @@ Windows x64 远程桌面和串流工具。单文件 EXE 内置 EasyTier、FFmpeg
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.7.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.7.1`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.8.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.8.1`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.7.1
-git push origin refs/tags/v1.7.1
+git tag v1.8.1
+git push origin refs/tags/v1.8.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

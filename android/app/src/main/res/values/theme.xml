@@ -1,0 +1,10 @@
+<resources>
+    <style name="PureView" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#93B5FF</item>
+        <item name="android:windowBackground">#0B101C</item>
+        <item name="android:statusBarColor">#0B101C</item>
+        <item name="android:navigationBarColor">#0B101C</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

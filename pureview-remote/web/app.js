@@ -1574,7 +1574,9 @@
       showToast("画质设置没有变化");
       return;
     }
-    sendJson({ type: "set_video", ...payload });
+    // A temporary fit for this viewer must not become the next desktop's default.
+    const resize = "width" in payload || "height" in payload;
+    sendJson({ type: "set_video", ...payload, ...(resize ? { persist: false } : {}) });
     showToast("正在应用新画质参数...");
   }
 

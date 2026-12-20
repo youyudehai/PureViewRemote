@@ -403,10 +403,11 @@ def generate_qr_matrix(text: str) -> list[list[bool]]:
         set_fn(6, i, i % 2 == 0)
         set_fn(i, 6, i % 2 == 0)
 
-    # Alignment patterns
+    # From version 7 onward, some alignment patterns straddle timing lines.
+    # Only the three finder corners are excluded.
     for ar in align:
         for ac in align:
-            if func[ar][ac]:
+            if (ar, ac) in ((6, 6), (6, size - 7), (size - 7, 6)):
                 continue
             for dr in range(-2, 3):
                 for dc in range(-2, 3):

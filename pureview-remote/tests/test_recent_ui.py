@@ -97,6 +97,27 @@ class RecentDeviceTests(unittest.TestCase):
         self.tunnel.call_args.kwargs["on_status"](state, "offline test")
         self.gui.root.update()
 
+    def test_stream_size_selection_applies_to_next_connection_and_saved_device(self):
+        g = self.gui
+        self.seed()
+        self.row_action()
+        self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "remote")
+        g._resolution_buttons["controller"].invoke()
+        self.assertIn("F8", g.lbl_client_status["text"])
+        self.tunnel.assert_called_once()
+        g.client_tunnel.cancel.assert_not_called()
+        self.status("stopped")
+        self.row_action()
+        self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "controller")
+        self.status("stopped")
+        g.var_target_id.set("192.0.2.1")
+        g._methods["code"].invoke()
+        g.var_target_pin.set(CODE)
+        g._resolution_buttons["remote"].invoke()
+        g.btn_connect.invoke()
+        self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "remote")
+        self.assertEqual(self.tunnel.call_args.kwargs["device_id"], "192.0.2.1")
+
     def test_password_recorded_once_after_authentication_and_reconnected_in_one_click(self):
         g = self.gui
         g.entry_target_id.insert(0, "1234 5678")

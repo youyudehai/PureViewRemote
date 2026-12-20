@@ -218,6 +218,19 @@ class FolderStore(_RecordFolder):
     def __init__(self, root: str | Path, *, account: bool = False):
         super().__init__(root, account=account)
 
+    def put_mobile(self, record):
+        from mobile_pairing import MobileRecord
+
+        if self._record is not _ACCOUNT_RECORD or not isinstance(record, MobileRecord):
+            raise UserSyncError("手机配对文件只能写入账号目录。")
+        # Keep the account inventory, comparison state and 64-file limit
+        # isolated. Only read the exact device's file, never another link.
+        mobile = FolderStore(self.root, account=True)
+        mobile._record = re.compile(re.escape(record.name))
+        mobile._copy = record.copy_pattern
+        if record.needs_update(mobile.read_all().get(record.name)):
+            mobile.put(record.name, record.payload)
+
     def _check_root(self) -> None:
         if not self.root.is_absolute() or ".." in self.root.parts or self.root not in discover_roots():
             raise UserSyncError(_UNLINKED)

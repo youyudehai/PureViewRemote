@@ -728,9 +728,8 @@ class PureViewGUI:
         pad = tk.Frame(parent, bg=CARD)
         pad.pack(fill="both", expand=True, padx=p(24), pady=p(23))
         self._section(pad, "link", "连接远程设备")
-        self._caption(pad, "使用对方的设备码或完整令牌发起连接").pack(anchor="w", pady=(p(9), p(15)))
         row = tk.Frame(pad, bg=CARD)
-        row.pack(fill="x", pady=(0, p(6)))
+        row.pack(fill="x", pady=(p(12), p(6)))
         self._caption(row, "对方设备码", size=10, bold=True, fg=TEXT).pack(side="left")
         self._action(
             row, "粘贴令牌", self._paste_token, fill=CARD, fg=ACCENT, symbol="paste", pixels=26, padx=4
@@ -740,7 +739,7 @@ class PureViewGUI:
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
         self.var_target_id.trace_add("write", self._target_changed)
         methods = Surface(pad, fill=INPUT_BG, radius=9, edge=None)
-        methods.pack(fill="x", pady=(p(16), p(9)))
+        methods.pack(fill="x", pady=(p(12), p(9)))
         methods.columnconfigure((0, 1), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
         self._methods = {}
@@ -765,8 +764,37 @@ class PureViewGUI:
             bd=0,
             cursor="hand2",
         )
-        self.chk_remember.pack(anchor="w", pady=(p(11), p(16)))
+        self.chk_remember.pack(anchor="w", pady=(p(7), p(9)))
         self._change_login_method()
+
+        sizing = tk.Frame(pad, bg=CARD)
+        sizing.pack(fill="x", pady=(0, p(12)))
+        info = tk.Frame(sizing, bg=CARD)
+        info.pack(side="left", padx=(0, p(12)))
+        self._caption(info, "串流分辨率", size=10, bold=True, fg=TEXT).pack(anchor="w")
+        self._caption(info, "仅缩放视频，不改桌面分辨率", size=8).pack(anchor="w")
+        choices = Surface(sizing, fill=INPUT_BG, radius=9, edge=None)
+        choices.pack(side="right", fill="x", expand=True)
+        choices.columnconfigure((0, 1), weight=1, uniform="size")
+        self._resolution_buttons = {}
+
+        def select_size(mode, *, notify=True):
+            self.resolution_mode = mode
+            for key, option in self._resolution_buttons.items():
+                selected = key == mode
+                option.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
+            if notify and self.client_tunnel is not None:
+                self.lbl_client_status.configure(
+                    text="所选分辨率下次连接生效，当前连接请在远程窗口按 F8 调整。",
+                    fg=themed(self.root, ACCENT),
+                )
+
+        for i, (key, label) in enumerate((("remote", "被控端原画"), ("controller", "适配控制端"))):
+            option = self._action(choices, label, lambda mode=key: select_size(mode), pixels=30, padx=4)
+            option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
+            self._resolution_buttons[key] = option
+        select_size("remote", notify=False)
+
         self.btn_connect = self._action(
             pad,
             "连接电脑",
@@ -783,20 +811,25 @@ class PureViewGUI:
         self.lbl_client_status = self._caption(
             pad, "优先直连  ·  无法直连时自动选择中继", anchor="w", justify="left", wraplength=p(381)
         )
-        self.lbl_client_status.pack(fill="x", pady=(p(10), p(17)))
+        self.lbl_client_status.pack(fill="x", pady=(p(7), p(10)))
         tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
         history = tk.Frame(pad, bg=CARD)
-        history.pack(fill="x", pady=(p(15), p(9)))
-        icon(history, "history", size=17).pack(side="left", padx=(0, p(6)))
-        self._caption(history, "最近连接", fg=TEXT, bold=True, size=10).pack(side="left")
+        history.pack(fill="x", pady=(p(10), p(7)))
+        self._home_choice = None
+        self._synced_page = 0
+        self._home_tabs = {}
+        for mode, title, symbol in (("synced", "同步设备", "cloud"), ("recent", "最近连接", "history")):
+            tab = self._action(history, title, lambda key=mode: self._home_select(key),
+                               symbol=symbol, pixels=29, padx=8, bold=True)
+            tab.pack(side="left", padx=(0, p(4)))
+            self._home_tabs[mode] = tab
         self._prev = self._action(
-            history, "上一页", lambda: self._page(-1), fill=CARD, fg=ACCENT, pixels=25, padx=6
+            history, "上页", lambda: self._page(-1), fill=CARD, fg=ACCENT, pixels=25, padx=5
         )
         self._next = self._action(
-            history, "下一页", lambda: self._page(1), fill=CARD, fg=ACCENT, pixels=25, padx=6
+            history, "下页", lambda: self._page(1), fill=CARD, fg=ACCENT, pixels=25, padx=5
         )
-        self._recent_hint = self._caption(history, "双击设备即可重连")
-        self._recent_hint.pack(side="right")
+        self._recent_hint = self._caption(history, "", size=8)
         self._recent_box = tk.Frame(pad, bg=CARD)
         self._recent_box.pack(fill="both", expand=True)
         self._refresh_recent_list()
@@ -1190,36 +1223,74 @@ class PureViewGUI:
         else:
             self.var_target_id.set(clip)
 
+    def _home_select(self, mode):
+        self._home_choice = mode
+        self._refresh_recent_list()
+
     def _page(self, step: int):
-        self._recent_page += step
+        self._home_choice = self._home_mode
+        if self._home_mode == "synced":
+            self._synced_page += step
+        else:
+            self._recent_page += step
         self._refresh_recent_list()
 
     def _refresh_recent_list(self) -> None:
         p = self._px
         for row in self._recent_box.winfo_children():
             row.destroy()
-        devices = self.config.recent_devices
+        # DeviceCenter publishes immutable snapshots on Tk. Rendering a tab
+        # must not start a provider, read a profile or unlock local credentials.
+        center = getattr(self, "_device_center", None)
+        names = center.state.items if center else {}
+        remote = [did for did in names if did != self.config.device_id]
+        # Prefer the first available sync snapshot, unless the user already
+        # chose a tab or paged through their local history while it loaded.
+        self._home_mode = self._home_choice or ("synced" if remote else "recent")
+        synced = self._home_mode == "synced"
+        sync_title = f"同步设备  {len(remote)}" if remote else "同步设备"
+        for key, tab in self._home_tabs.items():
+            active = key == self._home_mode
+            title = sync_title if key == "synced" else "最近连接"
+            tab.style(text=title, fill="#283b70" if active else CARD, fg=ACCENT if active else MUTED)
+        if synced:
+            devices = sorted(remote, key=lambda did: (names[did].casefold(), did))
+        else:
+            devices = self.config.recent_devices
         last = max(0, (len(devices) - 1) // 2)
-        self._recent_page = max(0, min(last, self._recent_page))
-        start = self._recent_page * 2
+        page = max(0, min(last, self._synced_page if synced else self._recent_page))
+        if synced:
+            self._synced_page = page
+        else:
+            self._recent_page = page
+        start = page * 2
+        for button in (self._next, self._recent_hint, self._prev):
+            button.pack_forget()
         if last:
-            self._recent_hint.pack_forget()
             self._next.pack(side="right")
+            self._recent_hint.configure(text=f"{page + 1}/{last + 1}")
+            self._recent_hint.pack(side="right", padx=p(2))
             self._prev.pack(side="right")
             self._prev.style(enabled=start > 0)
-            self._next.style(enabled=self._recent_page < last)
-        else:
-            self._prev.pack_forget()
-            self._next.pack_forget()
-            self._recent_hint.configure(text="双击设备即可重连" if devices else "")
+            self._next.style(enabled=page < last)
+        elif devices:
+            self._recent_hint.configure(text="双击设备即可连接")
             self._recent_hint.pack(side="right")
         if not devices:
             empty = Surface(self._recent_box, fill=INPUT_BG, radius=9, edge=None)
             empty.pack(fill="x")
-            self._caption(empty, "连接成功后，设备会显示在这里").pack(pady=p(21))
+            if synced:
+                self._action(empty, "管理同步", lambda: self._devices().show(), fg=ACCENT,
+                             pixels=29).pack(side="right", padx=p(12))
+                self._caption(empty, "暂无其他同步设备").pack(side="left", padx=p(14), pady=p(16))
+            else:
+                self._caption(empty, "连接成功后，设备会显示在这里").pack(pady=p(21))
         for item in devices[start : start + 2]:
             row = Surface(self._recent_box, fill="#19253a", radius=9, edge=None)
             row.pack(fill="x", pady=(0, p(5)))
+            if synced:
+                self._synced_row(row, center, item, names[item])
+                continue
             connect = lambda entry=item: self._on_recent_select(entry, connect=True)
             self._action(
                 row,
@@ -1248,9 +1319,7 @@ class PureViewGUI:
             kind = "密码" if method == "password" else "授权码"
             note = self._caption(row, ("已存" if item.get("protected_credential") else "需输入") + kind, size=8)
             note.pack(side="left", padx=p(11))
-            center = getattr(self, "_device_center", None)
-            title = center.state.items.get(did, "") if center else ""
-            alias = self._caption(row, title, size=8, fg=ACCENT, anchor="w", width=1)
+            alias = self._caption(row, names.get(did, ""), size=8, fg=ACCENT, anchor="w", width=1)
             alias.pack(side="left", expand=True, fill="x")
             for part in (row, pc, label, note, alias):
                 part.configure(cursor="hand2")
@@ -1259,6 +1328,31 @@ class PureViewGUI:
 
         if self._theme == "light":
             apply_theme(self._recent_box, self._theme)
+
+    def _synced_row(self, row, center, did, name):
+        p = self._px
+        entry = center._recent(did)
+        kind = "密码" if entry["method"] == "password" else "授权码"
+        hint = "本机已存" + kind if entry.get("protected_credential") else "连接时验证"
+        self._action(row, "连接", lambda: center._connect(did), symbol="arrow", fill="#283b70",
+                     fg=ACCENT, pixels=29, padx=9).pack(side="right", padx=p(8))
+        pc = icon(row, "screen", size=18)
+        pc.pack(side="left", padx=(p(13), p(10)))
+        labels = tk.Frame(row, bg=row["bg"])
+        labels.pack(side="left", fill="x", expand=True, pady=p(5))
+        title = self._caption(labels, name, size=10, bold=True, fg=TEXT, anchor="w", width=1)
+        title.pack(fill="x")
+        details = self._caption(labels, f"{format_device_id(did)}   ·   {hint}", size=8, anchor="w", width=1)
+        details.pack(fill="x")
+
+        def fill(_):
+            if did in center.state.items and did != self.config.device_id:
+                self._on_recent_select(center._recent(did))
+
+        for target in (row, pc, labels, title, details):
+            target.configure(cursor="hand2")
+            target.bind("<Button-1>", fill)
+            target.bind("<Double-Button-1>", lambda _: center._connect(did))
 
     def _on_recent_select(self, item: dict, *, connect=False) -> None:
         if self.client_tunnel is not None:
@@ -1372,6 +1466,7 @@ class PureViewGUI:
             device_id=did,
             auth_code=code,
             password_mode=use_password,
+            resolution_mode=getattr(self, "resolution_mode", "remote"),
             peers=self.config.easytier.active_peers,
             dual_stack=self.config.easytier.dual_stack,
             remote_ip=self.config.easytier.target_ip,
@@ -1425,14 +1520,18 @@ class PureViewGUI:
 
     # ---------------- Popups: Mobile QR & Node Settings ----------------
     def _open_qr_dialog(self) -> None:
+        existing = self.root.children.get("mobile_pairing")
+        if existing:
+            existing.lift()
+            return
         srv = self.host.server
-        if srv is None:
+        if srv is None or not self.host.running:
             messagebox.showinfo("提示", "请先启动本机被控服务。", parent=self.root)
             return
         pending = asyncio.run_coroutine_threadsafe(srv._get_state_payload(), self.host.loop)
 
         def show_when_ready():
-            if self.host.server is not srv:
+            if self._exiting or self.host.server is not srv or not self.host.running:
                 return
             if not pending.done():
                 self.root.after(50, show_when_ready)
@@ -1442,62 +1541,123 @@ class PureViewGUI:
             except Exception:
                 self._log_from_thread("获取组网信息失败，请稍后重试")
                 return
-            self._show_qr_dialog(st)
+            if "mobile_pairing" not in self.root.children:
+                self._show_qr_dialog(st)
 
         self.root.after(50, show_when_ready)
 
     def _show_qr_dialog(self, st: dict) -> None:
-        urls = st["network"]["urls"]
-        lan_url = urls["lan"][0]["pair_url"] if urls["lan"] else urls["local"][0]["pair_url"]
-        et_url = urls["remote"][0]["pair_url"] if urls["remote"] else ""
+        from mobile_pairing import pairing_links, qr_image
 
-        dlg = tk.Toplevel(self.root)
+        links = pairing_links(self.config, st)
+        p = self._px
+        dlg = tk.Toplevel(self.root, name="mobile_pairing", bg=BG)
         dlg.transient(self.root)
-        dlg.title("手机 / 平板扫码连接")
-        dlg.configure(bg=BG)
-        dlg.geometry("460x560")
+        dlg.title("手机配对")
         dlg.resizable(False, False)
-        _apply_windows_dark_titlebar(dlg)
+        dlg.bind("<Escape>", lambda _: dlg.destroy())
+        body = tk.Frame(dlg, bg=BG)
+        body.pack(padx=p(22), pady=p(18), fill="both")
+        header = self._section(body, "qr", "手机配对")
+        self._caption(header, "本机  " + format_device_id(self.config.device_id)).pack(side="right")
+        tabs = Surface(body, fill=INPUT_BG, edge=None, radius=9)
+        tabs.pack(fill="x", pady=(p(14), p(10)))
+        tabs.columnconfigure((0, 1), weight=1, uniform="tabs")
+        buttons = {}
+        for column, (mode, text) in enumerate((("lan", "局域网"), ("mesh", "手机流量 · 内置组网"))):
+            button = self._action(tabs, text, lambda key=mode: render(key), pixels=35, bold=True)
+            button.grid(row=0, column=column, padx=p(3), pady=p(3), sticky="ew")
+            buttons[mode] = button
 
-        tk.Label(dlg, text="📱 手机配对二维码（请勿分享截图）", bg=BG, fg=TEXT, font=(FONT_FAMILY, 12, "bold")).pack(pady=(16, 4))
-        tk.Label(dlg, text="同 Wi-Fi 下直接扫码；外网在手机 EasyTier App 填入下方参数后访问外网地址", bg=BG, fg=MUTED, font=(FONT_FAMILY, 8)).pack(pady=(0, 10))
+        card = Surface(body)
+        card.pack(fill="x")
+        edge = p(245)
+        image_area = tk.Frame(card, bg=CARD, width=edge, height=edge)
+        image_area.grid(row=0, column=0, padx=p(17), pady=p(17))
+        image_area.pack_propagate(False)
+        code = tk.Label(image_area, bd=0, padx=0, pady=0, bg=INPUT_BG, fg=MUTED,
+                        font=(FONT_FAMILY, 10), text="暂无二维码")
+        code.pack(fill="both", expand=True)
+        card.columnconfigure(1, minsize=p(333), weight=1)
+        details = tk.Frame(card, bg=CARD)
+        details.grid(row=0, column=1, sticky="nsew", padx=(0, p(20)), pady=p(18))
+        top = tk.Frame(details, bg=CARD)
+        top.pack(fill="x")
+        endpoint = self._caption(top, "", size=10, bold=True, fg=TEXT)
+        endpoint.pack(side="left", pady=p(4))
+        switch = self._action(top, "", lambda: render("lan", (index + 1) % len(links.lan)),
+                              fg=ACCENT, pixels=27, padx=6)
+        instructions = self._caption(details, "", anchor="w", justify="left", wraplength=p(308))
+        instructions.pack(fill="x", pady=(p(8), p(12)))
+        address = tk.Label(details, bg=INPUT_BG, fg=TEXT, font=(MONO_FAMILY, 9), bd=0,
+                           wraplength=p(288), padx=p(10), pady=p(9), anchor="w", justify="left")
+        address.pack(fill="x")
+        copy = self._action(details, "复制配对链接", lambda: copy_link(), symbol="copy", bold=True,
+                            fill=PRIMARY, hover=PRIMARY_HOVER, fg="white", pixels=36)
+        copy.pack(side="bottom", fill="x", pady=(p(12), 0))
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(fill="x", pady=(p(10), 0))
+        warning = "请勿分享二维码或配对链接"
+        notice = self._caption(footer, warning, fg=WARN)
+        notice.pack(side="left", pady=p(5))
 
-        # Render crisp QR bitmap using Pillow
-        mat = generate_qr_matrix(lan_url)
-        n = len(mat)
-        border = 3
-        scale = max(4, 220 // (n + border * 2))
-        dim = (n + border * 2) * scale
-        img = Image.new("RGB", (dim, dim), (255, 255, 255))
-        px = img.load()
-        for r in range(n):
-            for c in range(n):
-                if mat[r][c]:
-                    for dy in range(scale):
-                        for dx in range(scale):
-                            px[(c + border) * scale + dx, (r + border) * scale + dy] = (11, 15, 25)
-        self._qr_photo = ImageTk.PhotoImage(img)
-        tk.Label(dlg, image=self._qr_photo, bg="#ffffff", bd=6, relief="flat").pack(pady=8)
-        tk.Label(dlg, text=f"局域网地址: {lan_url.split('/?')[0]}", bg=BG, fg=ACCENT, font=(MONO_FAMILY, 9)).pack(pady=(2, 10))
+        def copy_link():
+            if link:
+                self._copy_to_clipboard(link, "已复制配对链接，请勿转发")
+                notice.configure(text="已复制配对链接，请勿转发")
 
-        info_box = tk.Frame(dlg, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        info_box.pack(fill="x", padx=22, pady=6)
-        et_txt = (
-            f"手机外网 EasyTier 参数（免注册账号）：\n"
-            f"• 网络名称: {self.config.easytier.network_name}\n"
-            f"• 网络密钥: {self.config.easytier.network_secret}\n"
-            f"• 公共节点: {self.config.easytier.peers[0]}\n"
-            f"• 外网网址: {et_url.split('/?')[0] if et_url else '未启用'}"
-        )
-        tk.Label(info_box, text=et_txt, bg=CARD, fg="#cbd5e1", font=(MONO_FAMILY, 9), justify="left", anchor="w", padx=12, pady=10).pack(fill="x")
-        self._make_btn(
-            dlg,
-            "📋 复制手机 EasyTier 参数",
-            lambda: self._copy_to_clipboard(et_txt, "已复制手机 EasyTier 参数"),
-            bg=ACCENT_DARK,
-            hover=ACCENT,
-            pady=7,
-        ).pack(fill="x", padx=22, pady=(10, 0))
+        def copy_external():
+            if not messagebox.askyesno(
+                "复制外置 EasyTier 参数",
+                "这些参数包含私有网络密钥，仅供手动配置外置 EasyTier。\n"
+                "PureView 安卓端无需此操作。仍要复制到剪贴板吗？",
+                default="no", parent=dlg,
+            ):
+                return
+            et = self.config.easytier
+            params = (f"网络名称  {et.network_name}\n网络密钥  {et.network_secret}\n"
+                      f"公共节点  {et.active_peers[0]}\n网址  https://{et.target_ip}:{self.config.port}/")
+            self._copy_to_clipboard(params, "已复制外置 EasyTier 参数，请勿分享")
+            notice.configure(text="已复制含密钥的参数，请妥善保管")
+
+        if self.config.use_tls and self.config.easytier.enabled and self.config.easytier.active_peers:
+            self._action(footer, "复制外置 EasyTier 参数（含密钥）", copy_external, pixels=29,
+                         fill=BG, fg=ACCENT, padx=4).pack(side="right")
+
+        link, index = "", 0
+
+        def render(mode, selected=None):
+            nonlocal link, index
+            lan = mode == "lan"
+            if selected is not None:
+                index = selected
+            for key, button in buttons.items():
+                button.style(fill="#283b70" if key == mode else INPUT_BG, fg=ACCENT if key == mode else MUTED)
+            link = (links.lan[index] if links.lan else "") if lan else links.mesh
+            notice.configure(text=warning)
+            switch.pack_forget()
+            if lan and len(links.lan) > 1:
+                switch.style(text=f"切换地址  {index + 1}/{len(links.lan)}")
+                switch.pack(side="right")
+            copy.style(enabled=bool(link))
+            if link:
+                endpoint.configure(text=link.split("/")[2])
+                instructions.configure(text=(
+                    "手机与电脑需在同一局域网。用安卓客户端或手机浏览器扫码。"
+                    if lan else "使用 PureView 安卓端扫码，再输入连接密码或授权码。无需另装 EasyTier。"
+                ))
+                address.configure(text=link)
+                code.image = ImageTk.PhotoImage(qr_image(generate_qr_matrix(link), edge), master=dlg)
+                code.configure(image=code.image)
+            else:
+                endpoint.configure(text="暂时无法配对")
+                instructions.configure(text=links.lan_error if lan else links.mesh_error)
+                address.configure(text="当前方式没有可用链接")
+                code.configure(image="")
+                code.image = None
+
+        render("lan" if links.lan or not links.mesh else "mesh")
+        apply_theme(dlg, self._theme)
 
     def _open_node_settings(self) -> None:
         current_dialog = getattr(self, "_node_editor", None)

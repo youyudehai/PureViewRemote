@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '留空仅测试打包，填写未发布的版本号（如 v1.7 或 v1.7.1）从 main 发布正式版'
+        description: '留空仅测试打包，填写未发布的版本号（如 v1.8 或 v1.8.1）从 main 发布正式版'
         type: string
         required: false
   push:
@@ -71,13 +71,13 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --only-binary=:all: -r requirements-build.txt
-      - name: Check bundled EasyTier direct and relayed UDP paths on loopback
+      - name: Check bundled EasyTier direct and relayed UDP and WSS paths on loopback
         timeout-minutes: 8
         run: python -m tests.mesh_loopback
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -272,6 +272,19 @@ jobs:
           - 「密钥同步」改用双方可读写的共享文件夹或同步目录，无需微软账号。第一台创建加密列表，其他电脑选择同一目录并输入密钥。
           - 保留 v1.6 的加密列表。需要迁移时，请在已解锁的电脑上先备份密钥，再确认「转为账号同步」。旧加密文件保留。
           - 两种方式均不上传连接凭据或更改远控授权。无人值守请事先在被控端设置连接密码。详见[同步与迁移说明](https://github.com/youyudehai/PureViewRemote/blob/v1.7/pureview-remote/ONEDRIVE.md)。程序未签名，请核对 SHA-256。
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.8" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 本次更新
+
+          - 主页新增「同步设备」，可直接选择其他电脑，保留「最近连接」。
+          - 默认按被控端原画串流，可选「适配控制端」，按 F8 可在连接中调整。仅缩放视频，不切换 Windows 显示模式。
+          - Windows 账号同步页并列提供「本机 OneDrive 目录」与「登录微软账号」。应用内登录需要自己的公开客户端 ID，原有目录识别功能继续保留。
+          - 在电脑端打开「扫码 → 手机流量 · 内置组网」供安卓控制端使用。也可在「我的设备」选择「同步手机配对」并确认，再由手机读取账号列表。远控密码和授权码不随列表同步。
+
+          [安卓配对与 OneDrive 使用指南](https://github.com/youyudehai/PureViewRemote/blob/v1.8/android/README.md) · Windows EXE 未签名，请核对 SHA-256。
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

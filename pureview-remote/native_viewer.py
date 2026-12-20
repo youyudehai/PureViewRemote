@@ -37,6 +37,7 @@ from sdl2.surface import SDL_YUV_CONVERSION_BT709
 
 from monitors import enable_dpi_awareness
 from route_channel import RouteReader
+from stream_size import NATIVE, RESOLUTION_MODES, stream_size
 from udp_proto import (
     C_AUTH,
     C_CTRL,
@@ -205,7 +206,7 @@ def _render_status_splash_bgra(status_text: str, link_label: str, w: int = 1280,
     cx, cy = w // 2, h // 2
     card = (cx - 380, cy - 150, cx + 380, cy + 150)
     draw.rounded_rectangle(card, radius=18, fill=(17, 24, 41, 255), outline=(36, 50, 77, 255), width=2)
-    draw.text((cx, cy - 86), "PureView Remote · 2K/4K 原画独立窗口", fill=(241, 245, 249, 255), font=f_title, anchor="mm")
+    draw.text((cx, cy - 86), "PureView Remote · 远程桌面", fill=(241, 245, 249, 255), font=f_title, anchor="mm")
     draw.text((cx, cy - 22), status_text or "正在连接目标电脑...", fill=(56, 189, 248, 255), font=f_sub, anchor="mm")
     if link_label:
         target = f"目标设备：{link_label}"
@@ -218,6 +219,16 @@ def _render_status_splash_bgra(status_text: str, link_label: str, w: int = 1280,
 
 def _auth_packet(fields: dict) -> bytes:
     return MAGIC + bytes([C_AUTH]) + json.dumps(fields, ensure_ascii=False).encode("utf-8")
+
+
+def _display_size(window) -> tuple[int, int]:
+    """Read physical pixels of the viewer's display on the SDL thread."""
+    index = sdl2.SDL_GetWindowDisplayIndex(window)
+    mode = sdl2.SDL_DisplayMode()
+    if (index >= 0 and sdl2.SDL_GetCurrentDisplayMode(index, ctypes.byref(mode)) == 0
+            and mode.w > 0 and mode.h > 0):
+        return mode.w, mode.h
+    return 0, 0
 
 
 class NativeRemoteViewer(ViewerPath):
@@ -235,6 +246,7 @@ class NativeRemoteViewer(ViewerPath):
         device_id: str = "",
         password: str | None = None,
         controller_key: access_keys.Ed25519PrivateKey | None = None,
+        resolution_mode: str = "remote",
     ) -> None:
         self.host = host
         self.udp_port = int(udp_port)
@@ -271,6 +283,8 @@ class NativeRemoteViewer(ViewerPath):
         self.auth_error = ""
         self.auth_status = "正在连接目标电脑..."
         self.monitors: list[dict] = []
+        self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
+        self._controller_size = (0, 0)
         self.video_config: dict = {"codec": "h264", "width": 0, "height": 0, "fps": 60, "bitrate_mbps": 15, "chroma": "420", "preset": "ull", "monitor_index": 0, "draw_mouse": False}
         self.audio_enabled = True
         self._hwaccel_dev = _detect_preferred_hwaccel()
@@ -505,7 +519,7 @@ class NativeRemoteViewer(ViewerPath):
         self._pending_ctrl.pop(self._auto_video_rid, None)
         self._auto_video_rid = 0
 
-    def _send_relay_cap(self, **limits) -> None:
+    def _send_relay_cap(self, *, size: dict | None = None, **limits) -> None:
         with self._ctrl_lock:
             if self._user_manual_config:
                 return
@@ -518,7 +532,11 @@ class NativeRemoteViewer(ViewerPath):
                 if current not in history:
                     history = (current,)
                 self._relay_overrides[key] = (*history, value)
-            self._auto_video_rid = self.send_ctrl_reliable({"type": "set_video", "persist": False, **limits})
+            # Size is a session preference. A return to direct routing should
+            # restore only the temporary bandwidth limits.
+            self._auto_video_rid = self.send_ctrl_reliable(
+                {"type": "set_video", "persist": False, **(size or {}), **limits}
+            )
 
     def _poll_route(self, now: float) -> None:
         """Read the launcher's verified route without reconnecting or touching auth."""
@@ -584,13 +602,26 @@ class NativeRemoteViewer(ViewerPath):
             if restore:
                 self._auto_video_rid = self.send_ctrl_reliable({"type": "set_video", "persist": False, **restore})
 
-    def _limit_relay_startup(self, bitrate: int, fps: int) -> None:
-        """Cap bandwidth without raising a low bitrate/FPS or changing resolution."""
+    def _apply_startup_video(self) -> None:
+        """Apply the size and any relay cap together to avoid restarting twice."""
+        vc = self.video_config
+        w, h = stream_size(self.resolution_mode, self.monitors, vc["monitor_index"], self._controller_size)
+        size = {} if (vc["width"], vc["height"]) == (w, h) else {"width": w, "height": h}
+        if self.is_relay and not self._relay_capped_once and not self._user_manual_config:
+            self._relay_capped_once = True
+            self._limit_relay_startup(10, 60, size=size)
+        elif size:
+            self.send_ctrl_reliable({"type": "set_video", "persist": False, **size})
+
+    def _limit_relay_startup(self, bitrate: int, fps: int, *, size: dict | None = None) -> None:
+        """Cap bandwidth without raising a low bitrate/FPS."""
         vc = self.video_config
         current = int(vc["bitrate_mbps"])
         if current <= bitrate and vc["chroma"] == "420" and int(vc["fps"]) <= fps:
+            if size:
+                self.send_ctrl_reliable({"type": "set_video", "persist": False, **size})
             return
-        self._send_relay_cap(bitrate_mbps=min(current, bitrate), fps=min(int(vc["fps"]), fps),
+        self._send_relay_cap(size=size, bitrate_mbps=min(current, bitrate), fps=min(int(vc["fps"]), fps),
                              chroma="420", gop_seconds=1)
 
     def _reset_relay_recovery(self) -> None:
@@ -854,7 +885,7 @@ class NativeRemoteViewer(ViewerPath):
                     prog = self._reassembler.get_keyframe_progress()
                     if prog is not None:
                         _fid, got_c, tot_c = prog
-                        prefix = "已自动热切低带宽原画 · " if self._startup_downshift_stage > 0 else ""
+                        prefix = "已自动降低码率 · " if self._startup_downshift_stage > 0 else ""
                         self.auth_status = f"{prefix}正在接收首帧关键帧 ({got_c}/{tot_c} 分片)..."
 
                 self._report_playback(now)
@@ -979,11 +1010,9 @@ class NativeRemoteViewer(ViewerPath):
                             self._session_pipe.send_bytes(b"A")
                         except OSError:
                             pass
+                    self._apply_startup_video()
                 if not self._ever_decoded:
-                    self.auth_status = "已授权，正在接收原画首帧..."
-                if self.is_relay and not self._relay_capped_once and not self._user_manual_config:
-                    self._relay_capped_once = True
-                    self._limit_relay_startup(10, 60)
+                    self.auth_status = "已授权，正在接收首帧..."
             elif ptype == S_AUTH_PENDING and not self.authenticated:
                 try:
                     msg = json.loads(body)
@@ -1214,6 +1243,15 @@ class NativeRemoteViewer(ViewerPath):
             payload = {k: v for k, v in payload.items() if k == "type" or original.get(k) != v}
             if len(payload) == 1:
                 return
+        if "width" in payload or "height" in payload or "monitor_index" in payload:
+            # Keep display choices local to this session, even for quick presets.
+            payload.setdefault("width", original.get("width", 0))
+            payload.setdefault("height", original.get("height", 0))
+            payload["persist"] = False
+            if payload.keys() <= {"type", "width", "height", "monitor_index", "persist"}:
+                # Display-only edits should not disable adaptive bandwidth.
+                self.send_ctrl_reliable(payload)
+                return
         with self._ctrl_lock:
             self._user_manual_config = True
             self._cancel_auto_video()
@@ -1404,23 +1442,55 @@ class NativeRemoteViewer(ViewerPath):
 
             # Monitor
             r_mon = _row("显示屏幕")
-            mon_opts = [m.get("name", f"显示器 {i+1}") for i, m in enumerate(self.monitors)] or ["显示器 1 (主屏)"]
-            var_mon = tk.StringVar(master=win, value=mon_opts[min(int(vc.get("monitor_index", 0)), len(mon_opts) - 1)])
-            om_mon = tk.OptionMenu(r_mon, var_mon, *mon_opts)
-            om_mon.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat", activebackground=CARD)
-            om_mon.pack(side="right", fill="x", expand=True)
+            monitors = self.monitors
+            mon_opts = [m.get("name", f"显示器 {i+1}") if isinstance(m, dict) else f"显示器 {i+1}"
+                        for i, m in enumerate(monitors)] or ["当前显示器"]
+            current_monitor = int(vc.get("monitor_index", 0))
+            cur_index = current_monitor if 0 <= current_monitor < len(mon_opts) else 0
+            var_mon = tk.StringVar(master=win, value=mon_opts[cur_index])
 
             # Resolution
-            res_map = {"原画 (显示器原生)": (0, 0), "2K (2560×1440)": (2560, 1440), "1080p (1920×1080)": (1920, 1080), "720p (1280×720)": (1280, 720)}
+            controller_size = self._controller_size
+            remote_label = "被控端原始分辨率"
+            fit_label = "适配控制端"
+            if all(controller_size):
+                fit_label += f" ({controller_size[0]}×{controller_size[1]})"
+            res_map = {
+                remote_label: NATIVE, fit_label: None,
+                "2K (2560×1440)": (2560, 1440), "1080p (1920×1080)": (1920, 1080),
+                "720p (1280×720)": (1280, 720),
+            }
             cur_wh = (int(vc.get("width", 0)), int(vc.get("height", 0)))
             if cur_wh not in res_map.values():
                 res_map[f"当前 ({cur_wh[0]}×{cur_wh[1]})"] = cur_wh
-            cur_res_label = next(k for k, v in res_map.items() if v == cur_wh)
-            r_res = _row("分辨率")
+            cur_res_label = (fit_label if self.resolution_mode == "controller" else
+                             next(k for k, v in res_map.items() if v == cur_wh))
+            r_res = _row("串流分辨率")
             var_res = tk.StringVar(master=win, value=cur_res_label)
-            om_res = tk.OptionMenu(r_res, var_res, *res_map.keys())
+            size_hint = tk.Label(pad, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+
+            def _selected_size():
+                index = mon_opts.index(var_mon.get()) if monitors else current_monitor
+                dimensions = res_map[var_res.get()]
+                if dimensions is None:
+                    dimensions = stream_size("controller", monitors, index, controller_size)
+                return index, dimensions
+
+            def _preview_size(_=None):
+                _, (w, h) = _selected_size()
+                label = f"{w}×{h}" if w and h else "被控端原画"
+                if var_res.get() == fit_label and (not monitors or not all(controller_size)):
+                    label = "屏幕信息不足，使用原画"
+                size_hint.configure(text=f"本次串流 {label}  ·  被控端桌面分辨率不变")
+
+            om_mon = tk.OptionMenu(r_mon, var_mon, *mon_opts, command=_preview_size)
+            om_mon.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat", activebackground=CARD)
+            om_mon.pack(side="right", fill="x", expand=True)
+            om_res = tk.OptionMenu(r_res, var_res, *res_map.keys(), command=_preview_size)
             om_res.configure(bg=INPUT_BG, fg=TEXT, highlightthickness=1, highlightbackground=BORDER, relief="flat")
             om_res.pack(side="right", fill="x", expand=True)
+            _preview_size()
+            size_hint.pack(anchor="w", pady=(0, 4))
 
             # Codec
             codec_map = {"H.264 (极速兼容)": "h264", "HEVC / H.265 (省流超清)": "hevc", "AV1 (RTX 40系新锐)": "av1"}
@@ -1476,10 +1546,11 @@ class NativeRemoteViewer(ViewerPath):
 
             def _apply(override: dict | None = None) -> None:
                 if override:
+                    self.resolution_mode = "remote"
                     payload = {"type": "set_video", **override}
                 else:
-                    w, h = res_map[var_res.get()]
-                    mon_idx = mon_opts.index(var_mon.get()) if var_mon.get() in mon_opts else 0
+                    mon_idx, (w, h) = _selected_size()
+                    self.resolution_mode = "controller" if var_res.get() == fit_label else "remote"
                     payload = {
                         "type": "set_video",
                         "monitor_index": mon_idx,
@@ -1603,7 +1674,7 @@ class NativeRemoteViewer(ViewerPath):
         try:
             if isinstance(self._read_route, RouteReader):
                 self._poll_route(time.monotonic())
-            init_title = f"PureView Remote 原画 | 正在连接 {self.link_label or self.host} ...  [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
+            init_title = f"PureView Remote | 正在连接 {self.link_label or self.host} ...  [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
             flags = sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE | sdl2.SDL_WINDOW_ALLOW_HIGHDPI
             window = sdl2.SDL_CreateWindow(
                 init_title.encode("utf-8"),
@@ -1630,6 +1701,7 @@ class NativeRemoteViewer(ViewerPath):
 
             if self._launcher_requested_stop():
                 return 0
+            self._controller_size = _display_size(window)
             rx_thread = threading.Thread(target=self._rx_loop, name="udp-rx-decode", daemon=True)
             rx_thread.start()
 
@@ -1770,6 +1842,7 @@ class NativeRemoteViewer(ViewerPath):
                         if sc == sdl2.SDL_SCANCODE_F8 or (ctrl_shift and sc == sdl2.SDL_SCANCODE_S):
                             local_keys.add(sc)
                             self._pending_move = None
+                            self._controller_size = _display_size(window)
                             self._open_settings_popup()
                             continue
                         if sc == sdl2.SDL_SCANCODE_F11 or (bool(mod & sdl2.KMOD_ALT) and sc == sdl2.SDL_SCANCODE_RETURN):
@@ -1977,13 +2050,15 @@ class NativeRemoteViewer(ViewerPath):
                         mute_tag = "" if self.audio_enabled else " [🔇静音]"
                         live = "等待回复" if stale else f"{int(last_pong[1])}ms"
                         gap_tag = f" · {gap}" if gap else ""
+                        size_label = ("适配控制端" if self.resolution_mode == "controller" else
+                                      "自定义" if self.video_config.get("width") else "被控端原画")
                         title = (
-                            f"PureView 原画{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
+                            f"PureView {size_label}{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
                             f"网络 RTT {live}{gap_tag} · {self.cur_mbps} Mbps · {self.codec_label}"
                             f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
-                        title = f"PureView 原画{mode_tag} | {self.auth_status}"
+                        title = f"PureView{mode_tag} | {self.auth_status}"
                     sdl2.SDL_SetWindowTitle(window, title.encode("utf-8"))
 
             return 0
@@ -2067,6 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default="")
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
+    parser.add_argument("--resolution-mode", choices=RESOLUTION_MODES, default="remote")
     parser.add_argument("--relay-option", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--no-alternate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
@@ -2089,6 +2165,7 @@ def main(argv: list[str] | None = None) -> int:
         client_name=args.name,
         link_label=args.label,
         is_relay=args.relay,
+        resolution_mode=args.resolution_mode,
     )
     del code
     if args.route_channel:

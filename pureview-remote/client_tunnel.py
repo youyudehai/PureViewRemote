@@ -31,6 +31,7 @@ from pairing import derive_easytier_credentials, format_device_id, normalize_dev
 from paths import RESOURCE_DIR, is_frozen
 from relay_control import RelayControl
 from route_channel import RouteChannel
+from stream_size import RESOLUTION_MODES
 from tls_cert import get_der_spki_pin
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 
@@ -174,11 +175,13 @@ class EasyTierClientTunnel:
         on_status: Callable[[str, str], None] | None = None,
         password_mode: bool = False,
         dual_stack: bool = True,
+        resolution_mode: str = "remote",
     ) -> None:
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
         self.password_mode = password_mode
         self.dual_stack = dual_stack
+        self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
         self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
         self._active_nodes: list[str] = []
@@ -310,6 +313,7 @@ class EasyTierClientTunnel:
             "--port", str(self.local_udp_port),
             "--name", socket.gethostname(),
             "--label", label,
+            "--resolution-mode", self.resolution_mode,
         ]
         if self._channel and self._channel.name:
             base_args += ["--route-channel", self._channel.name]

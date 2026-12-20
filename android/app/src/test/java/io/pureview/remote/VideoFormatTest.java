@@ -1,0 +1,149 @@
+package io.pureview.remote;
+
+import org.junit.Test;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Base64;
+
+import static org.junit.Assert.*;
+
+public class VideoFormatTest {
+    // Decoder records from the project's FFmpeg testsrc / fMP4 pipeline (320x240).
+    private static final String AVC = "AULAFP/hABZnQsAU2gUH7ARAAAADAEAAAAejxQqoAQAEaM48gA==";
+    private static final String HEVC = "AQFgAAAAkAAAAAAAP/AA/P34+AAADwOgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAP7oCQKEAAQAo"
+            + "QgEBAWAAAAMAkAAAAwAAAwA/oAoIDxZbpKTC8BaAgAAAAwCAAAAHhKIAAQAGRAHAc8CJ";
+    private static final String HEVC_CSD = "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAP7oCQAAAAAFCAQEBYAAAAwCQAAADAAADAD+gCggPFlukpMLw"
+            + "FoCAAAADAIAAAAeEAAAAAUQBwHPAiQ==";
+
+    private static byte[] b64(String s) {
+        return Base64.getDecoder().decode(s);
+    }
+
+    private static byte[] packet(int seq, boolean key, int... payload) {
+        ByteBuffer b = ByteBuffer.allocate(VideoFormat.HEADER + payload.length);
+        b.put((byte) 1).put((byte) (key ? 1 : 0)).putInt(seq).putInt(0x12345678).putLong(5000000000L);
+        for (int value : payload) b.put((byte) value);
+        return b.array();
+    }
+
+    private static byte[] convert(VideoFormat fmt, int... payload) {
+        ByteBuffer out = ByteBuffer.allocate(64);
+        assertEquals(5000000000L, fmt.writeSample(packet(1, true, payload), out));
+        return Arrays.copyOf(out.array(), out.position());
+    }
+
+    private static void bad(Runnable test) {
+        try {
+            test.run();
+            fail("Expected invalid video to be rejected");
+        } catch (IllegalArgumentException expected) {
+            // No BufferUnderflowException, BufferOverflowException or allocation on attacker lengths.
+        }
+    }
+
+    @Test public void avcUsesSeparateCsdAndCompleteAnnexBFrames() {
+        VideoFormat fmt = VideoFormat.parse("avc1.42c014", b64(AVC));
+        assertEquals("video/avc", fmt.mime);
+        assertEquals(26, fmt.csd0.length);
+        assertEquals(0x67, fmt.csd0[4]);
+        assertArrayEquals(new byte[]{0,0,0,1,104,-50,60,-128}, fmt.csd1);
+        assertArrayEquals(new byte[]{0,0,0,1,6,3,0,0,0,1,101,7,9},
+                convert(fmt, 0,0,0,2,6,3,0,0,0,3,101,7,9));
+    }
+
+    @Test public void hevcUsesOneCsdAndSkipsOptionalSeiArray() {
+        byte[] csd = b64(HEVC);
+        byte[] withSei = ByteBuffer.allocate(csd.length + 7).put(csd)
+                .put(new byte[]{39,0,1,0,2,78,1}).array();
+        withSei[22]++;
+        for (String name : new String[]{"hvc1.1.6.L63.90", "hev1.1.6.L63.90"}) {
+            VideoFormat fmt = VideoFormat.parse(name, withSei);
+            assertEquals("video/hevc", fmt.mime);
+            assertArrayEquals(b64(HEVC_CSD), fmt.csd0);
+            assertNull(fmt.csd1);
+            assertArrayEquals(new byte[]{0,0,0,1,38,1}, convert(fmt, 0,0,0,2,38,1));
+        }
+    }
+
+    @Test public void lengthSizeComesFromConfigurationNotFromLookingForStartCodes() {
+        byte[] config = b64(AVC);
+        config[4] = (byte) 0xfc;
+        assertArrayEquals(new byte[]{0,0,0,1,101}, convert(VideoFormat.parse("avc3", config), 1,101));
+        config[4] = (byte) 0xfd;
+        assertArrayEquals(new byte[]{0,0,0,1,101}, convert(VideoFormat.parse("avc1", config), 0,1,101));
+        config[4] = (byte) 0xfe;
+        bad(() -> VideoFormat.parse("avc1", config));
+        // A 256-byte NAL starts with 00 00 01 00 in a 4-byte length-prefixed stream.
+        byte[] pkt = packet(1, true, new int[260]);
+        pkt[20] = 1;
+        pkt[22] = 101;
+        ByteBuffer out = ByteBuffer.allocate(260);
+        VideoFormat.parse("avc1", b64(AVC)).writeSample(pkt, out);
+        assertEquals(1, out.getInt(0));
+        assertEquals(101, out.get(4));
+    }
+
+    @Test public void inBandAnnexBAndAv1SamplesKeepTheirNativeFraming() {
+        VideoFormat raw = VideoFormat.parse("avc1", new byte[0]);
+        assertArrayEquals(new byte[]{0,0,1,101}, convert(raw,0,0,1,101));
+        assertArrayEquals(new byte[]{0,0,0,1,101}, convert(raw,0,0,0,1,101));
+        bad(() -> convert(raw,1,2,3,4));
+        VideoFormat av1 = VideoFormat.parse("av01.0.12M.08", new byte[]{-127,0,0,0});
+        assertEquals("video/av01", av1.mime);
+        assertArrayEquals(new byte[]{18,0,10,1,5}, convert(av1,18,0,10,1,5));
+    }
+
+    @Test public void rejectsTruncatedAndMislabeledConfigurationRecords() {
+        byte[] avc = b64(AVC);
+        byte[] hevc = b64(HEVC);
+        for (int i = 1; i < avc.length; i++) {
+            byte[] truncated = Arrays.copyOf(avc, i);
+            bad(() -> VideoFormat.parse("avc1", truncated));
+        }
+        for (int i = 1; i < hevc.length; i++) {
+            byte[] truncated = Arrays.copyOf(hevc, i);
+            bad(() -> VideoFormat.parse("hvc1", truncated));
+        }
+        avc[8] = 0x68;
+        bad(() -> VideoFormat.parse("avc1", avc));
+        hevc[22] = 2;
+        bad(() -> VideoFormat.parse("hvc1", hevc));
+        bad(() -> VideoFormat.parse("vp09", avc));
+        bad(() -> VideoFormat.parse("av01", new byte[]{0,1,2,3}));
+        bad(() -> VideoFormat.parse("av01", new byte[VideoFormat.MAX_DESCRIPTION + 1]));
+    }
+
+    @Test public void rejectsBadSampleBeforeQueuingItToDecoder() {
+        VideoFormat fmt = VideoFormat.parse("avc1", b64(AVC));
+        bad(() -> convert(fmt,0,0,0,3,5));
+        bad(() -> convert(fmt,0,0,0,0));
+        bad(() -> convert(fmt,255,255,255,255));
+        bad(() -> convert(fmt,0,0,0,1,4,0));
+        bad(() -> fmt.writeSample(packet(1,true,0,0,0,1,5), ByteBuffer.allocate(4)));
+        assertFalse(VideoFormat.valid(packet(1,true)));
+        byte[] invalid = packet(1,true,5);
+        invalid[0] = 2;
+        assertFalse(VideoFormat.valid(invalid));
+        invalid[0] = 1;
+        invalid[10] = -1;
+        assertFalse(VideoFormat.valid(invalid));
+    }
+
+    @Test public void queueBoundsLatencyAndRecoversOnlyFromAKeyFrame() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        assertFalse(frames.offer(packet(0, false, 1)));
+        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65)));
+        assertFalse(frames.offer(packet(7, false, 65)));
+        frames.poll();
+        assertFalse(frames.offer(packet(8, false, 65)));
+        byte[] key = packet(9,true,101);
+        assertTrue(frames.offer(key));
+        assertSame(key, frames.poll());
+        assertNull(frames.poll());
+        assertFalse(frames.offer(packet(11,false,65)));
+        assertFalse(frames.offer(packet(10,false,65)));
+        assertTrue(frames.offer(packet(-1,true,101)));
+        assertTrue(frames.offer(packet(0,false,65)));
+    }
+}

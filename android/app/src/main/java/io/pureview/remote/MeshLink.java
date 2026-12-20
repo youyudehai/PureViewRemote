@@ -1,0 +1,202 @@
+package io.pureview.remote;
+
+import android.content.Context;
+import java.io.File;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSocket;
+import okhttp3.OkHttpClient;
+
+/** One foreground connection. No TUN, system routes, remote listeners or RPC portal. */
+public final class MeshLink implements AutoCloseable {
+    private static final String PEERS = "udp://183.230.36.171:11010,tcp://183.230.36.171:11010";
+    private static final String STUN = "stun.chat.bilibili.com:3478,stun.hitv.com:3478,"
+            + "stun.miwifi.com:3478,stun.douyucdn.cn:18000";
+    private final Pairing target;
+    private final File executable;
+    private final File workingDir;
+    private final Launcher launcher;
+    private final CountDownLatch cancelled = new CountDownLatch(1);
+    private Process process;
+    private Socket probing;
+    private boolean started;
+
+    public MeshLink(Context context, Pairing pairing) {
+        this(pairing, new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_core.so"),
+                context.getCacheDir(), ProcessBuilder::start);
+    }
+
+    // Tests supply a stand-in process without starting EasyTier or contacting any peers.
+    interface Launcher { Process launch(ProcessBuilder builder) throws IOException; }
+
+    MeshLink(Pairing pairing, File executable, File workingDir, Launcher launcher) {
+        if (!pairing.mesh || !Pairing.MESH_SERVER.equals(pairing.host) || !pairing.token.isEmpty()) {
+            throw new IllegalArgumentException("请扫描电脑端跨网二维码。");
+        }
+        this.target = pairing;
+        this.executable = executable;
+        this.workingDir = workingDir;
+        this.launcher = launcher;
+    }
+
+    private static String digest(String text, int bytes) throws GeneralSecurityException {
+        byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        try {
+            return AuthProof.hex(MessageDigest.getInstance("SHA-256").digest(encoded), bytes);
+        } finally {
+            Arrays.fill(encoded, (byte)0);
+        }
+    }
+
+    private ProcessBuilder command(String mode, String secret, int port) throws GeneralSecurityException {
+        String pin;
+        if ("password".equals(mode)) {
+            pin = AuthProof.meshPin(target.deviceId, secret);
+        } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
+            pin = secret.trim();
+        } else {
+            throw new IllegalArgumentException("请输入授权码或连接密码。");
+        }
+        ProcessBuilder builder = new ProcessBuilder(executable.getAbsolutePath(),
+                "--no-tun", "--use-smoltcp", "--no-listener", "--private-mode=true",
+                "--disable-encryption=false", "--disable-p2p=false", "--disable-upnp=true",
+                "--disable-udp-hole-punching=false", "--disable-tcp-hole-punching=false",
+                "--bind-device=false", "--hostname", "PV-Android", "--default-protocol", "udp",
+                "--console-log-level", "off", "--file-log-level", "off");
+        builder.directory(workingDir).redirectInput(ProcessBuilder.Redirect.PIPE)
+                .redirectErrorStream(true).redirectOutput(new File("/dev/null"));
+        Map<String, String> env = builder.environment();
+        env.keySet().removeIf(key -> key.startsWith("ET_"));
+        // The packaged core exits on stdin EOF if Android kills the Activity process.
+        env.put("PUREVIEW_PARENT_PIPE", "1");
+        // Match pairing.py without putting passwords, mesh secrets or routing
+        // parameters in the command line, a file or application diagnostics.
+        String id = target.deviceId;
+        if (id.startsWith("PV")) id = id.substring(2);
+        env.put("ET_NETWORK_NAME", "pv2-" + digest("pureview-et-net-v2:" + id, 7));
+        env.put("ET_NETWORK_SECRET", digest("pureview-et-sec-v2:" + id + ":" + pin, 12));
+        env.put("ET_PEERS", PEERS);
+        env.put("ET_STUN_SERVERS", STUN);
+        env.put("ET_IPV4", "10.126.126." + (2 + new SecureRandom().nextInt(253)) + "/24");
+        env.put("ET_PORT_FORWARD", "tcp://127.0.0.1:" + port + "/" + target.host + ":" + target.port);
+        return builder;
+    }
+
+    /** Run on a worker. A listening loopback socket alone is not evidence that the PC is reachable. */
+    public int start(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
+        synchronized (this) {
+            if (started) throw new IllegalStateException("请新建组网连接。");
+            started = true;
+        }
+        boolean ready = false;
+        try {
+            checkCancelled();
+            int port;
+            ProcessBuilder builder;
+            OkHttpClient client;
+            try (ServerSocket reservation = new ServerSocket()) {
+                reservation.bind(new InetSocketAddress("127.0.0.1", 0));
+                port = reservation.getLocalPort();
+                builder = command(mode, secret, port);
+                client = RemoteSession.client(target, port);
+            }
+            checkCancelled();
+            Process child;
+            try {
+                child = launcher.launch(builder);
+            } catch (IOException | SecurityException failure) {
+                throw new IOException("无法启动内置组网，请检查应用是否完整安装。");
+            } finally {
+                builder.environment().keySet().removeIf(key -> key.startsWith("ET_"));
+            }
+            synchronized (this) { process = child; }
+            awaitPeer(client, child);
+            ready = true;
+            return port;
+        } finally {
+            if (!ready) close();
+        }
+    }
+
+    private void checkCancelled() throws InterruptedException {
+        if (cancelled.getCount() == 0 || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("已取消组网。");
+        }
+    }
+
+    private void awaitPeer(OkHttpClient client, Process child) throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            checkCancelled();
+            if (!child.isAlive()) throw new IOException("内置组网已停止，请检查应用版本。");
+            try (Socket socket = client.socketFactory().createSocket()) {
+                synchronized (this) {
+                    checkCancelled();
+                    probing = socket;
+                }
+                // Same loopback-only TCP transport, exact leaf SPKI and IP SAN as WSS.
+                // Complete just the TLS handshake. Never send HTTP or login data during probes.
+                socket.connect(new InetSocketAddress(target.host, target.port), 500);
+                socket.setSoTimeout(2200);
+                try (SSLSocket tls = (SSLSocket) client.sslSocketFactory()
+                        .createSocket(socket, target.host, target.port, true)) {
+                    tls.setSoTimeout(2200);
+                    tls.startHandshake();
+                    if (!client.hostnameVerifier().verify(target.host, tls.getSession())) {
+                        throw new SSLPeerUnverifiedException("电脑地址不匹配。");
+                    }
+                }
+                checkCancelled();
+                if (child.isAlive()) return;
+            } catch (IOException unavailable) {
+                checkCancelled();
+                // While the mesh is starting, the local forwarder may accept TCP
+                // and immediately hang up (including during ClientHello).
+                if (unavailable instanceof SSLPeerUnverifiedException
+                        || (unavailable instanceof SSLException && certificateError(unavailable))) {
+                    throw new SSLPeerUnverifiedException("证书验证失败，请检查手机时间并重新扫码。");
+                }
+            } finally {
+                synchronized (this) { probing = null; }
+            }
+            cancelled.await(400, TimeUnit.MILLISECONDS);
+        }
+        throw new IOException("暂未连通电脑，请检查电脑端跨网服务、连接凭据和网络。");
+    }
+
+    private static boolean certificateError(Throwable failure) {
+        while (failure != null) {
+            if (failure instanceof java.security.cert.CertificateException) return true;
+            failure = failure.getCause();
+        }
+        return false;
+    }
+
+    @Override public void close() {
+        Process child;
+        Socket socket;
+        synchronized (this) {
+            cancelled.countDown();
+            child = process;
+            process = null;
+            socket = probing;
+            probing = null;
+        }
+        if (child != null) child.destroyForcibly();
+        if (socket != null) {
+            try { socket.close(); } catch (IOException ignored) {}
+        }
+    }
+}

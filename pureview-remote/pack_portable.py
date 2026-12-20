@@ -35,6 +35,10 @@ USAGE = f"""{PRODUCT_NAME} v{VERSION} · Windows 64 位
     列表依赖账号和目录权限保护，请勿共享。旧版加密列表可在原电脑确认「转为账号同步」。
 13. 「密钥同步」使用双方可读写的共享文件夹或同步目录，无需微软账号。首台创建密钥，
     其他电脑用同一密钥加入。两种同步方式都不授予远控权限，无人值守请预先设置连接密码。
+14. 主页可直接连接同步的其他电脑。默认「被控端原画」，可选择「适配控制端」或用 F8
+    临时切换串流尺寸。不会切换 Windows 显示模式，多人同时观看会共用画质。
+15. 安卓控制端请从同一版本的 Releases 下载 APK，在电脑端点「扫码」。
+    手机流量选择「手机流量 · 内置组网」，扫码后输入连接密码或授权码。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

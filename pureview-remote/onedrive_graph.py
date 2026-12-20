@@ -209,6 +209,21 @@ class GraphStore:
         self._folder = None
         self._cache: dict[str, tuple[_File, bytes]] = {}
 
+    def put_mobile(self, record):
+        from mobile_pairing import MobileRecord
+
+        if self._namespace != _ACCOUNT or not isinstance(record, MobileRecord):
+            raise UserSyncError("手机配对文件只能写入账号目录。")
+        # Reuse conditional writes and rename checks, with a separate cache
+        # scoped to the single device and the just-verified app folder.
+        mobile = GraphStore(self._access_token, account=True)
+        mobile._namespace = record
+        previous = mobile.read_all().get(record.name)
+        if self._folder is None or mobile._folder != self._folder:
+            raise UserSyncError(_CHANGED, retryable=True)
+        if record.needs_update(previous):
+            mobile.put(record.name, record.payload)
+
     def _token(self):
         try:
             token = self._access_token()

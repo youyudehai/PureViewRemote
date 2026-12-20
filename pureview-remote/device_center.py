@@ -92,6 +92,9 @@ class DeviceCenter:
             if previous.items != self.state.items:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
+            if job == "mobile" and not error:
+                self.progress = ("手机配对文件已写入，请等待 Windows OneDrive 上传完成。"
+                                 if self.state.mode == "account_folder" else "手机配对信息已同步到 OneDrive 应用文件夹。")
             if job == "roots":
                 self.roots = value or []
                 self.location.set(self.roots[0] if self.roots else "")
@@ -114,6 +117,8 @@ class DeviceCenter:
                 self.refresh()
             elif self.state.mode:
                 delay = retry_delay(self.failures, error)
+                if job == "mobile" and not delay:
+                    delay = 180  # Only refresh the directory. Never retry a manual publication.
                 self.failures = self.failures + 1 if error else 0
                 if delay:
                     self.timer = self.root.after(min(delay, 86400) * 1000, self.refresh)
@@ -125,6 +130,38 @@ class DeviceCenter:
     def refresh(self, sign_in=False):
         self._run("refresh", partial(self.service.refresh, sign_in=sign_in),
                   "请在浏览器中登录原 Microsoft 账户…" if sign_in else "正在检查设备列表…")
+
+    def _mobile(self):
+        if self.busy or not self.state.uses_account or self.did not in self.state.items:
+            return
+        confirmed = self.state
+        if not messagebox.askyesno(
+            "同步手机配对",
+            "将本机设备码、虚拟地址、端口和 TLS 公钥指纹写入当前 OneDrive 账号目录。\n"
+            "不上传连接密码、授权码、配对令牌或组网密钥。安卓端连接时仍需验证。\n\n"
+            "有目录读取权限的人可以查看这些信息，有写入权限的人可以替换文件。"
+            "请勿共享此目录。断开同步不会删除配对文件。\n\n"
+            "现在写入或更新本机配对文件吗？",
+            parent=self.window, default="no",
+        ):
+            return
+        if self.busy or self.state != confirmed:
+            messagebox.showinfo("请重新核对", "账号列表已刷新，请核对后重新确认。", parent=self.window)
+            return
+
+        def publish():
+            from mobile_pairing import MobileRecord
+
+            host = self.app.host
+            server = host.server
+            if server is None or not host.running:
+                raise UserSyncError("请先启动本机被控服务。")
+            running = server.easytier.get_status().running
+            if host.server is not server or not host.running:
+                raise UserSyncError("被控服务正在重启，请稍后重试。")
+            self.service.publish_mobile(MobileRecord.from_host(self.app.config, running=running))
+
+        self._run("mobile", publish, "正在核对本机组网和账号列表…")
 
     def _discover(self):
         self._run("roots", self.service.roots, "正在查找此电脑上的 OneDrive 文件夹…")
@@ -143,7 +180,7 @@ class DeviceCenter:
         note = self.progress or self.error
         if not note:
             if not active:
-                note = "只同步设备码和名称。连接密码、授权码和私钥保留在本机。"
+                note = "默认只同步设备码和名称。连接密码、授权码和私钥保留在本机。"
             elif self.state.mode == "shared":
                 note = "密钥保护设备列表。文件传输由所选的共享文件夹或同步工具负责。"
             elif self.state.mode in ("folder", "account_folder"):
@@ -289,14 +326,26 @@ class DeviceCenter:
         shared = self.mode == "shared"
         first = self._panel()
         self.app._section(first, "cloud", "选择同步方式")
-        self._tabs(first, (("account_folder", "账号同步  ·  免密钥"), ("shared", "密钥同步  ·  免登录")),
-                   "account_folder" if account else "shared" if shared else None, self._mode)
+        self._tabs(first, ((self.mode if account else "account_folder", "账号同步  ·  免密钥"),
+                           ("shared", "密钥同步  ·  免登录")), self.mode, self._mode)
+        if account:
+            sources = tk.Frame(first, bg=CARD)
+            sources.pack(fill="x", pady=(0, p(6)))
+            sources.columnconfigure((0, 1), weight=1, uniform="source")
+            for index, (value, title, symbol) in enumerate((
+                ("account_graph", "登录微软账号", "cloud"), ("account_folder", "本机 OneDrive 目录", "screen"),
+            )):
+                selected = self.mode == value
+                self._button(sources, title, partial(self._mode, value), symbol=symbol, pixels=36, bold=True,
+                             fg=BLUE if selected else INK, fill="#283b70" if selected else SOFT).grid(
+                                 row=0, column=index, sticky="ew", padx=p(3))
+            self.caption(first, "两个入口使用独立目录。各设备请选择相同入口，并使用同一个账号。",
+                         justify="left", wraplength=p(480)).pack(anchor="w", pady=(p(1), p(5)))
         row = tk.Frame(first, bg=CARD)
         row.pack(fill="x")
         if self.mode == "account_folder":
-            self.caption(row, "Windows OneDrive", bold=True, fg=INK, size=10).pack(side="left")
-            self._button(row, "应用内登录", lambda: self._mode("account_graph"),
-                         fg=BLUE, fill=CARD, pixels=28).pack(side="right")
+            self.caption(row, "使用 Windows 已登录的 OneDrive，无需客户端 ID。",
+                         fg=INK).pack(side="left")
             self._button(row, "重新检测", self._discover, fg=BLUE, fill=CARD, pixels=28,
                          symbol="history").pack(side="right")
             if self.roots:
@@ -309,11 +358,10 @@ class DeviceCenter:
                 else:
                     self.caption(first, self.location.get(), fg=BLUE, wraplength=p(507),
                                  justify="left").pack(anchor="w", pady=p(5))
-                hint = "两端选择同一个私人账号。程序会自动添加本机并读取已有设备。"
             else:
                 hint = "请先在 Windows 登录 OneDrive，再点「重新检测」。" if self.roots == [] else "正在检测文件夹…"
-            self.caption(first, hint, fg=SECONDARY if self.roots else _WARN, wraplength=p(502),
-                         justify="left").pack(anchor="w", pady=(p(2), 0))
+                self.caption(first, hint, fg=_WARN, wraplength=p(480),
+                             justify="left").pack(anchor="w", pady=(p(2), 0))
         elif shared:
             self.caption(row, "共享文件夹或同步目录", size=10, fg=INK, bold=True).pack(side="left")
             self._button(row, "选择目录", self._select_directory, fg=BLUE, pixels=30).pack(side="right")
@@ -322,20 +370,27 @@ class DeviceCenter:
             self.caption(first, "两端须能读写同一份目录。无需 OneDrive，密钥仅用于加密和解密。", justify="left",
                          wraplength=p(507)).pack(anchor="w")
         else:
-            title = "个人 Microsoft 账号" if account else "恢复 v1.6 应用内列表"
-            self.caption(row, title, fg=INK, bold=True, size=10).pack(side="left")
-            self._button(row, "返回 OneDrive 文件夹", lambda: self._mode("account_folder"),
-                         fg=BLUE, pixels=28, fill=CARD).pack(side="right")
-            self.caption(first, "应用程序（客户端）ID  ·  两端须使用同一注册应用", justify="left",
-                         wraplength=p(507)).pack(anchor="w", pady=(p(4), p(5)))
+            self.caption(row, "公开客户端 ID  ·  仅限个人微软账号" if account else "恢复 v1.6 应用内列表",
+                         fg=INK, bold=True, size=10).pack(side="left")
+            if account:
+                self.action(row, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
+                            pixels=26, fg=BLUE, fill=CARD).pack(side="right")
+            else:
+                self._button(row, "返回 OneDrive 文件夹", lambda: self._mode("account_folder"),
+                             fg=BLUE, pixels=28, fill=CARD).pack(side="right")
+                self.caption(first, "应用程序（客户端）ID  ·  两端须使用同一注册应用", justify="left",
+                             wraplength=p(480)).pack(anchor="w", pady=(p(4), p(5)))
             self._input(first, self.app_id)
             links = tk.Frame(first, bg=CARD)
             links.pack(fill="x", pady=(p(4), 0))
-            self.action(links, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
-                        pixels=26, fg=BLUE, fill=CARD).pack(side="left")
             if account:
+                self.caption(links, "各端填写同一应用 ID，请勿输入客户端密钥。",
+                             justify="left", wraplength=p(300)).pack(side="left")
                 self._button(links, "恢复 v1.6 应用内列表", lambda: self._mode("graph"), fg=BLUE,
                              pixels=26, fill=CARD).pack(side="right")
+            else:
+                self.action(links, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
+                            pixels=26, fg=BLUE, fill=CARD).pack(side="left")
 
         second = self._panel()
         self.app._section(second, "screen" if account else "shield", "添加这台电脑" if account else "加密设备列表")
@@ -346,7 +401,7 @@ class DeviceCenter:
         if account:
             self.caption(second, "设备码和名称以明文保存在 OneDrive，由账号和目录权限保护。请勿共享该目录。",
                          wraplength=p(505), justify="left").pack(anchor="w", pady=(p(10), 0))
-            text = "启用账号同步" if self.mode == "account_folder" else "登录 Microsoft 并启用账号同步"
+            text = "启用账号同步" if self.mode == "account_folder" else "登录微软账号并同步"
         elif shared and self.create:
             self.caption(second, "第一台电脑创建列表后，请保存同步密钥。").pack(anchor="w", pady=(p(10), 0))
             text = "创建列表并添加本机"
@@ -392,6 +447,9 @@ class DeviceCenter:
         self._button(title, "刷新", self.refresh, symbol="history", fg=BLUE).pack(side="right")
         if state.mode in ("graph", "account_graph"):
             self._button(title, "重新登录", lambda: self.refresh(True), fg=BLUE, fill=CARD).pack(side="right", padx=p(7))
+        if state.uses_account and self.did in state.items:
+            self._button(title, "同步手机配对", self._mobile, symbol="qr", fg=BLUE,
+                         fill="#283b70").pack(side="right", padx=p(7))
         checked = time.strftime("%m-%d %H:%M", time.localtime(state.checked)) if state.checked else "尚未完成"
         what = "应用内 OneDrive" if state.mode in ("graph", "account_graph") else (
             "共享目录" if state.mode == "shared" else "Windows OneDrive")

@@ -1,0 +1,153 @@
+package io.pureview.remote;
+
+import java.net.Proxy;
+import java.security.GeneralSecurityException;
+import java.security.cert.CertificateException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import okio.ByteString;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public final class RemoteSessionTest implements RemoteSession.Listener {
+    private static final String MESH = "https://10.126.126.1:8443/" + PairingTest.SECURITY + "&mesh=1";
+    private static final String STREAM = "{\"type\":\"video_init\",\"stream\":{\"width\":1280}}";
+    private static final String OK = "{\"type\":\"auth_ok\"}";
+    private static final ByteString FRAME = ByteString.decodeHex("0101012345ff000000000000000000000001abcdef");
+
+    private static final class FakeSocket implements WebSocket, WebSocket.Factory {
+        final CountDownLatch ready = new CountDownLatch(1);
+        final List<String> text = new ArrayList<>();
+        final List<ByteString> packets = new ArrayList<>();
+        Request request;
+        WebSocketListener receive;
+        boolean closed;
+
+        @Override public WebSocket newWebSocket(Request request, WebSocketListener listener) {
+            this.request = request;
+            this.receive = listener;
+            ready.countDown();
+            return this;
+        }
+        @Override public Request request() { return request; }
+        @Override public long queueSize() { return 0; }
+        @Override public boolean send(String s) { text.add(s); return true; }
+        @Override public boolean send(ByteString bytes) { packets.add(bytes); return true; }
+        @Override public boolean close(int code, String reason) { closed = true; return true; }
+        @Override public void cancel() { closed = true; }
+    }
+
+    private final FakeSocket ws = new FakeSocket();
+    private final Pairing target = Pairing.parse(PairingTest.LINK);
+    private RemoteSession session;
+    private int authenticated, width, closures, notices;
+    private byte[] video;
+    private String reason;
+
+    @Override public void onStatus(String text) { notices++; }
+    @Override public void onAuthenticated() { authenticated++; }
+    @Override public void onStream(JSONObject stream) { width = stream.optInt("width"); }
+    @Override public void onVideo(byte[] packet) { video = packet; }
+    @Override public void onClosed(String message) { closures++; reason = message; }
+
+    @After public void disconnect() {
+        if (session != null) session.close();
+    }
+
+    private void begin(String mode, String value) throws Exception {
+        session = new RemoteSession(target, this, ws);
+        session.connect(mode, value);
+        assertTrue(ws.ready.await(3, TimeUnit.SECONDS));
+        assertEquals("https://192.168.1.20:8443/ws", ws.request.url().toString());
+        ws.receive.onOpen(ws, null);
+    }
+
+    @Test public void requiresLocalGrantThenAcksFramesAndReleasesOnClose() throws Exception {
+        begin("token", target.token);
+        assertEquals(target.token, new JSONObject(ws.text.get(0)).getString("token"));
+        ws.receive.onMessage(ws, "{\"type\":\"auth_pending\"}");
+        assertEquals(2, notices);
+        assertEquals(0, authenticated);
+        session.sendJson(new JSONObject().put("type", "key"));
+        session.send(new byte[]{0x12, 1, 1});
+        ws.receive.onMessage(ws, STREAM);
+        ws.receive.onMessage(ws, FRAME);
+        assertEquals(1, ws.text.size());
+        assertTrue(ws.packets.isEmpty());
+        assertNull(video);
+        assertEquals(0, width);
+
+        ws.receive.onMessage(ws, OK);
+        assertEquals(1, authenticated);
+        ws.receive.onMessage(ws, STREAM);
+        assertEquals(1280, width);
+        ws.receive.onMessage(ws, ByteString.decodeHex("0102"));
+        assertNull(video);
+        ws.receive.onMessage(ws, FRAME);
+        assertArrayEquals(FRAME.toByteArray(), video);
+        assertEquals(ByteString.decodeHex("14012345ff"), ws.packets.get(0));
+        session.send(new byte[]{0x12, 1, 1});
+        assertEquals(2, ws.packets.size());
+        session.close();
+        assertEquals("release_all", new JSONObject(ws.text.get(ws.text.size() - 1)).getString("type"));
+        session.send(new byte[]{0x12, 1, 1});
+        assertEquals(2, ws.packets.size());
+        assertTrue(ws.closed);
+        ws.receive.onClosed(ws, 1000, "remote");
+        assertEquals(1, closures);
+    }
+
+    @Test public void rejectsEarlyGrantWithoutPasswordChallenge() throws Exception {
+        begin("password", "private-password");
+        assertFalse(ws.text.get(0).contains("private-password"));
+        ws.receive.onMessage(ws, OK);
+        assertEquals(0, authenticated);
+        assertTrue(ws.closed);
+        assertEquals(1, closures);
+    }
+
+    @Test public void answerIsSentOnlyForTheScannedDevice() throws Exception {
+        begin("password", "private-password");
+        String challenge = new JSONObject().put("type", "auth_challenge").put("proof_mode", "password")
+                .put("device_id", "22223333").put("nonce", "ab".repeat(32)).toString();
+        ws.receive.onMessage(ws, challenge);
+        assertTrue(ws.closed);
+        assertEquals(1, ws.text.size());
+        assertEquals(0, authenticated);
+    }
+
+    @Test public void noRetryOrRemoteErrorEchoAfterFailure() throws Exception {
+        begin("pin", "833322");
+        ws.receive.onMessage(ws, "{\"type\":\"auth_fail\",\"reason\":\"do-not-display-833322\"}");
+        assertFalse(reason.contains("833322"));
+        ws.receive.onMessage(ws, OK);
+        assertEquals(0, authenticated);
+        assertEquals(1, closures);
+        assertThrows(IllegalStateException.class, () -> session.connect("pin", "833322"));
+    }
+
+    @Test public void meshOnlyUsesLocalForwarderAndPinnedTls() throws Exception {
+        Pairing mesh = Pairing.parse(MESH);
+        assertThrows(IllegalArgumentException.class, () -> new RemoteSession(mesh, this));
+        assertThrows(IllegalArgumentException.class, () -> new RemoteSession(mesh, this, 65536));
+        assertThrows(IllegalArgumentException.class, () -> new RemoteSession(target, this, 9000));
+        assertThrows(GeneralSecurityException.class, () -> RemoteSession.client(mesh, 0));
+        OkHttpClient client = RemoteSession.client(mesh, 23456);
+        assertTrue(client.socketFactory() instanceof RemoteSession.LoopbackTransport);
+        assertEquals(Proxy.NO_PROXY, client.proxy());
+        assertFalse(client.retryOnConnectionFailure());
+        assertFalse(client.followRedirects());
+        assertFalse(client.followSslRedirects());
+        assertSame(new OkHttpClient().hostnameVerifier(), client.hostnameVerifier());
+        assertThrows(CertificateException.class, () -> new RemoteSession.PinnedTrust(mesh)
+                .checkServerTrusted(null, "EC"));
+    }
+}

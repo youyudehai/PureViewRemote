@@ -1,0 +1,198 @@
+package io.pureview.remote;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.security.MessageDigest;
+import java.util.Base64;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSocket;
+import okhttp3.tls.HandshakeCertificates;
+import okhttp3.tls.HeldCertificate;
+import org.junit.After;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public final class MeshLinkTest {
+    private static final String MESH = "https://10.126.126.1:8443/" + PairingTest.SECURITY + "&mesh=1";
+    private static final String PASSWORD = "Windows✓示例🎧!!9";
+    private static final File FAKE = new File("libeasytier_core.so");
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final StubProcess child = new StubProcess();
+    private final Pairing target = Pairing.parse(MESH);
+    private MeshLink link;
+
+    private static final class StubProcess extends Process {
+        volatile boolean stopped;
+        @Override public int exitValue() {
+            if (!stopped) throw new IllegalThreadStateException();
+            return 0;
+        }
+        @Override public void destroy() { stopped = true; }
+        @Override public int waitFor() { return exitValue(); }
+        @Override public OutputStream getOutputStream() { throw new UnsupportedOperationException(); }
+        @Override public InputStream getErrorStream() { throw new UnsupportedOperationException(); }
+        @Override public InputStream getInputStream() { throw new UnsupportedOperationException(); }
+    }
+
+    @After public void cleanup() {
+        if (link != null) link.close();
+        worker.shutdownNow();
+    }
+
+    private int localPort(ProcessBuilder builder) {
+        String route = builder.environment().get("ET_PORT_FORWARD");
+        assertTrue(route.matches("tcp://127\\.0\\.0\\.1:[0-9]+/10\\.126\\.126\\.1:8443"));
+        return Integer.parseInt(route.substring("tcp://127.0.0.1:".length(), route.lastIndexOf('/')));
+    }
+
+    @Test public void matchesWindowsMeshAndKeepsSecretsOutOfCommandLine() {
+        for (String mode : new String[]{"pin", "password"}) {
+            String value = mode.equals("pin") ? "123456" : PASSWORD;
+            link = new MeshLink(target, FAKE, null, builder -> {
+                Map<String, String> env = builder.environment();
+                assertEquals("pv2-2bd62fccce1bc4", env.get("ET_NETWORK_NAME"));
+                assertEquals(mode.equals("pin") ? "be6c7d4bd2a4603b1522116b" : "2100767f31f92315b7164f6d",
+                        env.get("ET_NETWORK_SECRET"));
+                assertEquals("udp://183.230.36.171:11010,tcp://183.230.36.171:11010", env.get("ET_PEERS"));
+                assertFalse(env.containsKey("ET_RPC_PORTAL"));
+                assertFalse(env.containsKey("ET_LISTENERS"));
+                assertEquals("1", env.get("PUREVIEW_PARENT_PIPE"));
+                assertEquals(ProcessBuilder.Redirect.PIPE, builder.redirectInput());
+                assertFalse(env.containsValue(value));
+                assertTrue(localPort(builder) > 0);
+                String local = env.get("ET_IPV4");
+                assertTrue(local.startsWith("10.126.126.") && local.endsWith("/24"));
+                int octet = Integer.parseInt(local.split("[./]")[3]);
+                assertTrue(octet >= 2 && octet <= 254);
+                String cli = String.join(" ", builder.command());
+                for (String sensitive : new String[]{value, target.deviceId, env.get("ET_NETWORK_NAME"),
+                        env.get("ET_NETWORK_SECRET"), env.get("ET_PORT_FORWARD"), "183.230.36.171"}) {
+                    assertFalse(cli.contains(sensitive));
+                }
+                assertEquals(new File("/dev/null"), builder.redirectOutput().file());
+                assertTrue(builder.redirectErrorStream());
+                for (String flag : new String[]{"--no-tun", "--use-smoltcp", "--no-listener",
+                        "--private-mode=true", "--disable-encryption=false", "--disable-upnp=true"}) {
+                    assertTrue(builder.command().contains(flag));
+                }
+                throw new IOException("Untrusted diagnostic " + value);
+            });
+            IOException failure = assertThrows(IOException.class, () -> link.start(mode, value));
+            assertFalse(failure.getMessage().contains(value));
+            assertNull(failure.getCause());
+        }
+    }
+
+    @Test public void rejectsLanAndInvalidAuthBeforeLaunching() {
+        MeshLink.Launcher unexpected = builder -> { throw new AssertionError("must not launch"); };
+        assertThrows(IllegalArgumentException.class, () -> new MeshLink(
+                Pairing.parse(PairingTest.LINK), FAKE, null, unexpected));
+        link = new MeshLink(target, FAKE, null, unexpected);
+        assertThrows(IllegalArgumentException.class, () -> link.start("token", PairingTest.TOKEN));
+        link = new MeshLink(target, FAKE, null, unexpected);
+        link.close();
+        assertThrows(InterruptedException.class, () -> link.start("pin", "123456"));
+    }
+
+    @Test public void cancelsDuringProcessStartup() throws Exception {
+        CountDownLatch starting = new CountDownLatch(1), resume = new CountDownLatch(1);
+        link = new MeshLink(target, FAKE, null, builder -> {
+            starting.countDown();
+            try { assertTrue(resume.await(4, TimeUnit.SECONDS)); }
+            catch (InterruptedException e) { throw new IOException(e); }
+            return child;
+        });
+        Future<Integer> startup = worker.submit(() -> link.start("pin", "123456"));
+        assertTrue(starting.await(4, TimeUnit.SECONDS));
+        link.close();
+        resume.countDown();
+        cancelled(startup);
+    }
+
+    private void cancelled(Future<Integer> startup) {
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> startup.get(2, TimeUnit.SECONDS));
+        assertTrue(failure.getCause() instanceof InterruptedException);
+        assertTrue(child.stopped);
+    }
+
+    private Future<Integer> localProbe(Pairing pairing, ServerSocket listener) throws Exception {
+        listener.setSoTimeout(5000);
+        CountDownLatch bound = new CountDownLatch(1);
+        link = new MeshLink(pairing, FAKE, null, builder -> {
+            listener.bind(new InetSocketAddress("127.0.0.1", localPort(builder)));
+            bound.countDown();
+            return child;
+        });
+        Future<Integer> startup = worker.submit(() -> link.start("pin", "123456"));
+        assertTrue(bound.await(5, TimeUnit.SECONDS));
+        return startup;
+    }
+
+    @Test public void waitsForTlsAndCancelsBlockedHandshake() throws Exception {
+        try (ServerSocket local = new ServerSocket()) {
+            Future<Integer> startup = localProbe(target, local);
+            try (Socket peer = local.accept()) {
+                peer.setSoTimeout(4000);
+                assertEquals(22, peer.getInputStream().read()); // TLS ClientHello
+                assertFalse(startup.isDone());
+                link.close();
+                cancelled(startup);
+            }
+        }
+    }
+
+    @Test public void probeVerifiesComputerAndSendsNoApplicationBytes() throws Exception {
+        probe(true, true);
+    }
+
+    @Test public void refusesDifferentPublicKeyOrAddress() throws Exception {
+        probe(false, true);
+        probe(true, false);
+    }
+
+    private void probe(boolean pinOk, boolean addressOk) throws Exception {
+        HeldCertificate cert = new HeldCertificate.Builder().commonName("Test")
+                .addSubjectAlternativeName(addressOk ? target.host : "127.0.0.1").build();
+        HandshakeCertificates credentials = new HandshakeCertificates.Builder().heldCertificate(cert).build();
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.certificate().getPublicKey().getEncoded());
+        String pin = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        Pairing pc = pinOk ? Pairing.parse(MESH.replace(PairingTest.DIGEST, pin)) : target;
+        child.stopped = false;
+        try (ServerSocket listener = credentials.sslContext().getServerSocketFactory().createServerSocket()) {
+            Future<Integer> startup = localProbe(pc, listener);
+            try (SSLSocket peer = (SSLSocket) listener.accept()) {
+                assertEquals(InetAddress.getByName("127.0.0.1"), peer.getInetAddress());
+                peer.setSoTimeout(4000);
+                try {
+                    peer.startHandshake();
+                    assertEquals(-1, peer.getInputStream().read());
+                } catch (IOException rejected) {
+                    if (pinOk && addressOk) throw rejected;
+                }
+            }
+            if (pinOk && addressOk) {
+                assertEquals(Integer.valueOf(listener.getLocalPort()), startup.get(4, TimeUnit.SECONDS));
+                assertFalse(child.stopped);
+                assertThrows(IllegalStateException.class, () -> link.start("pin", "123456"));
+                link.close();
+            } else {
+                ExecutionException ex = assertThrows(ExecutionException.class, () -> startup.get(4, TimeUnit.SECONDS));
+                assertTrue(ex.getCause() instanceof SSLPeerUnverifiedException);
+            }
+            assertTrue(child.stopped);
+        }
+    }
+}

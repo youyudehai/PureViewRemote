@@ -27,5 +27,20 @@ appearance.txt
 # Private OneDrive directory and local protected profile
 *.pvault
 *.pvlist
+*.pvlink
 onedrive.bin
 onedrive.lock
+
+# Android local SDK, build caches, signed outputs and private keys
+.gradle/
+local.properties
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab
+*.idsig
+*.pem
+signing.properties
+android/app/src/main/jniLibs/
+.idea/

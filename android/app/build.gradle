@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Public certificate hash used by the Microsoft Android platform registration.
+def callbackHash = providers.gradleProperty('androidLoginSignature').getOrElse('oJj4iZCCNcDnuKcRyXqj9Uh+n88=')
+
+android {
+    namespace 'io.pureview.remote'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.pureview.remote'
+        minSdk 26
+        targetSdk 35
+        versionCode 10800
+        versionName '1.8'
+        manifestPlaceholders = [appAuthRedirectScheme: 'msauth', redirectPath: '/' + callbackHash]
+        resValue 'string', 'login_signature', callbackHash
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            debuggable false
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/libeasytier_core.so']
+        }
+        resources.excludes += ['META-INF/versions/**', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA']
+    }
+}
+
+dependencies {
+    implementation 'net.openid:appauth:0.11.1'
+    // ZXing 4.3 only declares core in its POM. Its Activity and permission
+    // handling also use the AndroidX fragment, activity and core APIs.
+    implementation 'androidx.fragment:fragment:1.8.6'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.83'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+    testImplementation 'org.json:json:20250517'
+}
+
+def checkMesh = tasks.register('checkMesh') {
+    doLast {
+        if (!file('src/main/jniLibs/arm64-v8a/libeasytier_core.so').isFile()) {
+            throw new GradleException('Build the Android network component with android/build-mesh.sh first.')
+        }
+    }
+}
+tasks.matching { it.name == 'packageRelease' }.configureEach { dependsOn checkMesh }

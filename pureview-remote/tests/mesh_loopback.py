@@ -1,9 +1,11 @@
 """Windows-only smoke test: python -m tests.mesh_loopback from pureview-remote.
 
 Private endpoints connect directly, via one shared node, then via competing relays.
+The mobile path forwards a real WSS exchange over TCP using ET_PORT_FORWARD.
 No PureView server, user config, desktop, device ID or login is involved.
 """
 
+import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -13,12 +15,17 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
 import time
 from uuid import uuid4
+
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed, InvalidMessage
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
@@ -30,6 +37,7 @@ from node_metrics import measurements
 from relay_metrics import relay_snapshot
 from relay_probe import probe_missing
 from session_path import SessionPath, Transfer
+from tls_cert import create_ssl_context
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK
 
 BIN = ROOT / "bin" / "easytier"
@@ -64,7 +72,7 @@ def _environment(work):
 
 
 @contextmanager
-def _node(work, network, secret, address, rpc, args, *, private=True, automatic=False):
+def _node(work, network, secret, address, rpc, args, *, private=True, automatic=False, tcp_forward=None):
     work.mkdir()
     cmd = [
         str(CORE), "--machine-id", str(uuid4()), "--hostname", work.name,
@@ -78,8 +86,13 @@ def _node(work, network, secret, address, rpc, args, *, private=True, automatic=
         # explicit loopback relay processes can accept connections.
         *([] if automatic else ["--disable-p2p"]), "--private-mode", "true" if private else "false", *args,
     ]
+    env = {**_environment(work), "ET_NETWORK_SECRET": secret}
+    if tcp_forward is not None:
+        # Android passes only this loopback TCP forward, without a CLI override.
+        local_port, service_port = tcp_forward
+        env["ET_PORT_FORWARD"] = f"tcp://{LOCAL}:{local_port}/{HOST_IP}:{service_port}"
     with (work / "errors.txt").open("wb") as errors:
-        proc = subprocess.Popen(cmd, cwd=work, env={**_environment(work), "ET_NETWORK_SECRET": secret},
+        proc = subprocess.Popen(cmd, cwd=work, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
     try:
         yield proc
@@ -131,16 +144,20 @@ def _route_ready(peers, relayed):
     return any(p.get("ipv4") == HOST_IP and p.get("cost") == "relay(2)" for p in peers)
 
 
+def _mesh_ready(nodes, work, rpc):
+    for role, proc in nodes.items():
+        if proc.poll() is not None:
+            raise RuntimeError(f"EasyTier {role} exited with code {proc.returncode}")
+    return _route_ready(_snapshot(work, rpc, "peer"), "relay" in nodes)
+
+
 def _verify(nodes, work, rpc, service, probe, forward):
     probe.connect((LOCAL, forward))
     deadline = time.monotonic() + 25
     relayed = "relay" in nodes
     ready = received = False
     while time.monotonic() < deadline:
-        for role, proc in nodes.items():
-            if proc.poll() is not None:
-                raise RuntimeError(f"EasyTier {role} exited with code {proc.returncode}")
-        ready = _route_ready(_snapshot(work, rpc, "peer"), relayed)
+        ready = _mesh_ready(nodes, work, rpc)
         if not ready:
             time.sleep(0.35)
             continue
@@ -163,11 +180,55 @@ def _verify(nodes, work, rpc, service, probe, forward):
     raise RuntimeError(f"Loopback mesh timed out (relay={relayed}, route={ready}, hello={received})")
 
 
-def _round_trip(work, *, relayed):
+async def _verify_wss(work, service, forward):
+    """Exercise the Android /ws address, TLS name and a multi-segment exchange."""
+    certs = work / "test-certs"
+    server_tls = create_ssl_context(ips=[HOST_IP], certs_dir=certs)
+    client_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_tls.load_verify_locations(cafile=str(certs / "server.crt"))
+    authority = f"{HOST_IP}:{service.getsockname()[1]}"
+    request, response = secrets.token_bytes(4096), secrets.token_bytes(8192)
+
+    async def handler(ws):
+        if (ws.remote_address[0] != LOCAL or ws.request.path != "/ws"
+                or ws.request.headers.get("Host") != authority):
+            raise RuntimeError("Unexpected forwarded WebSocket connection")
+        if await asyncio.wait_for(ws.recv(), 3) != request:
+            raise RuntimeError("Unexpected forwarded WebSocket request")
+        await ws.send(response)
+
+    # No proxy lookup or physical connection to HOST_IP. The URI and TLS name
+    # use the mesh IP, while the only TCP destination is the local forwarder.
+    async with serve(handler, sock=service, ssl=server_tls, compression=None,
+                     open_timeout=3, close_timeout=1):
+        deadline = time.monotonic() + 12
+        while True:
+            try:
+                async with connect(f"wss://{authority}/ws", host=LOCAL, port=forward, proxy=None,
+                                   ssl=client_tls, server_hostname=HOST_IP, compression=None,
+                                   open_timeout=3, close_timeout=1) as ws:
+                    await ws.send(request)
+                    if await asyncio.wait_for(ws.recv(), 3) != response:
+                        raise RuntimeError("Unexpected forwarded WebSocket response")
+                    return
+            except ssl.SSLCertVerificationError:
+                raise
+            except (OSError, InvalidMessage, ConnectionClosed):
+                # The route can be visible before the local forwarder is usable.
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.25)
+
+
+def _round_trip(work, *, relayed, mobile=False):
     work.mkdir()
-    with _local_socket() as service, _local_socket() as probe, ExitStack() as stack:
-        host_rpc, client_rpc, relay_rpc = _ports(socket.SOCK_STREAM, 3)
-        listener, forward = _ports(socket.SOCK_DGRAM, 2)
+    with ExitStack() as stack:
+        service = stack.enter_context(_local_socket(socket.SOCK_STREAM if mobile else socket.SOCK_DGRAM))
+        if not mobile:
+            # Reserve the UDP source before choosing the listener and forward ports.
+            probe = stack.enter_context(_local_socket())
+        host_rpc, client_rpc, relay_rpc, tcp_port = _ports(socket.SOCK_STREAM, 4)
+        listener, udp_port = _ports(socket.SOCK_DGRAM, 2)
         network = "pv-test-" + secrets.token_hex(8)
         secret = secrets.token_hex(32)
         client_ip = f"10.126.126.{2 + secrets.randbelow(253)}"
@@ -185,11 +246,24 @@ def _round_trip(work, *, relayed):
         nodes["host"] = stack.enter_context(_node(
             work / "pv-host", network, secret, HOST_IP, host_rpc, outbound if relayed else ["-l", endpoint],
         ))
+        port = service.getsockname()[1]
+        if mobile:
+            nodes["client"] = stack.enter_context(_node(
+                work / "pv-client", network, secret, client_ip, client_rpc, outbound,
+                tcp_forward=(tcp_port, port),
+            ))
+            deadline = time.monotonic() + 25
+            while not _mesh_ready(nodes, work, client_rpc):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Mobile loopback route timed out (relay={relayed})")
+                time.sleep(0.35)
+            asyncio.run(_verify_wss(work, service, tcp_port))
+            return
         nodes["client"] = stack.enter_context(_node(
             work / "pv-client", network, secret, client_ip, client_rpc,
-            [*outbound, "--port-forward", f"udp://{LOCAL}:{forward}/{HOST_IP}:{service.getsockname()[1]}"],
+            [*outbound, "--port-forward", f"udp://{LOCAL}:{udp_port}/{HOST_IP}:{port}"],
         ))
-        _verify(nodes, work, client_rpc, service, probe, forward)
+        _verify(nodes, work, client_rpc, service, probe, udp_port)
         if not relayed:
             _check_live_snapshot(work, client_rpc, (), 0, ())
 
@@ -560,6 +634,9 @@ def main():
         print("EasyTier v2.6.4 loopback: private direct peer and forwarded UDP HELLO verified")
         _round_trip(work / "relay", relayed=True)
         print("EasyTier v2.6.4 loopback: private endpoints, shared relay(2) and forwarded UDP HELLO verified")
+        for path in ("direct", "relay"):
+            _round_trip(work / f"mobile-{path}", relayed=path == "relay", mobile=True)
+            print(f"EasyTier v2.6.4 loopback: {path} ET_PORT_FORWARD TCP and WSS /ws verified")
         _competing_relays(work / "competing")
         _standalone_probe(work / "probe")
         _parallel_manual_path(work / "manual")

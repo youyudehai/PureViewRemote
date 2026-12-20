@@ -1,0 +1,155 @@
+package io.pureview.remote;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+
+/** PureView WebCodecs packets. Only the access unit, in Android's framing, enters MediaCodec. */
+final class VideoFormat {
+    static final int HEADER = 18;
+    static final int MAX_PACKET = 8 * 1024 * 1024;
+    static final int MAX_DESCRIPTION = 128 * 1024;
+    private static final byte[] START = {0, 0, 0, 1};
+
+    final String mime;
+    final byte[] csd0;
+    final byte[] csd1;
+    private final int lengthBytes;
+
+    private VideoFormat(String mime, byte[] csd0, byte[] csd1, int lengthBytes) {
+        this.mime = mime;
+        this.csd0 = csd0;
+        this.csd1 = csd1;
+        this.lengthBytes = lengthBytes;
+    }
+
+    private static void check(boolean valid) {
+        if (!valid) throw new IllegalArgumentException("Invalid video stream");
+    }
+
+    static VideoFormat parse(String codec, byte[] config) {
+        check(config.length <= MAX_DESCRIPTION);
+        String tag = codec.contains(".") ? codec.substring(0, codec.indexOf('.')) : codec;
+        if ("av01".equals(tag)) {
+            // av1C is the complete decoder configuration record. AV1 samples are already OBUs.
+            check(config.length == 0 || (config.length >= 4 && (config[0] & 255) == 0x81));
+            return new VideoFormat("video/av01", config, null, 0);
+        }
+        boolean hevc = "hvc1".equals(tag) || "hev1".equals(tag);
+        check(hevc || "avc1".equals(tag) || "avc3".equals(tag));
+        if (config.length == 0) {
+            // Only accept in-band Annex B when there is no MP4 configuration record.
+            return new VideoFormat(hevc ? "video/hevc" : "video/avc", config, null, -1);
+        }
+        check(config[0] == 1 && config.length >= (hevc ? 23 : 7));
+        ByteBuffer in = ByteBuffer.wrap(config);
+        int length = (config[hevc ? 21 : 4] & 3) + 1;
+        check(length != 3);
+        ByteArrayOutputStream sps = new ByteArrayOutputStream();
+        ByteArrayOutputStream pps = new ByteArrayOutputStream();
+        if (!hevc) {
+            in.position(5);
+            readSets(in, in.get() & 31, false, 7, sps);
+            check(in.hasRemaining());
+            readSets(in, in.get() & 255, false, 8, pps);
+            check(sps.size() > 0 && pps.size() > 0);
+            return new VideoFormat("video/avc", sps.toByteArray(), pps.toByteArray(), length);
+        }
+        ByteArrayOutputStream vps = new ByteArrayOutputStream();
+        in.position(22);
+        int arrays = in.get() & 255;
+        for (int i = 0; i < arrays; i++) {
+            check(in.remaining() >= 3);
+            int type = in.get() & 63;
+            ByteArrayOutputStream out = type == 32 ? vps : type == 33 ? sps : type == 34 ? pps : null;
+            readSets(in, in.getShort() & 65535, true, type, out);
+        }
+        check(vps.size() > 0 && sps.size() > 0 && pps.size() > 0 && !in.hasRemaining());
+        // HEVC uses a single csd-0 in VPS, SPS, PPS order, regardless of hvcC array order.
+        vps.write(sps.toByteArray(), 0, sps.size());
+        vps.write(pps.toByteArray(), 0, pps.size());
+        return new VideoFormat("video/hevc", vps.toByteArray(), null, length);
+    }
+
+    private static void readSets(ByteBuffer in, int count, boolean hevc, int type, ByteArrayOutputStream out) {
+        for (int n = 0; n < count; n++) {
+            check(in.remaining() >= 2);
+            int length = in.getShort() & 65535;
+            check(length >= (hevc ? 2 : 1) && length <= in.remaining());
+            int first = in.get(in.position()) & 255;
+            check((hevc ? (first >> 1) & 63 : first & 31) == type);
+            if (out != null) {
+                out.write(START, 0, START.length);
+                out.write(in.array(), in.position(), length);
+            }
+            in.position(in.position() + length);
+        }
+    }
+
+    static boolean valid(byte[] packet) {
+        return packet != null && packet.length > HEADER && packet.length <= MAX_PACKET
+                && packet[0] == 1 && (packet[1] & ~1) == 0 && packet[10] >= 0;
+    }
+
+    /** Write directly to the decoder input without allocating another frame-sized buffer. */
+    long writeSample(byte[] packet, ByteBuffer destination) {
+        check(valid(packet));
+        ByteBuffer in = ByteBuffer.wrap(packet);
+        long pts = in.getLong(10);
+        in.position(HEADER);
+        if (lengthBytes <= 0) {
+            if (lengthBytes < 0) {
+                check(in.remaining() > 3 && packet[HEADER] == 0 && packet[HEADER + 1] == 0
+                        && (packet[HEADER + 2] == 1 || (in.remaining() > 4 && in.getInt(HEADER) == 1)));
+            }
+            check(in.remaining() <= destination.remaining());
+            destination.put(in);
+        } else {
+            while (in.hasRemaining()) {
+                check(in.remaining() >= lengthBytes);
+                int size = 0;
+                for (int i = 0; i < lengthBytes; i++) size = (size << 8) | (in.get() & 255);
+                check(size > 0 && size <= in.remaining() && size <= destination.remaining() - 4);
+                destination.put(START);
+                destination.put(packet, in.position(), size);
+                in.position(in.position() + size);
+            }
+        }
+        return pts;
+    }
+
+    /** Called under the player's queue lock. Never resume from a delta after dropping its reference. */
+    static final class Frames {
+        private static final int MAX_FRAMES = 6;
+        private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
+        private int bytes, next;
+        private boolean needsKey = true;
+
+        boolean offer(byte[] packet) {
+            if (!valid(packet)) {
+                needsKey = true;
+                return false;
+            }
+            int seq = ByteBuffer.wrap(packet).getInt(2);
+            if ((packet[1] & 1) != 0) {
+                queue.clear();
+                bytes = 0;
+                needsKey = false;
+            } else if (needsKey || seq != next || queue.size() >= MAX_FRAMES
+                    || bytes + packet.length > MAX_PACKET) {
+                needsKey = true;
+                return false;
+            }
+            next = seq + 1;
+            queue.addLast(packet);
+            bytes += packet.length;
+            return true;
+        }
+
+        byte[] poll() {
+            byte[] data = queue.pollFirst();
+            if (data != null) bytes -= data.length;
+            return data;
+        }
+    }
+}
