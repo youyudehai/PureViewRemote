@@ -23,19 +23,26 @@ _START_CODE = re.compile(rb"\x00\x00\x01")
 _RATE_TIMEOUT = 1.2
 
 
-def compatible(cfg: VideoConfig, enc_name: str, native_only: bool, hdr: bool) -> bool:
-    # FFmpeg still owns HDR, AV1, 4:4:4, cursor compositing and web containers.
+def compatible(cfg: VideoConfig, enc_name: str, native_only: bool) -> bool:
+    # HDR being enabled in Windows doesn't imply the viewer wants tone mapping.
+    # The off path negotiates BGRA, the explicitly selected GPU path requires FP16.
     return (native_only and cfg.capture_backend in ("auto", "ddagrab")
-            and cfg.hdr_mode == "off" and not hdr and not cfg.draw_mouse
+            and cfg.hdr_mode in ("off", "sdr") and not cfg.draw_mouse
             and cfg.chroma == "420" and cfg.codec in ("h264", "hevc")
             and enc_name == cfg.codec + "_nvenc")
 
 
 def command(helper: Path, cfg: VideoConfig, monitor: MonitorInfo,
-            dimensions: tuple[int, int]) -> list[str]:
-    return [str(helper), "--device", monitor.device, "--width", str(dimensions[0]),
+            dimensions: tuple[int, int], *, white_nits: float) -> list[str]:
+    args = [str(helper), "--device", monitor.device, "--width", str(dimensions[0]),
             "--height", str(dimensions[1]), "--fps", str(cfg.fps), "--mbps", str(cfg.bitrate_mbps),
             "--codec", cfg.codec, "--preset", cfg.preset, "--gop", str(cfg.fps * cfg.gop_seconds)]
+    if cfg.hdr_mode == "sdr":
+        # Milli-nits avoid locale-sensitive decimal parsing in the C++ helper.
+        if not 40 <= white_nits <= 10_000:
+            raise ValueError("Invalid reference white")
+        args += ["--hdr-white", str(round(white_nits * 1000))]
+    return args
 
 
 def _has_headers(data: bytes, hevc: bool) -> bool:

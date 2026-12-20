@@ -109,7 +109,8 @@ class VideoEncoderPipeline:
 
     @property
     def hot_bitrate(self) -> bool:
-        return self._native is not None and self._native.alive and self.active_backend == "nvenc_d3d11"
+        return (self._native is not None and self._native.alive
+                and self.active_backend in ("nvenc_d3d11", "hdr_gpu"))
 
     def request_idr(self) -> bool:
         return self.hot_bitrate and self._native.request_idr()
@@ -368,6 +369,11 @@ class VideoEncoderPipeline:
             # through bitrate, codec and resolution changes in this session.
             if new_config.hdr_mode != "off" and new_config.hdr_mode != self.config.hdr_mode:
                 self._hdr_device = None
+            if (new_config.hdr_mode != self.config.hdr_mode or
+                    new_config.monitor_index != self.config.monitor_index):
+                # FP16 and BGRA use different duplication interfaces. Failure of
+                # either one must not disable the other or another display.
+                self._native_failed = False
             self.config = new_config
         if was_running:
             await self.start()
@@ -471,6 +477,8 @@ class VideoEncoderPipeline:
         elif self._hdr_device != mon.device:
             try:
                 self._hdr_info = await asyncio.to_thread(get_hdr_info, mon.device)
+                if not 40 <= self._hdr_info.sdr_white_nits <= 10_000:
+                    self._hdr_info = HdrInfo(enabled=self._hdr_info.enabled)
             except Exception:
                 # A missing Windows display API must not block normal capture.
                 log.warning("Could not query display HDR state", exc_info=True)
@@ -491,6 +499,7 @@ class VideoEncoderPipeline:
             "hdr_detected": self._hdr_info.enabled,
             "hdr_white_nits": float(self._hdr_info.sdr_white_nits),
             "encoder": enc_label,
+            "native_nvenc": self._native is not None,
             "hot_bitrate": self.hot_bitrate,
             "monitor": mon.to_dict(),
             "fps_target": self.config.fps,
@@ -500,7 +509,7 @@ class VideoEncoderPipeline:
         })
 
     async def _run_loop(self) -> None:
-        """Runs FFmpeg with automatic ddagrab -> gdigrab fallback and crash recovery."""
+        """Try the native GPU path before the equivalent FFmpeg fallback chain."""
         mon = self.get_monitor()
         self.active_monitor = mon
         # A cold capability probe launches several subprocesses. Keep controls responsive.
@@ -514,11 +523,13 @@ class VideoEncoderPipeline:
         while not self._stop_event.is_set():
             backend = backends[min(backend_idx, len(backends) - 1)]
             helper = get_nvenc_helper()
-            direct = (not self._native_failed and backend == "ddagrab" and bool(mon.device)
-                      and native_encode.compatible(self.config, enc_name, self.native_only, self._hdr_info.enabled)
+            direct = (not self._native_failed and backend_idx == 0 and bool(mon.device)
+                      and native_encode.compatible(self.config, enc_name, self.native_only)
                       and helper.is_file())
             if direct:
-                backend = "nvenc_d3d11"
+                # Keep hdr_gpu on the wire so older viewers also identify the
+                # actual conversion. Only a valid first IDR publishes success.
+                backend = "hdr_gpu" if self.config.hdr_mode == "sdr" else "nvenc_d3d11"
             self.init_info = None
             self.active_backend = ""
             self.active_encoder = ""
@@ -540,7 +551,8 @@ class VideoEncoderPipeline:
                                 stderr_lines.pop(0)
 
                 if direct:
-                    cmd = native_encode.command(helper, self.config, mon, self._dimensions(mon))
+                    cmd = native_encode.command(helper, self.config, mon, self._dimensions(mon),
+                                                white_nits=self._hdr_info.sdr_white_nits)
                     self._native = await native_encode.NativeSession.launch(cmd)
                     proc = self._native.proc
                     samples = native_encode.samples(proc.stdout, self.config.codec, *self._dimensions(mon))

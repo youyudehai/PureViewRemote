@@ -1335,8 +1335,18 @@ class NativeRemoteViewer(ViewerPath):
             if isinstance(white, (float, int)) and 0 < white < 10000:
                 source += f" · SDR 参考白 {white:.0f} 尼特"
         if path:
-            self._hdr_status = f" [HDR→SDR {path}]"
+            label = path
             actual = f"{path} 正在将 HDR 转为 SDR"
+            # Both pipelines report hdr_gpu to legacy viewers. Only trust
+            # capabilities confirmed together for this stream generation.
+            if path == "GPU":
+                if runtime.get("native_nvenc") is True and runtime.get("hot_bitrate") is True:
+                    label += " · 原生 NVENC 动态调码率"
+                    actual += "\n原生 NVENC 编码 · 支持动态调码率"
+                elif runtime.get("native_nvenc") is False:
+                    label += " · FFmpeg"
+                    actual += "\nFFmpeg 编码 · 调整码率可能短暂停帧"
+            self._hdr_status = f" [HDR→SDR {label}]"
         elif runtime.get("hdr_fallback"):
             self._hdr_status = " [HDR 转换失败，已回退]"
             actual = "转换失败，已恢复普通画面"
@@ -1538,7 +1548,7 @@ class NativeRemoteViewer(ViewerPath):
             hdr_row = tk.Frame(pad, bg=BG)
             hdr_row.pack(fill="x")
             hdr_row.columnconfigure((0, 1), weight=1, uniform="hdr")
-            hdr_hint = tk.Label(pad, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
+            hdr_hint = tk.Label(pad, name="hdr_status", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
                                 wraplength=min(480, max(240, win.winfo_screenwidth() - 90)))
             hdr_hint.pack(anchor="w", pady=(4, 8))
 
@@ -2203,7 +2213,7 @@ class NativeRemoteViewer(ViewerPath):
                 # Show the onset and end of a stall without waiting for the next FPS sample.
                 gap = self._frame_gap_text(now_t)
                 stale = last_pong is None or now_t - last_pong[0] > 2
-                title_state = (self.link_label, self.authenticated, stale, bool(gap))
+                title_state = (self.link_label, self.authenticated, stale, bool(gap), self._hdr_status)
                 if refresh_stats or title_state != last_title_state:
                     last_title_state = title_state
                     mode_tag = f" · {self.link_label}" if self.link_label else ""
@@ -2216,8 +2226,9 @@ class NativeRemoteViewer(ViewerPath):
                                       "自定义" if self.video_config.get("width") else "被控端原画")
                         title = (
                             f"PureView {size_label}{mode_tag} | {self.video_w}×{self.video_h} · {self.render_fps} FPS · "
-                            f"网络 RTT {live}{gap_tag}{self._viewer_stats.summary.title_suffix()} · {self.cur_mbps} Mbps · {self.codec_label}"
-                            f"{self._hdr_status}{self._settings_notice}{self._congestion_notice}{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
+                            f"网络 RTT {live}{gap_tag}{self._hdr_status}{self._viewer_stats.summary.title_suffix()} · "
+                            f"{self.cur_mbps} Mbps · {self.codec_label}{self._settings_notice}{self._congestion_notice}"
+                            f"{lock_tag}{mute_tag} | [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
                         )
                     else:
                         title = f"PureView{mode_tag} | {self.auth_status}"

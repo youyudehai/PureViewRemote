@@ -10,6 +10,7 @@ struct Options {
     UINT width, height, fps, mbps, gop;
     bool hevc;
     GUID preset;
+    UINT hdrWhiteMilliNits = 0; // 0 selects unmodified BGRA desktop capture.
 };
 
 inline void setBitrate(NV_ENC_CONFIG& cfg, UINT mbps, UINT fps) {

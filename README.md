@@ -2,15 +2,22 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v1.9.1](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
 
-## v1.9 画面流畅度与延迟诊断
+## Windows v1.9.1 · HDR 校色与启动权限
 
-建议两端都升级。想保留 4K 细节，先选「被控端原画」。连接后连续拖动窗口或滚动网页约 10 秒，在 Windows 远控窗口按 **F8 → 展开详情**。对比网络 RTT、实际提交的新帧 FPS、最长帧间隔和本机处理 P95，能帮助判断卡顿发生在哪一段。[查看读数含义和排查步骤](pureview-remote/README.md#画质与延迟)
+此次只更新 Windows。请先从系统托盘退出旧版，再替换两台电脑上的 EXE。安卓继续使用 v1.9。
 
-- **Windows 被控端**在兼容的 NVIDIA 显卡上可直接用 D3D11 采集、转换并交给 NVENC 编码。仅调整码率时可保持编码器运行。需使用 SDR、H.264 或 HEVC、4:2:0、单光标，且只有 Windows 原生 UDP 控制端在线。其他组合自动使用 FFmpeg。
+- **被控端可以保持 Windows HDR 开启。** 画面发白时点击提示，或按 **F8 → 开启 HDR → SDR**。兼容的 NVIDIA 显卡可以在 GPU 上完成校色，并使用原生 NVENC 动态调码率。传输的是 SDR 视频，默认仍由你决定是否转换。[查看转换状态和回退方式](pureview-remote/README.md#hdr-画面发白或过曝)
+- **4K 屏幕建议先试「被控端原画」、HEVC、4:2:0、60 FPS、单光标。** 只有 Windows 原生 UDP 控制端观看时才尝试原生 NVENC。按 **F8 → 展开详情** 核对动态调码率是否可用。[查看硬件和设置条件](pureview-remote/README.md#确认动态调码率是否可用)
+- **反复看到 Windows 提示时**，打开 **节点设置 → 权限检查**，查看当前启动权限、兼容性标记和 EasyTier 组件目录类型。普通权限下，单文件版会复用校验通过的 EasyTier 组件目录。首次运行或组件更新后仍可能需要系统确认。[区分管理员权限和防火墙提示](pureview-remote/README.md#启动权限与系统提示)
+
+## 画面流畅度与延迟诊断
+
+连接后连续拖动窗口或滚动网页约 10 秒，在 Windows 远控窗口按 **F8 → 展开详情**。对比网络 RTT、实际提交的新帧 FPS、最长帧间隔和本机处理 P95，能帮助判断卡顿发生在哪一段。[查看读数含义和排查步骤](pureview-remote/README.md#画质与延迟)
+
 - **Windows 控制端**把收包与解码分到不同线程，限制旧帧积压。中继连接会结合视频丢失、实际帧率和本机解码负载调整码率，尽量保留分辨率，线路恢复后逐步尝试提高清晰度。
 - **安卓控制端**在标题栏显示画面 FPS 和「收帧到解码」耗时。视频积压时减少连续回放旧画面的情况，缺失参考帧时尝试自动重新同步。[手机端如何排查卡顿](android/README.md#画面流畅度与恢复)
 
@@ -83,13 +90,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.9.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.9.1`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `1.9.2`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v1.9.2`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v1.9.1
-git push origin refs/tags/v1.9.1
+git tag v1.9.2
+git push origin refs/tags/v1.9.2
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

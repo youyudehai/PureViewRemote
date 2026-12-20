@@ -4,14 +4,16 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include "hdr_desktop.h"
+#include "hdr_tonemap.h"
 
 namespace pv {
 using Microsoft::WRL::ComPtr;
@@ -39,6 +41,7 @@ inline ComPtr<ID3D11Texture2D> texture(ID3D11Device* gpu, UINT w, UINT h, DXGI_F
 }
 
 class Desktop {
+    std::unique_ptr<HdrDesktop> hdr_;
     ComPtr<IDXGIFactory1> factory_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> copy_;
@@ -50,12 +53,8 @@ class Desktop {
                                 &level, 1, D3D11_SDK_VERSION, &gpu, nullptr, &context), "D3D11CreateDevice");
         ComPtr<IDXGIOutput1> display;
         check(output.As(&display), "IDXGIOutput1");
-        ComPtr<IDXGIOutput6> advanced;
-        DXGI_OUTPUT_DESC1 color{};
-        if (SUCCEEDED(output.As(&advanced)) && SUCCEEDED(advanced->GetDesc1(&color)) &&
-            color.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-            throw std::runtime_error("HDR capture uses a different backend");
-
+        // No HDR conversion requested. DuplicateOutput supplies 8-bit BGRA
+        // even on an HDR display. Check the actual surface again every frame.
         check(display->DuplicateOutput(gpu.Get(), &duplication_), "DuplicateOutput");
         DXGI_OUTDUPL_DESC desc{};
         duplication_->GetDesc(&desc);
@@ -73,8 +72,24 @@ public:
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11ShaderResourceView> image;
 
-    explicit Desktop(const wchar_t* name) {
+    Desktop(const wchar_t* name, bool hdr) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (hdr) {
+            // HdrDesktop negotiates FP16 with DuplicateOutput1 and checks the
+            // actual texture format before each copy. Never reinterpret BGRA.
+            hdr_ = std::make_unique<HdrDesktop>(name, false);
+            gpu = hdr_->device();
+            context = hdr_->context();
+            ComPtr<IDXGIDevice> dxgi;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC desc{};
+            check(gpu.As(&dxgi), "Query HDR device");
+            check(dxgi->GetAdapter(&adapter), "Get HDR adapter");
+            check(adapter->GetDesc(&desc), "Get HDR adapter description");
+            if (desc.VendorId != 0x10DE)
+                throw std::runtime_error("HDR display is not on an NVIDIA adapter");
+            return;
+        }
         check(CreateDXGIFactory1(IID_PPV_ARGS(factory_.GetAddressOf())), "CreateDXGIFactory1");
         for (UINT a = 0; ; ++a) {
             ComPtr<IDXGIAdapter1> adapter;
@@ -101,7 +116,17 @@ public:
         throw std::runtime_error("Selected display is not on an NVIDIA adapter");
     }
 
+    DXGI_MODE_ROTATION rotation() const noexcept {
+        return hdr_ ? hdr_->rotation() : DXGI_MODE_ROTATION_IDENTITY;
+    }
+
     bool update(UINT waitMs) {
+        if (hdr_) {
+            auto* view = hdr_->acquire(waitMs);
+            if (!view) return false;
+            image = view;
+            return true;
+        }
         if (!factory_->IsCurrent()) throw std::runtime_error("Display topology changed");
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
@@ -131,7 +156,11 @@ public:
 // Two render-target views of the same NV12 texture. Linear filtering handles
 // scaling, and sampling at the center of a chroma block averages its four
 // source texels at native resolution. The encoder signals BT.709 studio range.
-constexpr char videoShader[] = R"HLSL(
+inline const std::string videoShader = std::string(kHdrToneMap) + R"HLSL(
+cbuffer HDRSettings : register(b0) {
+    float whiteScale;
+    uint rotation;
+};
 Texture2D<float4> desktop : register(t0);
 SamplerState linearFilter : register(s0);
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -141,15 +170,38 @@ Vertex vsMain(uint id : SV_VertexID) {
     v.pos = float4(2 * v.uv.x - 1, 1 - 2 * v.uv.y, 0, 1);
     return v;
 }
+float luma709(float3 rgb) {
+    return dot(rgb, float3(.2126, .7152, .0722));
+}
+float2 chroma709(float3 rgb, float y) {
+    float2 cbcr = (rgb.br - y) / float2(1.8556, 1.5748);
+    return (128.0 + 224.0 * cbcr) / 255.0;
+}
 float yMain(Vertex v) : SV_Target {
     float3 rgb = desktop.SampleLevel(linearFilter, v.uv, 0).rgb;
-    return (16.0 + 219.0 * dot(rgb, float3(.2126, .7152, .0722))) / 255.0;
+    return (16.0 + 219.0 * luma709(rgb)) / 255.0;
 }
 float2 uvMain(Vertex v) : SV_Target {
     float3 rgb = desktop.SampleLevel(linearFilter, v.uv, 0).rgb;
-    float y = dot(rgb, float3(.2126, .7152, .0722));
-    float2 cbcr = (rgb.br - y) / float2(1.8556, 1.5748);
-    return (128.0 + 224.0 * cbcr) / 255.0;
+    return chroma709(rgb, luma709(rgb));
+}
+
+// HDR scaling is in linear light. Average chroma after the nonlinear curve,
+// just like the planar HDR backend. A second render target saves a second
+// tone map of every 4K pixel, without binding both NV12 planes at once.
+struct MappedPixel { float y : SV_Target0; float2 cbcr : SV_Target1; };
+MappedPixel hdrMain(Vertex v) {
+    float2 uv = desktopUV(v.uv, rotation);
+    float3 rgb = saturate(toneMapScRGB(desktop.SampleLevel(linearFilter, uv, 0).rgb, whiteScale));
+    float y = luma709(rgb);
+    MappedPixel result;
+    result.y = (16.0 + 219.0 * y) / 255.0;
+    result.cbcr = chroma709(rgb, y);
+    return result;
+}
+float2 hdrUV(Vertex v) : SV_Target {
+    // Here t0 is the mapped chroma plane, exactly twice the viewport size.
+    return desktop.SampleLevel(linearFilter, v.uv, 0).rg;
 }
 )HLSL";
 
@@ -158,23 +210,44 @@ class Converter {
     ComPtr<ID3D11PixelShader> shader_[2];
     ComPtr<ID3D11SamplerState> filter_;
     ComPtr<ID3D11RenderTargetView> planes_[2];
+    ComPtr<ID3D11Buffer> settings_;
+    ComPtr<ID3D11RenderTargetView> chromaTarget_;
+    ComPtr<ID3D11ShaderResourceView> chroma_;
     UINT width_, height_;
 
     static ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
-        ComPtr<ID3DBlob> blob;
-        check(D3DCompile(videoShader, sizeof(videoShader) - 1, nullptr, nullptr, nullptr, entry, target,
-                         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, nullptr), "Compile NV12 shader");
+        ComPtr<ID3DBlob> blob, errors;
+        auto hr = D3DCompile(videoShader.data(), videoShader.size(), "NV12", nullptr, nullptr, entry, target,
+                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+        if (FAILED(hr) && errors) std::fprintf(stderr, "%s\n", static_cast<char*>(errors->GetBufferPointer()));
+        check(hr, "Compile NV12 shader");
         return blob;
     }
 
 public:
-    Converter(ID3D11Device* gpu, UINT w, UINT h, ID3D11Texture2D* y, ID3D11Texture2D* uv)
+    Converter(ID3D11Device* gpu, UINT w, UINT h, ID3D11Texture2D* y, ID3D11Texture2D* uv,
+              UINT whiteMilliNits = 0, DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY)
         : width_(w), height_(h) {
+        if (whiteMilliNits) {
+            struct Settings { float scale; UINT rotation, pad[2]; };
+            const Settings values{80000.f / whiteMilliNits, UINT(rotation), {}};
+            D3D11_SUBRESOURCE_DATA initial{&values, 0, 0};
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = sizeof(Settings);
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            check(gpu->CreateBuffer(&desc, &initial, &settings_), "HDR white level");
+            auto chroma = texture(gpu, w, h, DXGI_FORMAT_R16G16_FLOAT,
+                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+            check(gpu->CreateRenderTargetView(chroma.Get(), nullptr, &chromaTarget_), "HDR chroma target");
+            check(gpu->CreateShaderResourceView(chroma.Get(), nullptr, &chroma_), "HDR chroma view");
+        }
         auto vs = compile("vsMain", "vs_5_0");
         check(gpu->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex_),
               "CreateVertexShader");
         for (int i = 0; i < 2; i++) {
-            auto ps = compile(i ? "uvMain" : "yMain", "ps_5_0");
+            const char* entry = whiteMilliNits ? (i ? "hdrUV" : "hdrMain") : (i ? "uvMain" : "yMain");
+            auto ps = compile(entry, "ps_5_0");
             check(gpu->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &shader_[i]),
                   "CreatePixelShader");
             D3D11_RENDER_TARGET_VIEW_DESC desc{};
@@ -194,11 +267,14 @@ public:
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vertex_.Get(), nullptr, 0);
         ctx->PSSetSamplers(0, 1, filter_.GetAddressOf());
+        ctx->PSSetConstantBuffers(0, 1, settings_.GetAddressOf());
         ctx->PSSetShaderResources(0, 1, &desktop);
         for (int i = 0; i < 2; ++i) {
             D3D11_VIEWPORT vp{0.f, 0.f, float(width_ >> i), float(height_ >> i), 0.f, 1.f};
             ctx->RSSetViewports(1, &vp);
-            ctx->OMSetRenderTargets(1, planes_[i].GetAddressOf(), nullptr);
+            ID3D11RenderTargetView* targets[]{planes_[i].Get(), chromaTarget_.Get()};
+            ctx->OMSetRenderTargets(!i && chromaTarget_ ? 2 : 1, targets, nullptr);
+            if (i && chroma_) ctx->PSSetShaderResources(0, 1, chroma_.GetAddressOf());
             ctx->PSSetShader(shader_[i].Get(), nullptr, 0);
             ctx->Draw(3, 0);
         }

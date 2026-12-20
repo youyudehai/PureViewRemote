@@ -17,6 +17,7 @@
 #include <vector>
 #include "hdr_desktop.h"
 #include "hdr_cursor.h"
+#include "hdr_tonemap.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -32,7 +33,7 @@ void requireOk(HRESULT result, const char* operation) {
 
 // One thread writes one 2x2 block. No intermediate 8-bit RGB surface or CPU
 // per-pixel conversion. The output uses the BT.709 matrix and studio range.
-const char shader[] = R"HLSL(
+const std::string shader = std::string(kHdrToneMap) + R"HLSL(
 cbuffer Parameters : register(b0) {
     uint width, height, fullChroma, rotation;
     float whiteScale;
@@ -45,29 +46,9 @@ SamplerState bilinear : register(s0);
 RWBuffer<uint> planes : register(u0);
 
 float3 toSDR(uint2 at) {
-    float2 uv = (float2(at) + 0.5) / float2(width, height);
-    float2 upright = uv;
-    if (rotation == 2) uv = float2(uv.y, 1.0 - uv.x);
-    if (rotation == 3) uv = 1.0 - uv;
-    if (rotation == 4) uv = float2(1.0 - uv.y, uv.x);
-    float3 rgb = desktop.SampleLevel(bilinear, uv, 0).rgb * whiteScale;
-    // Pull out-of-gamut negative scRGB values toward neutral at constant luma.
-    float low = min(rgb.r, min(rgb.g, rgb.b));
-    if (low < 0.0) {
-        float luma = max(0.0, dot(rgb, float3(.2126, .7152, .0722)));
-        rgb = (rgb - low) * (luma / (luma - low));
-    }
-    // Preserve midtones, smoothly compress highlights using one gain for
-    // all channels so bright saturated colors do not turn into white.
-    float peak = max(rgb.r, max(rgb.g, rgb.b));
-    const float knee = 0.60;
-    if (peak > knee) {
-        float d = peak - knee;
-        rgb *= (knee + d / (1.0 + d / (1.0 - knee))) / peak;
-    }
-    // BT.709 OETF, followed by optional SDR pointer composition.
-    rgb = max(rgb, 0.0);
-    rgb = lerp(4.5 * rgb, 1.099 * pow(rgb, 0.45) - 0.099, step(0.018, rgb));
+    float2 upright = (float2(at) + 0.5) / float2(width, height);
+    float2 uv = desktopUV(upright, rotation);
+    float3 rgb = toneMapScRGB(desktop.SampleLevel(bilinear, uv, 0).rgb, whiteScale);
     if (showCursor != 0) {
         uint w, h;
         desktop.GetDimensions(w, h);
@@ -128,7 +109,7 @@ public:
     Mapper(ID3D11Device* device, ID3D11DeviceContext* context, Params params)
         : ctx(context), settings(params) {
         ComPtr<ID3DBlob> code, error;
-        HRESULT hr = D3DCompile(shader, sizeof(shader) - 1, "HDR", nullptr, nullptr,
+        HRESULT hr = D3DCompile(shader.data(), shader.size(), "HDR", nullptr, nullptr,
                                 "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error);
         if (FAILED(hr) && error) std::fprintf(stderr, "%s\n", static_cast<char*>(error->GetBufferPointer()));
         requireOk(hr, "Compile tone mapper");

@@ -12,7 +12,7 @@ using namespace pv;
 
 template<class Char>
 UINT number(std::basic_string_view<Char> value, UINT lo, UINT hi) {
-    if (value.empty() || value.size() > 5) throw std::runtime_error("Invalid number");
+    if (value.empty() || value.size() > (hi > 99999 ? 8u : 5u)) throw std::runtime_error("Invalid number");
     UINT result = 0;
     for (Char digit : value) {
         if (digit < '0' || digit > '9') throw std::runtime_error("Invalid digit");
@@ -22,11 +22,11 @@ UINT number(std::basic_string_view<Char> value, UINT lo, UINT hi) {
     return result;
 }
 
-Options parse(int argc, wchar_t** argv) {
+Options parse(int argc, const wchar_t* const* argv) {
     // The helper is never passed an arbitrary path, command, node or credential.
     constexpr std::wstring_view keys[] = {L"--device", L"--width", L"--height", L"--fps",
                                           L"--mbps", L"--codec", L"--preset", L"--gop"};
-    if (argc != 17) throw std::runtime_error("Invalid argument count");
+    if (argc != 17 && argc != 19) throw std::runtime_error("Invalid argument count");
     for (int i = 0; i < 8; ++i) {
         if (keys[i] != argv[1 + 2*i]) throw std::runtime_error("Invalid argument");
     }
@@ -49,6 +49,10 @@ Options parse(int argc, wchar_t** argv) {
     else if (preset == L"hq") result.preset = NV_ENC_PRESET_P5_GUID;
     else throw std::runtime_error("Invalid preset");
     result.gop = number<wchar_t>(argv[16], result.fps, 10 * result.fps);
+    if (argc == 19) {
+        if (std::wstring_view(argv[17]) != L"--hdr-white") throw std::runtime_error("Invalid HDR option");
+        result.hdrWhiteMilliNits = number<wchar_t>(argv[18], 40000, 10000000);
+    }
     return result;
 }
 
@@ -116,9 +120,10 @@ int capture(const Options& opts) {
     if (GetFileType(control) != FILE_TYPE_PIPE || GetFileType(write.output) != FILE_TYPE_PIPE)
         throw std::runtime_error("Expected host pipes");
 
-    Desktop display(opts.device.c_str());
+    Desktop display(opts.device.c_str(), opts.hdrWhiteMilliNits != 0);
     auto pixels = texture(display.gpu.Get(), opts.width, opts.height, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
-    Converter converter(display.gpu.Get(), opts.width, opts.height, pixels.Get(), pixels.Get());
+    Converter converter(display.gpu.Get(), opts.width, opts.height, pixels.Get(), pixels.Get(),
+                        opts.hdrWhiteMilliNits, display.rotation());
     NvSession encoder;
     encoder.open(opts, display.gpu.Get(), pixels.Get());
     Commands commands;
@@ -194,6 +199,65 @@ void testShader() {
     };
     verify(y.Get(), {16,16,235,235,63,63,32,32});
     verify(uv.Get(), {128,128,128,128,102,240,240,118});
+    // Synthetic FP16 scRGB desktop at twice the target dimensions. Each pair
+    // of columns is one output pixel. The last CbCr sample below mixes two
+    // different colors and tests subsampling *after* nonlinear tone mapping.
+    using Pixel = std::array<uint16_t, 4>;
+    constexpr uint16_t one = 0x3c00, two = 0x4000, eight = 0x4800;
+    constexpr Pixel black{0,0,0,one}, mid{one,one,one,one}, bright{two,two,two,one},
+                    peak{eight,eight,eight,one}, red{two,0,0,one}, blue{0,0,two,one},
+                    green{0,two,0,one}, negative{0xb800,one,0x3800,one}; // -.5, 1, .5
+    auto hdrImage = [&](std::array<Pixel, 8> pixels) {
+        std::array<Pixel, 16 * 4> data{};
+        for (size_t i = 0; i < data.size(); ++i) data[i] = pixels[(i % 16) / 2];
+        D3D11_SUBRESOURCE_DATA init{data.data(), 16 * sizeof(Pixel), 0};
+        auto source = texture(gpu.Get(), 16, 4, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                              D3D11_BIND_SHADER_RESOURCE, &init);
+        ComPtr<ID3D11ShaderResourceView> view;
+        check(gpu->CreateShaderResourceView(source.Get(), nullptr, &view), "Synthetic FP16 view");
+        return view;
+    };
+    auto gray = hdrImage({black,black,mid,mid,bright,bright,peak,peak});
+    Converter hdr(gpu.Get(), 8, 2, y.Get(), uv.Get(), 160000);
+    hdr.draw(context.Get(), gray.Get());
+    verify(y.Get(), {16,16,171,171,212,212,230,230});
+    verify(uv.Get(), {128,128,128,128,128,128,128,128});
+    Converter reference(gpu.Get(), 8, 2, y.Get(), uv.Get(), 80000, DXGI_MODE_ROTATION_ROTATE180);
+    reference.draw(context.Get(), gray.Get());
+    verify(y.Get(), {233,233,225,225,212,212,16,16});
+    auto colors = hdrImage({red,red,blue,blue,negative,negative,red,green});
+    hdr.draw(context.Get(), colors.Get());
+    verify(y.Get(), {58,58,30,30,126,126,58,156});
+    verify(uv.Get(), {105,228,228,119,131,57,78,133});
+    // Rebinding the original SDR converter must not inherit HDR settings.
+    converter.draw(context.Get(), image.Get());
+    verify(y.Get(), {16,16,235,235,63,63,32,32});
+    verify(uv.Get(), {128,128,128,128,102,240,240,118});
+}
+
+void testOptions() {
+    const wchar_t* args[]{L"nv_encode", L"--device", L"\\\\.\\DISPLAY1", L"--width", L"3840",
+                          L"--height", L"2160", L"--fps", L"60", L"--mbps", L"15", L"--codec",
+                          L"hevc", L"--preset", L"ull", L"--gop", L"60", L"--hdr-white", L"203375"};
+    if (parse(17, args).hdrWhiteMilliNits || parse(19, args).hdrWhiteMilliNits != 203375)
+        throw std::runtime_error("Unexpected HDR mode or white level");
+    auto reject = [&](int argc) {
+        try { parse(argc, args); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("Invalid HDR option accepted");
+    };
+    reject(18);
+    reject(20);
+    for (auto value : {L"", L"0", L"-80000", L"80.00", L"39999", L"10000001", L"4295007296"}) {
+        args[18] = value;
+        reject(19);
+    }
+    for (auto value : {L"40000", L"10000000"}) {
+        args[18] = value;
+        parse(19, args);
+    }
+    args[17] = L"--other";
+    reject(19);
 }
 
 void testControl() {
@@ -241,9 +305,10 @@ void testControl() {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--self-test") {
+            testOptions();
             testControl();
             testShader();
-            std::puts("NVENC controls, Annex B envelope and WARP BT.709 conversion verified");
+            std::puts("NVENC controls, Annex B envelope and WARP BGRA/scRGB to BT.709 conversion verified");
             return 0;
         }
         return capture(parse(argc, argv));

@@ -68,7 +68,7 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - name: Test D3D11 scaling, BT.709 conversion and NVENC control framing on WARP
+      - name: Test D3D11 FP16 HDR tone mapping, SDR and NVENC control framing on WARP
         run: python build_nvenc.py
       - name: Install build dependencies
         run: |
@@ -79,7 +79,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -101,7 +101,7 @@ jobs:
           }
           $result = Join-Path $env:APPDATA "PureViewRemote\self_test_ok.txt"
           if (!(Test-Path $result)) { throw "Missing packaged self-test result" }
-          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok|auth_signing_ok)='
+          Get-Content $result | Select-String -Pattern '^(frozen|native_av_sdl2_ok|gui_tk_pil_ok|hdr_sdr_ok|nvenc_hdr_shader_ok|startup_access_ok|auth_signing_ok)='
       - name: Test packaged viewer login and disconnect on loopback
         timeout-minutes: 2
         run: python -m tests.packaged_viewer
@@ -300,6 +300,19 @@ jobs:
           - 构建已包含离线回归与 Windows WARP 合成图测试。实际显卡驱动、跨网中继和手机表现需以实机为准。Windows EXE 未签名，请核对 SHA-256。
 
           [使用指南](https://github.com/youyudehai/PureViewRemote/blob/v1.9/README.md)
+          NOTES
+          fi
+          if [[ "$TAG" == "v1.9.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### Windows · 保持 HDR 开启，支持原生 NVENC 动态调码率
+
+          - 建议两台电脑都更新。连接后按提示或在 F8 开启「HDR → SDR」，无需关闭被控电脑的 HDR。支持的 NVIDIA 显卡会在 GPU 上完成 FP16 采集、色调映射、缩放及 NV12 转换。控制端收到的是 SDR 视频。
+          - 建议使用被控端原画、HEVC、4:2:0、独立光标、60 FPS。只有 Windows 原生 UDP 控制端在线时，F8 可查看是否支持动态调码率。硬件不兼容时保留 FFmpeg 及手动 CPU 转换。Windows WARP 合成图已自测，实际性能取决于显卡、驱动和网络。
+          - 默认普通权限运行。单文件版在普通权限下复用经校验的 EasyTier 固定目录，减少防火墙重复询问。首次或组件更新时 Windows 仍可能确认。节点设置 → 权限检查可查看 UAC 和组件状态，并打开当前 EXE 属性。不更改防火墙规则或系统安全设置。
+          - Windows EXE 未签名。安卓控制端仍用 [v1.9 签名 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk)，无需更新。
+
+          [HDR、权限和升级指南](https://github.com/youyudehai/PureViewRemote/blob/v1.9.1/README.md)
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

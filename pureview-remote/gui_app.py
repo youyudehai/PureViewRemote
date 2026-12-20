@@ -1659,6 +1659,37 @@ class PureViewGUI:
         render("lan" if links.lan or not links.mesh else "mesh")
         apply_theme(dlg, self._theme)
 
+    def _startup_access(self, owner) -> None:
+        import startup_access
+
+        title, access, mesh = startup_access.report(self.config.easytier.no_tun)
+        dlg = tk.Toplevel(owner, bg=BG)
+        dlg.title("权限检查 · PureView Remote")
+        dlg.transient(owner)
+        dlg.resizable(False, False)
+        p = self._px
+        body = tk.Frame(dlg, bg=BG)
+        body.pack(padx=p(22), pady=p(20))
+        for symbol, label, text in (("screen", title, access), ("link", "Windows 防火墙", mesh)):
+            self._section(body, symbol, label)
+            self._caption(body, text, fg=TEXT, size=10, justify="left", wraplength=p(432)).pack(
+                anchor="w", pady=(p(8), p(20)))
+
+        def properties():
+            if not startup_access.open_properties(dlg.winfo_id()):
+                messagebox.showinfo("文件属性", "请右键点击当前 PureViewRemote.exe，选择「属性 → 兼容性」。",
+                                    parent=dlg)
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x")
+        if startup_access.is_frozen():
+            self._action(buttons, "打开 EXE 属性", properties, pixels=34, fg=ACCENT).pack(side="left")
+        self._action(buttons, "关闭", dlg.destroy, pixels=34, fill=PRIMARY, hover=PRIMARY_HOVER,
+                     fg="white", padx=22).pack(side="right")
+        dlg.bind("<Escape>", lambda _ev: dlg.destroy())
+        apply_theme(dlg, self._theme)
+        dlg.grab_set()
+
     def _open_node_settings(self) -> None:
         current_dialog = getattr(self, "_node_editor", None)
         if current_dialog and current_dialog.winfo_exists():
@@ -1673,7 +1704,9 @@ class PureViewGUI:
         p = self._px
         body = tk.Frame(dlg, bg=BG)
         body.pack(fill="both", expand=True, padx=p(22), pady=p(20))
-        self._section(body, "tune", "节点与线路")
+        heading = self._section(body, "tune", "节点与线路")
+        self._action(heading, "权限检查", lambda: self._startup_access(dlg),
+                     pixels=29, fg=ACCENT).pack(side="right")
         self._caption(
             body,
             "两端请设置相同的节点。测速会联系列表中和已勾选的节点，无需保存。",
@@ -1897,8 +1930,8 @@ def _run_self_test() -> int:
     import sys
     import traceback
 
-    from easytier_mgr import find_easytier_binaries
-    from paths import DATA_DIR, RESOURCE_DIR, get_ffmpeg_exe, get_hdr_helper, is_frozen
+    from easytier_mgr import find_easytier_binaries, mesh_process_options
+    from paths import DATA_DIR, RESOURCE_DIR, get_ffmpeg_exe, get_hdr_helper, get_nvenc_helper, is_frozen
 
     try:
         checks = []
@@ -1939,10 +1972,26 @@ def _run_self_test() -> int:
             assert hdr.returncode == 0, f"HDR shader failed: {hdr.stderr}"
             checks.append("hdr_sdr_ok=True")
 
+        if is_frozen() or get_nvenc_helper().is_file():
+            nv = subprocess.run(
+                [str(get_nvenc_helper()), "--self-test"], capture_output=True, text=True, timeout=40,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert nv.returncode == 0, f"NVENC HDR shader failed: {nv.stderr}"
+            checks.append("nvenc_hdr_shader_ok=True")
+
         core, cli = find_easytier_binaries()
         assert core and core.is_file(), "Missing bundled easytier-core.exe"
         assert cli and cli.is_file(), "Missing bundled easytier-cli.exe"
-        r_et = subprocess.run([str(core), "--version"], capture_output=True, text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if is_frozen():
+            import startup_access
+            assert startup_access.process_elevated() is not None
+            assert all(startup_access.report(True))
+            assert find_easytier_binaries() == (core, cli)
+            checks.append("startup_access_ok=True")
+        r_et = subprocess.run([str(core), "--version"], **mesh_process_options(core),
+                              capture_output=True, text=True, timeout=8,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         assert r_et.returncode == 0, f"easytier-core failed: {r_et.stderr}"
         checks.append(f"easytier_ok={r_et.stdout.strip()}")
 

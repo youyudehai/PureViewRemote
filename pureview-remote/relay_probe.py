@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from node_metrics import NodeMetric, connector, measurements
+from mesh_runtime import stable_mesh_dir
 from paths import RESOURCE_DIR
 
 _BIN = RESOURCE_DIR / "bin" / "easytier"
@@ -80,8 +81,9 @@ def probe_missing(urls: list[str], stop: threading.Event) -> dict[str, NodeMetri
     if not _BUSY.acquire(blocking=False):
         raise BlockingIOError("已有节点检测正在进行")
     try:
-        core, cli = _BIN / "easytier-core.exe", _BIN / "easytier-cli.exe"
-        if not core.is_file() or not cli.is_file() or (_BIN / "version.txt").read_bytes().strip() != b"v2.6.4":
+        folder = stable_mesh_dir(_BIN)
+        core, cli = folder / "easytier-core.exe", folder / "easytier-cli.exe"
+        if not core.is_file() or not cli.is_file() or (folder / "version.txt").read_bytes().strip() != b"v2.6.4":
             raise OSError("缺少配套的 EasyTier v2.6.4 组件")
         with TemporaryDirectory(prefix="pv-probe-") as folder:
             work = Path(folder)

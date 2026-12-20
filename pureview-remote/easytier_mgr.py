@@ -19,8 +19,10 @@ from typing import Callable
 import requests
 
 from config import DEFAULT_CHINA_STUN_SERVERS, EASYTIER_DIR, EasyTierConfig
+from mesh_runtime import stable_mesh_dir
 from network_info import get_physical_lan_ip, has_proxy_tun_adapter, rewrite_peer_urls_bypass_fakeip
 from node_metrics import NodeMetric, measurements
+from paths import is_frozen
 
 log = logging.getLogger("pureview.easytier")
 
@@ -43,7 +45,12 @@ def is_windows_admin() -> bool:
 
 
 def find_easytier_binaries(bin_dir: Path = EASYTIER_DIR) -> tuple[Path | None, Path | None]:
-    """Return (easytier-core.exe, easytier-cli.exe) paths checking bundled dir, data dir, and PATH."""
+    """Frozen builds always use the packaged pair. Source checkouts can use local installs."""
+    if is_frozen():
+        folder = stable_mesh_dir(EASYTIER_DIR)
+        core, cli = folder / "easytier-core.exe", folder / "easytier-cli.exe"
+        return (core, cli) if core.is_file() and cli.is_file() else (None, None)
+
     from paths import DATA_DIR
 
     search_dirs = [bin_dir, DATA_DIR / "bin" / "easytier"]
@@ -61,11 +68,24 @@ def find_easytier_binaries(bin_dir: Path = EASYTIER_DIR) -> tuple[Path | None, P
     return core, cli
 
 
+def mesh_process_options(exe: Path) -> dict:
+    """Keep the versioned binary folder read-only in use, including for CLI probes."""
+    if not is_frozen():
+        return {"cwd": str(exe.parent)} if exe.name == "easytier-core.exe" else {}
+    # Any per-run files belong with the ephemeral bundle. Only the verified
+    # helper's absolute path is stable, not the credentials or RPC state.
+    system = os.environ.get("SystemRoot", r"C:\Windows")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ET_")}
+    env["PATH"] = str(Path(system) / "System32")
+    return {"cwd": str(EASYTIER_DIR), "env": env}
+
+
 def _inspect_core_flags(core_exe: Path) -> set[str]:
     """Detect supported CLI flags from `easytier-core --help` so version differences never fail."""
     try:
         r = subprocess.run(
             [str(core_exe), "--help"],
+            **mesh_process_options(core_exe),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -333,6 +353,7 @@ class EasyTierManager:
             cmd = [str(cli_exe), "-p", f"127.0.0.1:{port}", *(["-v"] if verbose else []), "-o", "json", subcmd]
             r = subprocess.run(
                 cmd,
+                **mesh_process_options(cli_exe),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -362,7 +383,7 @@ class EasyTierManager:
         if self._proc is not None and self._proc.returncode is None:
             return True
 
-        core_exe, _ = find_easytier_binaries(self.bin_dir)
+        core_exe, _ = await asyncio.to_thread(find_easytier_binaries, self.bin_dir)
         if not core_exe:
             self._last_error = "未检测到 EasyTier 核心文件（请先运行「下载EasyTier组件.bat」或 python easytier_mgr.py --download）"
             log.warning(self._last_error)
@@ -390,7 +411,7 @@ class EasyTierManager:
             log.info("Starting EasyTier P2P mesh (network=%s, ipv4=%s)", self.config.network_name, self.config.target_ip)
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(core_exe.parent),
+                **mesh_process_options(core_exe),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

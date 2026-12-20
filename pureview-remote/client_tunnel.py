@@ -22,7 +22,7 @@ from typing import Callable
 
 import access_keys
 from config import DEFAULT_CHINA_STUN_SERVERS, DEFAULT_EASYTIER_PEERS
-from easytier_mgr import _inspect_core_flags, find_easytier_binaries, mesh_listener
+from easytier_mgr import _inspect_core_flags, find_easytier_binaries, mesh_listener, mesh_process_options
 from lan_discovery import discover_host_on_lan
 from link_route import UNKNOWN_ROUTE, active_relay_label, inspect_peers
 from node_metrics import NodeMetric, measurements, relay_caption
@@ -392,6 +392,7 @@ class EasyTierClientTunnel:
         try:
             r = subprocess.run(
                 [str(cli), "-p", f"127.0.0.1:{self.rpc_port}", *(["-v"] if verbose else []), "-o", "json", subcmd],
+                **mesh_process_options(cli),
                 capture_output=True,
                 encoding="utf-8", errors="replace",
                 timeout=timeout,
@@ -550,7 +551,7 @@ class EasyTierClientTunnel:
         for peer in peers:
             cmd += ["--peers", peer]
         self._proc = subprocess.Popen(
-            cmd, cwd=str(core.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cmd, **mesh_process_options(core), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 

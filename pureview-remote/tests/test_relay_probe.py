@@ -50,6 +50,15 @@ class RelayProbeTests(unittest.TestCase):
         for call in self.spawn.call_args_list:
             self.assertFalse(call.kwargs["cwd"].exists())
 
+    def test_probe_and_cli_use_the_same_verified_binary_location(self):
+        with patch.object(probe, "stable_mesh_dir", return_value=self.bin) as select:
+            self.cli.return_value = snapshot((UDP, 4000, 0))
+            with patch.object(probe, "_BIN", Path("temporary-bundle")):
+                self.assertIn(UDP, probe.probe_missing([UDP], self.stop))
+            select.assert_called_once_with(Path("temporary-bundle"))
+        self.assertEqual(self.spawn.call_args.args[0][0], str(self.bin / "easytier-core.exe"))
+        self.assertEqual(self.cli.call_args.args[0][0], str(self.bin / "easytier-cli.exe"))
+
     def test_one_isolated_core_and_loopback_only_cli_after_heartbeat_warmup(self):
         original = "TCP://Relay.Example.:11010/"
         invalid = ["quic://else.example:123", "tcp://user:pass@host:123", "udp://host:1/?a",

@@ -88,6 +88,28 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
     return cmd
 
 
+def _check_requested_privileges(path: Path) -> None:
+    """Reject a build that requests elevation or access to higher-integrity UI."""
+    import xml.etree.ElementTree as ET
+    import pefile
+
+    with pefile.PE(str(path), fast_load=True) as pe:
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        manifests = [lang.data.struct for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries
+                     if kind.id == pefile.RESOURCE_TYPE["RT_MANIFEST"]
+                     for resource in kind.directory.entries if resource.id == 1
+                     for lang in resource.directory.entries]
+        if not manifests:
+            raise RuntimeError("Missing Windows execution manifest")
+        for entry in manifests:
+            root = ET.fromstring(pe.get_data(entry.OffsetToData, entry.Size).rstrip(b"\0"))
+            levels = root.findall(".//{*}requestedExecutionLevel")
+            if (len(levels) != 1 or levels[0].get("level") != "asInvoker"
+                    or levels[0].get("uiAccess") != "false"):
+                raise RuntimeError("PureView Remote must run asInvoker with uiAccess=false")
+    print("[SUCCESS] Windows execution level verified: asInvoker, uiAccess=false")
+
+
 def build_single_exe() -> Path:
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise RuntimeError("请在 64 位 Windows 中使用 64 位 Python 构建 EXE。")
@@ -117,6 +139,7 @@ def build_single_exe() -> Path:
         build_nvenc(stage)
         shutil.copyfile(ffmpeg_src, stage / "ffmpeg.exe")
         subprocess.run(_build_command(stage, sdl2_dll), cwd=ROOT, check=True)
+        _check_requested_privileges(stage / exe_path.name)
         (stage / exe_path.name).replace(exe_path)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)

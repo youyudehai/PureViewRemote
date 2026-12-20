@@ -189,6 +189,112 @@ class RelayAndSettingsTests(unittest.TestCase):
         self.assertIsNone(v._hdr_prompt)
         v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "hdr_mode": "off", "persist": False})
 
+    def test_hdr_encoding_path_follows_confirmed_stream_and_rejects_stale_config(self):
+        v = self.v
+
+        def packet(generation, native):
+            runtime = dict(backend="hdr_gpu", hdr_detected=True, hdr_white_nits=203,
+                           native_nvenc=native, hot_bitrate=native)
+            msg = dict(stream_gen=generation, video_config={"hdr_mode": "sdr"}, runtime=runtime)
+            return viewer.MAGIC + bytes([viewer.S_VIDEO_CONFIG]) + json.dumps(msg).encode(), v.target
+
+        with patch.object(viewer.socket, "gethostbyname", return_value="127.0.0.1"):
+            self._run_auth([0, 1], [packet(3, True), OSError()])
+            self.assertTrue(v._hot_bitrate)
+            self.assertIn("HDR→SDR GPU · 原生 NVENC 动态调码率", v._hdr_status)
+            for text in ("203", "GPU 正在将 HDR 转为 SDR", "原生 NVENC 编码", "支持动态调码率"):
+                self.assertIn(text, v._hdr_detail)
+            self.assertIsNone(v._hdr_prompt)
+            self._run_auth([0, 1, 2], [packet(4, False), packet(3, True), OSError()])
+        self.assertFalse(v._hot_bitrate)
+        self.assertIn("HDR→SDR GPU · FFmpeg", v._hdr_status)
+        self.assertIn("FFmpeg 编码", v._hdr_detail)
+        self.assertNotIn("NVENC", v._hdr_detail)
+        self.assertIsNone(v._hdr_prompt)
+        v.send_ctrl_reliable.assert_not_called()
+
+    def test_hdr_legacy_and_unconfirmed_paths_do_not_claim_native_rate_control(self):
+        v = self.v
+        v._hot_bitrate = True  # An earlier stream's capability must not leak.
+        v.video_config["hdr_mode"] = "sdr"
+        for flags in ({}, {"hot_bitrate": True}, {"native_nvenc": True},
+                      {"native_nvenc": "true", "hot_bitrate": True},
+                      {"native_nvenc": True, "hot_bitrate": 1}):
+            with self.subTest(flags=flags):
+                v._update_hdr_runtime(dict(backend="hdr_gpu", **flags))
+                self.assertEqual(v._hdr_status, " [HDR→SDR GPU]")
+                self.assertNotIn("NVENC", v._hdr_detail)
+        flags = dict(native_nvenc=True, hot_bitrate=True, hdr_detected=True)
+        for backend, fallback, expected in (
+            ("hdr_software", False, "HDR→SDR CPU"),
+            ("ddagrab", True, "转换失败"),
+            ("nvenc_d3d11", False, "未转换"),
+        ):
+            v._update_hdr_runtime(dict(backend=backend, hdr_fallback=fallback, **flags))
+            self.assertIn(expected, v._hdr_status)
+            self.assertNotIn("NVENC", v._hdr_status + v._hdr_detail)
+        v.send_ctrl_reliable.assert_not_called()
+
+    def test_hdr_title_refreshes_immediately_when_gpu_pipeline_changes(self):
+        v = self.v
+        v.authenticated = True
+        v._init_audio = v._rx_loop = lambda: None
+        v.video_config["hdr_mode"] = "sdr"
+        states = iter([True, False])
+
+        def tick(ptr, _timeout):
+            native = next(states, None)
+            if native is None:
+                ctypes.cast(ptr, ctypes.POINTER(sdl2.SDL_Event)).contents.type = sdl2.SDL_QUIT
+                return 1
+            v._update_hdr_runtime(dict(backend="hdr_gpu", native_nvenc=native, hot_bitrate=native))
+            return 0
+
+        with (
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+            patch.object(viewer, "enable_dpi_awareness"),
+            patch.object(viewer, "time") as clock,
+            patch.object(sdl2, "SDL_WaitEventTimeout", tick),
+            patch.object(sdl2, "SDL_SetWindowTitle") as rename,
+        ):
+            clock.perf_counter.return_value = 10  # No periodic title refresh.
+            self.assertEqual(v.run(), 0)
+        titles = [call.args[1].decode() for call in rename.call_args_list]
+        self.assertIn("HDR→SDR GPU · 原生 NVENC 动态调码率", titles[-2])
+        self.assertIn("HDR→SDR GPU · FFmpeg", titles[-1])
+        self.assertNotIn("NVENC", titles[-1])
+
+    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
+    def test_open_f8_updates_hdr_path_without_another_click(self):
+        v, tk = self.v, viewer.tk
+        v.video_config["hdr_mode"] = "sdr"
+        v._hot_bitrate = True
+        v._update_hdr_runtime(dict(backend="hdr_gpu", native_nvenc=True, hot_bitrate=True))
+        mainloop = tk.Tk.mainloop
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        def inspect(win):
+            try:
+                win.update()
+                hint = next(w for w in widgets(win) if w.winfo_name() == "hdr_status")
+                self.assertIn("原生 NVENC 编码", hint["text"])
+                v._hot_bitrate = False
+                v._update_hdr_runtime(dict(backend="hdr_gpu", native_nvenc=False, hot_bitrate=False))
+                win.after(350, win.quit)
+                mainloop(win)
+                self.assertIn("FFmpeg 编码", hint["text"])
+                self.assertNotIn("NVENC", hint["text"])
+            finally:
+                win.destroy()
+
+        with patch("appearance.read_theme", return_value="dark"), patch.object(tk.Tk, "mainloop", inspect):
+            v._run_settings_tk()
+        v.send_ctrl_reliable.assert_not_called()
+
     def test_hdr_overlay_clicks_are_local_and_never_block_the_next_event(self):
         v = self.v
         v.authenticated = True

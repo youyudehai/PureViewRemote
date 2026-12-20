@@ -1,8 +1,10 @@
-# PureView Remote · Windows v1.9
+# PureView Remote · Windows v1.9.1
 
-[下载 Windows x64 EXE](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.exe) · [下载安卓 ARM64 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [v1.9 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9)
+[下载 Windows x64 EXE · v1.9.1](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [Windows v1.9.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9.1)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
+
+v1.9.1 仅更新 Windows。开启 Windows HDR 时也可使用[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，先查看[启动权限与系统提示](#启动权限与系统提示)。
 
 ## 升级前检查
 
@@ -24,6 +26,20 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 | F11 或 Alt+Enter | 切换全屏 |
 | Ctrl+Shift+L | 切换鼠标锁定 |
 | Ctrl+Shift+M | 切换本地声音 |
+
+### 启动权限与系统提示
+
+在主窗口打开 **节点设置 → 权限检查**，查看本次启动是否具有管理员权限、当前 EXE 的兼容性标记和 EasyTier 组件使用的目录类型。检查只读取当前状态。默认免虚拟网卡模式可用普通权限运行，虚拟网卡模式可能需要管理员权限。
+
+**遇到「用户账户控制」询问是否允许更改设备时**，先核对提示中的程序名称和路径。如果显示的是 PureView，且你原本只想用普通权限运行，可按以下步骤排查。
+
+1. 点击 **打开 EXE 属性 → 兼容性**，或右键当前 `PureViewRemote.exe` 打开「属性 → 兼容性」，检查「以管理员身份运行此程序」。同时检查「更改所有用户的设置」。仅在确认不需要提升权限且有权修改时取消对应勾选。
+2. 如果从快捷方式启动，右键该快捷方式，打开 **属性 → 快捷方式 → 高级**，检查并按需取消「用管理员身份运行」。
+3. 在系统托盘右键 PureView，选择「退出」，再正常双击 EXE，返回「权限检查」核对结果。主窗口的 × 只会收起到托盘。受组织策略管理的电脑请联系管理员。
+
+**遇到 Windows 防火墙提示是否允许网络访问时**，核对程序路径和网络类型，再按实际需要选择。单文件版每次启动的临时解包路径可能变化。v1.9.1 在普通权限下尝试将内置 EasyTier 放在当前用户的 `%LOCALAPPDATA%\PureViewRemote\runtime\easytier\<组件摘要>`，校验通过后复用同一路径，减少因路径变化产生的重复提示。
+
+组件内容改变时会使用新的摘要目录。以管理员身份启动、无法确认权限、目录或文件校验不通过时，程序改用本次解包到临时目录的内置组件。首次启动、组件更新或系统策略变化时仍可能出现确认提示。程序不会自动批准系统提示，也不会关闭 UAC 或防火墙。若不认识提示中的文件，请先取消并核实来源。
 
 ### 串流分辨率
 
@@ -76,9 +92,18 @@ Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览�
 
 ### HDR 画面发白或过曝
 
-1. 两端升级至 v1.4 后，开始采集或切换显示器时会检测 HDR。默认只提示。画面正常可选「暂不开启」，发白或过曝时点「开启 HDR → SDR」，无需再点「应用设置」。
-2. 按 **F8** 或打开网页「画质设置」，查看 HDR 检测结果和实际转换状态。「未转换」表示仍在传原画。看到「GPU 正在将 HDR 转为 SDR」或「CPU 正在将 HDR 转为 SDR」即可确认转换生效。转换失败会恢复普通画面，可试「CPU 兼容转换」，但 4K 下负载较高。
-3. 转换仅作用于当前共享视频流，影响所有观看端，不改变 Windows 显示设置。切换时编码器会重启，画面可能短暂停顿。点击「关闭 HDR → SDR」或最后一个观看端断开后恢复原画。
+1. 两台电脑都升级至 v1.9.1 后，被控端可以保持 Windows HDR 开启。开始采集或切换显示器时，程序检测 HDR 并提示。画面正常可选「暂不开启」。画面过曝时点击提示中的 **开启 HDR → SDR**，或按 **F8 → 开启 HDR → SDR**，无需再点「应用设置」。
+2. 点击开启后，兼容的 NVIDIA 显卡可用 D3D11 采集 FP16 scRGB 画面，按被控屏幕的 SDR 参考白映射高光，再将 NV12 视频交给 NVENC 编码。传给控制端的是 SDR 视频，控制端无需 HDR 屏幕。显示「未转换」时，程序尚未启用这项校色。
+3. 在 Windows 远控窗口观察标题栏，按 **F8** 查看转换状态。网页可在「画质设置」查看实际转换结果。若显卡或驱动无法使用原生路径，程序会尝试原有的 GPU 校色和 FFmpeg 编码。
+
+| Windows 远控标题或 F8 状态 | 当前路径 |
+| --- | --- |
+| HDR→SDR GPU · 原生 NVENC 动态调码率 | GPU 校色已生效，支持仅改码率时保持编码器运行。 |
+| HDR→SDR GPU · FFmpeg | GPU 校色已生效，使用 FFmpeg 编码，改码率可能短暂停帧。 |
+| HDR→SDR CPU | 正在使用 CPU 兼容转换，4K 下处理负载较高。 |
+| HDR 转换失败，已回退 | 已恢复未校色画面。可在 F8 中手动尝试「CPU 兼容转换」。 |
+
+旧版被控端可能只显示「HDR→SDR GPU」，无法据此判断是否支持动态调码率。转换仅作用于本次共享视频流，会影响所有观看端，不改变 Windows 显示设置。开启或关闭转换时需要切换编码器，可能短暂停帧。点击「关闭 HDR → SDR」或最后一个观看端断开后停止转换。
 
 ### 跨网连接与排查
 
@@ -144,13 +169,13 @@ P95 表示近 10 秒内至少 95% 的样本不超过这个值。各阶段独立�
 
 ### 确认动态调码率是否可用
 
-1. 两端都更新至 v1.9。被控端使用由兼容 NVIDIA 显卡驱动的 SDR 显示器，采集方式为自动或 DDAGrab。只有 Windows 原生 UDP 控制端观看时才尝试新模式。
-2. 在 F8 里选择 H.264 或 HEVC、**色彩锐度 → 4:2:0 游戏推荐**，鼠标光标选单光标，避免把鼠标合成进视频。需要 4K 时选择「被控端原画」，并确认被控屏幕本身为 4K。
+1. 两端都更新至 v1.9.1。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。只有 Windows 原生 UDP 控制端观看时才尝试新模式。
+2. 被控端为 4K 屏幕时，建议先选 **被控端原画、HEVC、4:2:0、60 FPS**。按 F8 核对「色彩锐度 → 4:2:0 游戏推荐」，鼠标光标选单光标，避免把鼠标合成进视频。也可改用 H.264。需要校色时按上面的 [HDR 转换说明](#hdr-画面发白或过曝) 操作。
 3. 应用后再次按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
 
-显示「暂不可用」时仍可正常连接。HDR、4:4:4、AV1、旋转显示器、部分双显卡笔记本、显卡或驱动不兼容时会使用 FFmpeg。网页或安卓端加入时也可能切换到 FFmpeg，共享同一视频流。想重新尝试原生模式，先断开所有观看端，再用 Windows 控制端单独连接。
+显示「暂不可用」时仍可正常连接。CPU 兼容转换、4:4:4、AV1、部分双显卡笔记本、显卡或驱动不兼容时会使用 FFmpeg。网页或安卓端加入时也可能切换到 FFmpeg，共享同一视频流。想重新尝试原生模式，先断开所有观看端，再用 Windows 控制端单独连接。
 
-FFmpeg 使用 DDAGrab、GDI 或测试源 `testsrc` 时，如果只改码率，会尝试让原进程继续输出，同时启动第二路编码，待新关键帧通过检查后再切换。两路短暂并行会增加负载，资源不足或验证失败时回到常规重启。HDR 转换期间不启动第二路预热。仅切换声音或重复应用相同参数不会重启视频编码器。
+FFmpeg 使用 DDAGrab、GDI 或测试源 `testsrc` 时，如果只改码率，会尝试让原进程继续输出，同时启动第二路编码，待新关键帧通过检查后再切换。两路短暂并行会增加负载，资源不足或验证失败时回到常规重启。FFmpeg 的 HDR 转换路径不启动第二路预热。仅切换声音或重复应用相同参数不会重启视频编码器。
 
 **动态调码率表示编码器具备这项能力。** 手动改动码率、编码格式或画质预设后，本次连接优先沿用手动设置。想观察中继自动调节，可重新连接，保持画质设置不动。切换到 P2P 后，控制端会尝试撤销自动限速。最后一台设备断开后，被控端恢复保存的偏好。当前没有双机 4K 实测或与其他产品的同条件对比结果，画质和流畅度仍取决于硬件及线路。
 
@@ -176,10 +201,10 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
 ```
 
-安装构建依赖并完成上述组件自检后，可单独检查 v1.9 的 NVENC 通信接口、解码队列、画面统计和中继画质调节。
+安装构建依赖并完成上述组件自检后，可单独检查 v1.9.1 的 NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_native_encode tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
+.\.venv\Scripts\python.exe -m unittest tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
 ```
 
 运行 `python -m tests.bench_bitrate` 可用 3840×2160 合成画面在 10 和 12 Mbps 间切换，观察 FFmpeg 改码率时的新旧流交接间隔和最长解码间隔。该测试使用 CPU 编解码，不经过实际桌面采集、网络或显示器，不能据此估算双机操作延迟。

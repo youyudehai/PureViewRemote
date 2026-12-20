@@ -1,6 +1,8 @@
 # PureView Remote 安卓控制端 · v1.9
 
-[下载签名 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [下载 Windows x64 被控端](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.exe) · [v1.9 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9)
+[下载签名 APK · v1.9](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9/PureViewRemote.apk) · [下载 Windows x64 被控端 · v1.9.1](https://github.com/youyudehai/PureViewRemote/releases/download/v1.9.1/PureViewRemote.exe) · [安卓 v1.9 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v1.9)
+
+v1.9.1 仅更新 Windows。已安装安卓 v1.9 的手机可继续使用，无需重装 APK。若电脑启动时反复出现系统提示，可在电脑的[节点设置中检查权限](../pureview-remote/README.md#启动权限与系统提示)。
 
 适用于 Android 8.0 及以上的 ARM64 手机。手机只作控制端。首次使用建议在电脑旁完成配对，然后关闭手机 Wi-Fi，试一次流量连接。只控制自己的电脑或已获授权的设备。
 
@@ -26,7 +28,7 @@ v1.9 在收到首帧后每秒更新一次标题栏。连续滚动网页或拖动
 2. **仍然卡顿或解码失败**，点 **画质 → 兼容模式**，切到 H.264、4:2:0、最高 720p、30 FPS、6 Mbps。连续 6 Mbps 视频每小时约用 2.7 GB，实际流量还包含传输开销。
 3. **恢复原画**，点 **画质 → 被控端原画**。所有观看者共享这台电脑的视频编码器。切换可能短暂停帧，只调串流，不改电脑显示模式。
 
-手机使用加密 WebSocket。Windows 原生 UDP 的 NVENC 动态调码率和 [F8 诊断面板](../pureview-remote/README.md#画质与延迟) 仅适用于电脑端。手机读数不能直接与电脑的网络 RTT 或本机处理 P95 比较。手机加入已有 Windows 会话时，被控端可能切换到兼容的视频封装。
+手机使用加密 WebSocket。原生 NVENC 动态调码率仅在 Windows 原生 UDP 控制端单独观看时可用。安卓 v1.9 没有电脑端的 [HDR 校色开关](../pureview-remote/README.md#hdr-画面发白或过曝)和 [F8 诊断面板](../pureview-remote/README.md#画质与延迟)。手机读数不能直接与电脑的网络 RTT 或本机处理 P95 比较。手机加入已有 Windows 会话时，被控端可能切换到兼容的视频封装。
 
 ## 我的设备
 
