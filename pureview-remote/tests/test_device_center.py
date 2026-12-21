@@ -561,7 +561,6 @@ class DeviceCenterTests(unittest.TestCase):
                 patch.object(self.module, "EasyTierClientTunnel") as start, \
                 patch.object(self.module.messagebox, "showwarning") as warn:
             for mode, label, secret in (("password", "连接密码", "Test-p4ssword-912"), ("code", "授权码", "123456")):
-                g._methods["account"].invoke()
                 g.var_target_pin.set("old")
                 g.var_remember.set(True)
                 if mode == "code":
@@ -604,20 +603,21 @@ class DeviceCenterTests(unittest.TestCase):
         with patch("account_host.connect", return_value=None) as auto, \
                 patch.object(g.config, "recall_device", return_value="stored-password") as recall, \
                 patch.object(self.module, "EasyTierClientTunnel") as start:
-            g._methods["account"].invoke()
-            g.var_target_id.set(OTHER)
-            g.btn_connect.invoke()
-            self.assertIn("登录微软账号", g.lbl_client_status.cget("text"))
-            dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
-            for invalid in (FIRST, "44445555", "192.0.2.2"):
-                g.var_target_id.set(invalid)
+            self.assertEqual(set(g._methods), {"password", "code"})
+            with patch.object(self.module.messagebox, "showwarning") as warn:
+                g.var_target_id.set(OTHER)
                 g.btn_connect.invoke()
+                dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+                g._refresh_recent_list()
+                for invalid in (FIRST, "44445555", "192.0.2.2", OTHER):
+                    g.var_target_id.set(invalid)
+                    g.btn_connect.invoke()
+                self.assertEqual(warn.call_count, 5)
             auto.assert_not_called()
-            g.var_target_id.set(OTHER)
-            g.btn_connect.invoke()
+            g._device_rows[0].connect.invoke()
             self.drain()
             auto.assert_called_once()
-            self.assertTrue(g._account_card.winfo_ismapped())
+            self.assertTrue(g._manual_fields.winfo_ismapped())
             for text in ("登录同一账号", "被控服务", "连接密码", "授权码"):
                 self.assertIn(text, g.lbl_client_status.cget("text"))
             g._methods["password"].invoke()
@@ -659,7 +659,8 @@ class DeviceCenterTests(unittest.TestCase):
             self.drain()
             prompt.assert_not_called()
             monitor.assert_called_with(dc.service)
-            self.assertEqual(g.var_method.get(), "account")
+            self.assertEqual(g.var_method.get(), "code")
+            self.assertTrue(g.entry_target_pin.winfo_ismapped())
             self.assertTrue(g.lbl_account_access.winfo_ismapped())
             for text in ("同一微软账号", "直接控制本机", "暂停服务", "退出账号"):
                 self.assertIn(text, g.lbl_account_access["text"])

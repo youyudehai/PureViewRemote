@@ -1,0 +1,133 @@
+"""Private F8 window channel. No pickle, network listener or session credentials."""
+from __future__ import annotations
+
+import json
+import logging
+from multiprocessing.connection import Pipe
+import os
+from queue import Empty, Queue
+import subprocess
+import sys
+import threading
+
+from paths import RESOURCE_DIR, is_frozen
+
+log = logging.getLogger("pureview.settings")
+_LIMIT = 65536
+
+
+def send(pipe, data):
+    raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(raw) > _LIMIT:
+        raise ValueError("Settings message too large")
+    pipe.send_bytes(raw)
+
+
+def read(pipe):
+    data = json.loads(pipe.recv_bytes(_LIMIT).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid settings message")
+    return data
+
+
+def open_child(handle):
+    if os.name == "nt":
+        from multiprocessing.connection import PipeConnection
+        os.set_handle_inheritable(handle, False)
+        return PipeConnection(handle)
+    from multiprocessing.connection import Connection
+    os.set_inheritable(handle, False)
+    return Connection(handle)
+
+
+def _launch(handle):
+    cmd = [sys.executable]
+    if not is_frozen():
+        cmd.append(str(RESOURCE_DIR / "gui_app.py"))
+    cmd.extend(("--viewer-settings", str(handle)))
+    if os.name != "nt":
+        return subprocess.Popen(cmd, pass_fds=(handle,), close_fds=True)
+    info = subprocess.STARTUPINFO()
+    info.lpAttributeList = {"handle_list": [handle]}
+    os.set_handle_inheritable(handle, True)
+    try:
+        return subprocess.Popen(cmd, close_fds=True, startupinfo=info,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    finally:
+        os.set_handle_inheritable(handle, False)
+
+
+class SettingsSession:
+    """One Tk process per open. SDL only drains a bounded in-memory queue."""
+
+    def __init__(self, initial, status):
+        self.initial = initial
+        self._status = status
+        self._commands = Queue(maxsize=32)
+        self._stop = threading.Event()
+        self.ready = threading.Event()
+        self.failed = False
+        self.proc = None
+        self.worker = threading.Thread(target=self._serve, name="F8-bridge", daemon=True)
+
+    def start(self):
+        self.worker.start()
+
+    def pump(self, dispatch):
+        # Only the SDL thread may change audio or send viewer controls.
+        for _ in range(8):
+            try:
+                message = self._commands.get_nowait()
+            except Empty:
+                break
+            dispatch(message, self.initial["video"])
+        return self.worker.is_alive() or not self._commands.empty()
+
+    def cancel(self):
+        self._stop.set()
+
+    def close(self):
+        self.cancel()
+        # Only called on shutdown, never on a playback iteration.
+        self.worker.join(timeout=0.45)
+        if self.worker.is_alive() and self.proc is not None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+
+    def _serve(self):
+        try:
+            parent, child = Pipe()
+            with parent:
+                with child:
+                    self.proc = _launch(child.fileno())
+                send(parent, self.initial)
+                while not self._stop.is_set():
+                    if not parent.poll(0.08):
+                        if self.proc.poll() is not None:
+                            break
+                        continue
+                    message = read(parent)
+                    if message == {"op": "status"}:
+                        send(parent, self._status())
+                    elif message == {"op": "ready"}:
+                        self.ready.set()
+                    else:
+                        self._commands.put_nowait(message)
+        except EOFError:
+            pass
+        except Exception as exc:
+            if not self._stop.is_set():
+                self.failed = True
+                log.warning("F8 channel closed (%s)", type(exc).__name__)
+        finally:
+            if self.proc is not None:
+                try:
+                    code = self.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    code = self.proc.wait(timeout=1)
+                if not self._stop.is_set() and (code or not self.ready.is_set()):
+                    self.failed = True
+                    log.warning("F8 window exited (0x%08X)", code & 0xFFFFFFFF)

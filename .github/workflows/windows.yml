@@ -105,6 +105,9 @@ jobs:
       - name: Test packaged viewer login and disconnect on loopback
         timeout-minutes: 2
         run: python -m tests.packaged_viewer
+      - name: Open F8 twice on the packaged Windows viewer during synthetic video
+        timeout-minutes: 3
+        run: python -m tests.packaged_viewer --settings
       - name: Record checksum of the tested EXE
         id: checksum
         run: |
@@ -118,9 +121,27 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  release:
+  # Attest the tested EXE's digest, not the ZIP produced by upload-artifact.
+  # This is the only job with OIDC access. It never checks out or runs project code.
+  provenance:
     needs: windows
     if: needs.windows.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Attest the tested Windows executable
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: PureViewRemote.exe
+          subject-digest: sha256:${{ needs.windows.outputs.sha256 }}
+          create-storage-record: false
+
+  release:
+    needs: [windows, provenance]
+    if: needs.windows.outputs.version != '' && needs.provenance.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -168,6 +189,7 @@ jobs:
           }
           verify_tag
           upgrade="建议两端同时更新。"
+          if [[ "$TAG" == "v2.5.5" ]]; then upgrade="本次修复只需更新 Windows 控制端。"; fi
           if [[ "$TAG" == "v2.2.1" ]]; then upgrade="本次修复只需要升级安卓端。"; fi
           cat > notes.md <<NOTES
           下载 **PureViewRemote.exe** 即可使用，适用于 Windows x64，已内置 EasyTier、FFmpeg 和 SDL2。
@@ -520,6 +542,26 @@ jobs:
           被控服务运行期间，同一微软个人账号下的设备可直接发起连接。请只在可信设备上登录，勿共享应用目录。暂停被控服务或退出账号可停止同账号访问。[连接进度与隐私](https://github.com/youyudehai/PureViewRemote/blob/v2.5.4/pureview-remote/ONEDRIVE.md)
 
           测试使用合成视频和模拟网络。实际等待时间、可用码率和画面流畅度受 OneDrive、中继负载和显卡驱动影响。
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.5.5" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### Windows 远控窗口和首页
+
+          - F8 设置与播放器分进程运行，隔离窗口消息和定时刷新。设置意外退出可直接按 F8 重开。若播放器本身异常退出，主窗口会显示可反馈的错误码。
+          - 同账号连接统一放在左侧。点「同步设备」的「连接」或双击设备，单击名称只预填设备码。右侧手动连接保留连接密码、授权码和连接状态。
+          - 请从 Windows 控制端系统托盘完全退出旧版，再替换 EXE。被控端 v2.5.4 和 [安卓 v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk) 可继续使用。
+
+          ### 核对下载来源
+
+          本版起提供 GitHub 构建来源证明。EXE 仍未使用受信任的 Windows 数字证书签名，下载后可能看到「未知发布者」。请保留系统安全检查，核对上方 SHA-256。[验证说明](https://github.com/youyudehai/PureViewRemote/blob/v2.5.5/pureview-remote/README.md#验证下载来源)
+
+          使用新版 GitHub CLI 验证构建来源
+
+          ```powershell
+          gh attestation verify .\PureViewRemote.exe --repo youyudehai/PureViewRemote --signer-workflow youyudehai/PureViewRemote/.github/workflows/windows.yml
+          ```
           NOTES
           fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.

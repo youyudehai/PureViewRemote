@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import sys
+
+# The single-file EXE also hosts the isolated F8 dialog. Start it before
+# importing the launcher, networking, capture and media stacks.
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--viewer-settings":
+    from viewer_settings import run_panel
+    raise SystemExit(run_panel(int(sys.argv[2])))
+
 import asyncio
 import ctypes
 import logging
@@ -310,7 +318,7 @@ class _HostEngine:
 class _DeviceRow(Surface):
     """A stable sidebar row. Presence and selection never recreate its buttons."""
 
-    def __init__(self, app, did, title, detail, select, connect, remove=None, credential=""):
+    def __init__(self, app, did, title, detail, select, connect, remove=None, credential="", *, account=False):
         super().__init__(app._recent_box, fill=INPUT_BG, radius=10, edge=None)
         p = app._px
         self.configure(height=p(70))
@@ -320,8 +328,8 @@ class _DeviceRow(Surface):
         if remove:
             app._action(self, "", remove, symbol="trash", fill=INPUT_BG,
                         fg=MUTED, pixels=29, padx=4).pack(side="right", padx=(0, p(5)))
-        self.connect = app._action(self, "", connect, symbol="arrow", fill="#283b70", fg=ACCENT,
-                                   pixels=30, padx=7)
+        self.connect = app._action(self, "连接" if account else "", connect, symbol="" if account else "arrow",
+                                   fill="#283b70", fg=ACCENT, pixels=30, padx=7, bold=account)
         self.connect.pack(side="right", padx=(p(2), p(3 if remove else 10)))
         pc = icon(self, "screen", size=19)
         pc.pack(side="left", padx=(p(11), p(9)))
@@ -840,8 +848,11 @@ class PureViewGUI:
         pad.pack(fill="both", expand=True, padx=p(20), pady=p(18))
         heading = tk.Frame(pad, bg=CARD)
         heading.pack(fill="x")
-        title = self._section(heading, "link", "连接远程设备")
+        title = tk.Frame(heading, bg=CARD)
         title.pack(side="left")
+        icon(title, "link", size=21).pack(side="left", padx=(0, p(9)))
+        self._client_title = self._caption(title, "手动连接", size=13, bold=True, fg=TEXT)
+        self._client_title.pack(side="left")
         methods = Surface(heading, fill=INPUT_BG, radius=9, edge=None)
         methods.pack(side="right")
 
@@ -858,18 +869,18 @@ class PureViewGUI:
         row = tk.Frame(target, bg=CARD, height=p(26))
         row.pack(fill="x", pady=(0, p(6)))
         self._caption(row, "对方设备码", size=10, bold=True, fg=TEXT).pack(side="left")
-        self._action(
+        self._paste_button = self._action(
             row, "粘贴令牌", self._paste_token, fill=CARD, fg=ACCENT, symbol="paste", pixels=26, padx=4
-        ).pack(side="right")
+        )
+        self._paste_button.pack(side="right")
         self.var_target_id = tk.StringVar()
         self.entry_target_id = self._entry(target, self.var_target_id)
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
         self.var_target_id.trace_add("write", self._target_changed)
-        methods.columnconfigure((0, 1, 2), weight=1, uniform="method")
+        methods.columnconfigure((0, 1), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
-        self._graph_profile = self._manual_choice = False
         self._methods = {}
-        for i, (key, label) in enumerate((("account", "同账号"), ("password", "连接密码"), ("code", "授权码"))):
+        for i, (key, label) in enumerate((("password", "连接密码"), ("code", "授权码"))):
             btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=30, padx=12)
             btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._methods[key] = btn
@@ -899,22 +910,8 @@ class PureViewGUI:
             cursor="hand2",
         )
         self.chk_remember.pack(side="right")
-        self._account_card = tk.Frame(credentials, bg=CARD)
-        self._account_card.grid(row=0, column=0, sticky="nsew")
-        account_head = tk.Frame(self._account_card, bg=CARD, height=p(26))
-        account_head.pack(fill="x", pady=(0, p(6)))
-        self._caption(account_head, "账号验证", size=10, bold=True, fg=TEXT).pack(side="left")
-        self._action(account_head, "账号管理", lambda: self._devices().show(),
-                     fg=ACCENT, fill=CARD, pixels=26, padx=4).pack(side="right")
-        notice = Surface(self._account_card, fill=INPUT_BG, radius=9, edge=None)
-        notice.pack(fill="both", expand=True)
-        icon(notice, "cloud", size=22).pack(side="left", padx=p(12))
-        copy = tk.Frame(notice, bg=INPUT_BG)
-        copy.pack(side="left", fill="x", expand=True, pady=p(5))
-        self._account_title = self._caption(copy, "自动验证同一微软账号", bold=True, fg=TEXT)
-        self._account_title.pack(anchor="w")
-        self._account_hint = self._caption(copy, "对方需登录同一账号并运行被控服务", size=8)
-        self._account_hint.pack(anchor="w", pady=(p(2), 0))
+        self._progress_field = tk.Frame(credentials, bg=CARD)
+        self._caption(self._progress_field, "连接状态", size=10, bold=True, fg=TEXT).pack(anchor="w", pady=(p(3), 0))
         self._change_login_method()
 
         sizing, launch = self._columns(pad)
@@ -954,10 +951,47 @@ class PureViewGUI:
         )
         self.btn_connect.pack(fill="x")
         self._caption(sizing, "仅缩放视频，不改被控端桌面分辨率", size=8).pack(anchor="w", pady=(p(7), 0))
+        # Use the same live status for manual validation, account progress and
+        # a running tunnel. During a connection it replaces the secret field.
+        self._status_parent = launch
         self.lbl_client_status = self._caption(
-            launch, "优先直连，无法直连时自动选择中继", anchor="w", justify="left", wraplength=p(245)
+            pad, "优先直连，必要时自动切换中继", anchor="w", justify="left", width=1, wraplength=p(245)
         )
-        self.lbl_client_status.pack(fill="x", pady=(p(7), 0))
+        self.lbl_client_status.pack(in_=launch, fill="x", pady=(p(7), 0))
+
+        def fit_status(event):
+            if event.width > 1 and event.width != self.lbl_client_status["wraplength"]:
+                self.lbl_client_status.configure(wraplength=event.width)
+
+        launch.bind("<Configure>", fit_status)
+
+    def _connection_view(self, active, *, account=False):
+        # Keep the cancellation button in its usual position. An in-progress
+        # account request can still be cancelled by choosing either manual tab.
+        self._client_title.configure(text="远程连接" if active else "手动连接")
+        self.lbl_client_status.pack_forget()
+        locked = active and self.client_tunnel is not None
+        self._paste_button.style(enabled=not locked)
+        self.entry_target_id.configure(state="disabled" if locked else "normal",
+                                       disabledbackground=themed(self.root, INPUT_BG),
+                                       disabledforeground=themed(self.root, TEXT))
+        self.entry_target_pin.configure(state="disabled" if active else "normal")
+        if locked:
+            self.lbl_client_status.configure(text="正在建立连接…", fg=themed(self.root, ACCENT))
+        if active:
+            if self.root.focus_get() is self.entry_target_pin:
+                self.root.focus_set()
+            self._manual_fields.grid_remove()
+            self._progress_field.grid(row=0, column=0, sticky="ew")
+            self.lbl_client_status.pack(in_=self._progress_field, fill="x", expand=True, pady=self._px(8))
+        else:
+            self._progress_field.grid_remove()
+            self._manual_fields.grid()
+            self.lbl_client_status.pack(in_=self._status_parent, fill="x", pady=(self._px(7), 0))
+        for mode, button in self._methods.items():
+            selected = not account and mode == self.var_method.get()
+            button.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED,
+                         enabled=not locked)
 
     def _build_sidebar(self, parent):
         from account_profile import build_profile
@@ -1355,27 +1389,21 @@ class PureViewGUI:
 
     # ---------------- Client Actions ----------------
     def _select_method(self, mode):
-        self._manual_choice = mode != "account"
-        if mode != self.var_method.get():
+        center = getattr(self, "_device_center", None)
+        if mode != self.var_method.get() or (center and center.connecting):
             self.var_method.set(mode)
             self._change_login_method()
             if self.client_tunnel is None:
                 self._method_hint()
 
     def _method_hint(self):
-        mode = self.var_method.get()
-        if mode == "account":
-            text = ("点击「连接电脑」验证同一微软账号。" if self.var_target_id.get().strip()
-                    else "请选择同步设备，或输入已同步的设备码。")
-        else:
-            text = "请输入被控端设置的连接密码。" if mode == "password" else "请输入被控端显示的授权码。"
-            self.entry_target_pin.focus_set()
+        text = "请输入被控端的连接密码" if self.var_method.get() == "password" else "请输入被控端的授权码"
+        self.entry_target_pin.focus_set()
         self.lbl_client_status.configure(text=text, fg=themed(self.root, MUTED))
 
     def _select_device_method(self, did, mode):
-        # A synchronized device supplies only the target. Saved secrets belong
-        # to the explicit local history action, never an account fallback.
-        self._manual_choice = mode != "account"
+        # Selecting a synchronized device only fills its ID. Connecting by
+        # account is an explicit sidebar action, never a form submission.
         self.var_method.set(mode)
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))
@@ -1389,12 +1417,6 @@ class PureViewGUI:
         self.var_target_pin.set("")
         self.var_remember.set(False)
         self._credential_name.configure(text="连接密码" if self.var_method.get() == "password" else "授权码")
-        if self.var_method.get() == "account":
-            self._manual_fields.grid_remove()
-            self._account_card.grid()
-        else:
-            self._account_card.grid_remove()
-            self._manual_fields.grid()
         for key, btn in self._methods.items():
             selected = key == self.var_method.get()
             btn.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
@@ -1413,10 +1435,7 @@ class PureViewGUI:
             self._saved_selection = None
             self.var_target_pin.set("")
             self.var_remember.set(False)
-        if self.var_method.get() == "account":
-            self.var_remember.set(False)
-            self.chk_remember.configure(state="disabled")
-        elif "." in raw or ":" in raw:
+        if "." in raw or ":" in raw:
             self.var_remember.set(False)
             self.chk_remember.configure(state="disabled", text="IP 连接无法保存")
         else:
@@ -1474,23 +1493,11 @@ class PureViewGUI:
             self.lbl_account_access.grid()
         else:
             self.lbl_account_access.grid_remove()
-        if signed_in != self._graph_profile:
-            self._graph_profile = signed_in
-            # An asynchronous profile load must not clear a manual login.
-            if (signed_in and not self._manual_choice and self.client_tunnel is None
-                    and not self.var_target_id.get() and not self.var_target_pin.get()):
-                self.var_method.set("account")
-                self._change_login_method()
-            elif not signed_in and self.var_method.get() == "account":
-                self.var_method.set("code")
-                self._change_login_method()
         remote = [did for did in names if did != self.config.device_id]
         # Prefer the first available sync snapshot, unless the user already
         # chose a tab or paged through their local history while it loaded.
         self._home_mode = self._home_choice or ("synced" if remote else "recent")
         synced = self._home_mode == "synced"
-        self._account_title.configure(text="自动验证同一微软账号" if signed_in else "请先登录微软账号")
-        self._account_hint.configure(text="对方需登录同一账号并运行被控服务" if signed_in else "点击「账号管理」登录并同步设备")
         for key, tab in self._home_tabs.items():
             active = key == self._home_mode
             tab.style(fill="#283b70" if active else INPUT_BG, fg=ACCENT if active else MUTED)
@@ -1511,7 +1518,8 @@ class PureViewGUI:
             self._next.style(enabled=page < last)
             self._recent_hint.configure(text=f"{page + 1} / {last + 1}")
         else:
-            self._recent_hint.configure(text="单击填入  ·  双击连接" if devices else "")
+            hint = "单击填入  ·  双击同账号连接" if synced and signed_in else "单击填入  ·  双击连接"
+            self._recent_hint.configure(text=hint if devices else "")
         self._recent_hint.pack(fill="both", expand=True)
         if not devices:
             empty = Surface(self._recent_box, fill=INPUT_BG, radius=10, edge=None)
@@ -1563,18 +1571,18 @@ class PureViewGUI:
                     center._connect(did)
                 elif provider == "account_graph":
                     if not self.client_tunnel and not center.connecting:
-                        self._select_device_method(did, "account")
+                        self._select_device_method(did, self.var_method.get())
                 else:
                     self._on_recent_select(center._recent(did))
 
-        return _DeviceRow(self, did, name, detail, select, lambda: select(True), credential=saved)
+        return _DeviceRow(self, did, name, detail, select, lambda: select(True), credential=saved,
+                          account=provider == "account_graph")
 
     def _on_recent_select(self, item: dict, *, connect=False) -> None:
         if self.client_tunnel is not None:
             self._log_from_thread("请先断开当前连接")
             return
         did, method = item["device_id"], item["method"]
-        self._manual_choice = True
         self.var_method.set(method)
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))
@@ -1605,7 +1613,7 @@ class PureViewGUI:
             default="no",
         ):
             return
-        if normalize_device_id(self.var_target_id.get()) == did:
+        if self.client_tunnel is None and normalize_device_id(self.var_target_id.get()) == did:
             self._saved_selection = None
             self.var_target_pin.set("")
             self.var_remember.set(False)
@@ -1648,7 +1656,9 @@ class PureViewGUI:
 
     def _prepare_account(self, did):
         self._pending_history = None
-        self._select_device_method(did, "account")
+        self._change_login_method()
+        self.var_target_id.set(format_device_id(did))
+        self._connection_view(True, account=True)
         self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
 
     def _on_connect_click(self) -> None:
@@ -1658,16 +1668,6 @@ class PureViewGUI:
             return
         if self.client_tunnel is not None:
             self._disconnect_client()
-            return
-
-        if self.var_method.get() == "account":
-            did = device_history.device_id(self.var_target_id.get().strip())
-            if not center or center.state.mode != "account_graph":
-                self._account_status("请先在「我的设备」登录微软账号，或改选连接密码、授权码。")
-            elif not did or did == self.config.device_id or did not in center.state.items:
-                self._account_status("请从同步设备中选择另一台电脑，或改选连接密码、授权码。")
-            else:
-                center._connect(did)
             return
 
         self._try_parse_token_into_fields(self.var_target_id.get().strip())
@@ -1685,7 +1685,7 @@ class PureViewGUI:
             return
         if not is_direct_addr and did == self.config.device_id:
             messagebox.showwarning(
-                "设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root
+                "设备码", "这是本机设备码，请输入被控电脑的设备码。", parent=self.root
             )
             return
         if use_password and not _strong_password(code):
@@ -1726,6 +1726,7 @@ class PureViewGUI:
             on_status=lambda state, msg: self._client_status_from_thread(state, msg, client),
         )
         self.client_tunnel = client
+        self._connection_view(True, account=bool(account))
         self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
         self.var_target_pin.set("")
         self._saved_selection = None
@@ -1735,6 +1736,7 @@ class PureViewGUI:
     def _reset_client(self) -> None:
         self._pending_history = None
         self.client_tunnel = None
+        self._connection_view(False)
         self.btn_connect.style(text="连接电脑", fill=PRIMARY, hover=PRIMARY_HOVER, symbol="arrow")
 
     def _disconnect_client(self) -> None:
@@ -1742,7 +1744,6 @@ class PureViewGUI:
             self.client_tunnel.cancel()
         self._reset_client()
         self.lbl_client_status.configure(text="已断开远程连接", fg=themed(self.root, MUTED))
-        self._log_from_thread("已断开远程连接")
 
     def _client_status_from_thread(self, state: str, msg: str, source: EasyTierClientTunnel) -> None:
         colors = {
@@ -1757,7 +1758,6 @@ class PureViewGUI:
             if self._exiting or self.client_tunnel is not source:
                 return
             self.lbl_client_status.configure(text=msg, fg=themed(self.root, colors.get(state, MUTED)))
-            self._log_from_thread(msg)
             if state == "authenticated":
                 self.btn_connect.style(text="断开连接", fill=DANGER, hover="#e05868", symbol="stop")
                 pending, self._pending_history = self._pending_history, None

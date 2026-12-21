@@ -43,9 +43,13 @@ jobs:
           tag=$(jq -er .head_branch run.json)
           commit=$(jq -er .head_sha run.json)
           [[ "$tag" =~ ^v[0-9]+[.][0-9]+([.][0-9]+)?$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
-          gh api "$repo/actions/runs/$BUILD/jobs" | jq -e '
+          # Only historical releases before v2.5.5 can predate the provenance job.
+          gh api "$repo/actions/runs/$BUILD/jobs" | jq -e --arg tag "$tag" '
             any(.jobs[]; .name == "windows" and .conclusion == "success") and
-            any(.jobs[]; .name == "release" and .conclusion == "failure")'
+            any(.jobs[]; .name == "release" and .conclusion == "failure") and
+            (any(.jobs[]; .name == "provenance" and .conclusion == "success") or
+             (all(.jobs[]; .name != "provenance") and
+              (($tag | ltrimstr("v") | split(".") | map(tonumber)) < [2,5,5])))'
           echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

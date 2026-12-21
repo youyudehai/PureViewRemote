@@ -369,7 +369,7 @@ class EasyTierClientTunnel:
         proc = self._viewer_proc
         if proc is None:
             return True  # Tunnel-only clients may open the viewer later.
-        exited = proc.poll() is not None
+        exit_code = proc.poll()
         pipe = self._session_pipe
         if pipe is not None:
             try:
@@ -378,15 +378,24 @@ class EasyTierClientTunnel:
                     if data == b"A" and not self._auth_reported:
                         self._auth_reported = True
                         self._emit("authenticated", f"已通过远端验证 · {self.link_summary}")
-                    elif not exited and self._auth_reported and self._relays:
+                    elif exit_code is None and self._auth_reported and self._relays:
                         self._relays.message(data, pipe.send_bytes, time.monotonic())
-                if not exited and self._auth_reported and self._relays:
+                if exit_code is None and self._auth_reported and self._relays:
                     self._relays.tick(pipe.send_bytes, time.monotonic())
             except (EOFError, OSError):
                 pass  # Pipe closure can precede process exit.
-        if exited:
+        if exit_code is not None:
             self.connected = False
-            self._emit("stopped", "远控窗口已关闭，连接已断开。")
+            if self._stop_evt.is_set():
+                return False
+            if exit_code:
+                # Windows exception codes can be signed. Never log the command
+                # line, device identity or contents of the session pipe.
+                code = f"0x{exit_code & 0xFFFFFFFF:08X}"
+                log.warning("Remote viewer exited unexpectedly (%s)", code)
+                self._emit("error", f"远控窗口异常退出，连接已断开。请反馈错误码 {code}。")
+            else:
+                self._emit("stopped", "远控窗口已关闭，连接已断开。")
             self.cancel()
             return False
         return not self._stop_evt.is_set()

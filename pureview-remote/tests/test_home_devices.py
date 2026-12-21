@@ -105,27 +105,77 @@ class HomeDeviceTests(unittest.TestCase):
         self.action().invoke()
         g._on_connect_click.assert_called_once()
 
-    def test_microsoft_device_defaults_to_account_and_cannot_fall_back_to_local_history(self):
+    def test_microsoft_sidebar_connects_by_account_without_loading_history_or_switching_manual_mode(self):
         g = self.gui
         g.config.recent_devices = [dict(device_id=FIRST, method="password", protected_credential="opaque")]
+        g._methods["password"].invoke()
         self.snapshot({FIRST: "工作站"}, mode="account_graph")
-        self.assertEqual(g.var_method.get(), "account")
+        self.assertEqual(set(g._methods), {"password", "code"})
+        self.assertEqual(g._client_title["text"], "手动连接")
+        self.assertTrue(g.entry_target_pin.winfo_ismapped())
+        self.assertEqual(g.var_method.get(), "password")
         self.assertFalse(g.lbl_account_access.winfo_ismapped())
         g.var_target_pin.set("old-pin")
         row = g._recent_box.winfo_children()[0]
         row.event_generate("<Button-1>", x=4, y=4)
         self.assertEqual(g.var_target_id.get(), "1111 2222")
-        self.assertEqual(g.var_method.get(), "account")
+        self.assertEqual(g.var_method.get(), "password")
         self.assertEqual(g.var_target_pin.get(), "")
         with patch.object(self.center, "_connect") as connect:
-            self.action().invoke()
+            self.action("连接").invoke()
             connect.assert_called_once_with(FIRST)
-        self.center.state = Snapshot("shared", "other", {FIRST: "工作站"})
-        self.action().invoke()
-        row.event_generate("<Button-1>", x=4, y=4)
-        self.assertEqual(g.var_method.get(), "account")
+            self.center.state = Snapshot("shared", "other", {FIRST: "工作站"})
+            self.action("连接").invoke()
+            row.event_generate("<Button-1>", x=4, y=4)
+            connect.assert_called_once_with(FIRST)
+        self.assertEqual(g.var_method.get(), "password")
         g.config.recall_device.assert_not_called()
         g._on_connect_click.assert_not_called()
+
+    def test_double_click_on_synced_device_uses_account_only(self):
+        g = self.gui
+        self.snapshot({FIRST: "书房"}, mode="account_graph")
+        row = g._device_rows[0]
+        with patch.object(self.center, "_connect") as connect:
+            for timestamp in (1000, 1100):
+                row.event_generate("<ButtonPress-1>", x=6, y=8, time=timestamp)
+                row.event_generate("<ButtonRelease-1>", x=6, y=8, time=timestamp + 10)
+            connect.assert_called_once_with(FIRST)
+        g.config.recall_device.assert_not_called()
+        g._on_connect_click.assert_not_called()
+
+    def test_active_tunnel_shows_progress_in_place_of_credentials_then_restores_manual_entry(self):
+        g = self.gui
+        self.snapshot({FIRST: "书房"}, mode="account_graph")
+        g._methods["password"].invoke()
+        g.var_target_id.set(FIRST)
+        g.var_target_pin.set("old-pin")
+        with patch.object(self.module, "EasyTierClientTunnel") as tunnel:
+            g._start_tunnel(FIRST, "fixture", True)
+        client = tunnel.return_value
+        g._client_status_from_thread("authenticated", "已连接", client)
+        g.root.update()
+        self.assertEqual(g.btn_connect._text, "断开连接")
+        self.assertEqual(g.var_target_pin.get(), "")
+        self.assertFalse(g.entry_target_pin.winfo_ismapped())
+        self.assertTrue(g.lbl_client_status.winfo_ismapped())
+        self.assertEqual(g.lbl_client_status["text"], "已连接")
+        for mode in ("light", "dark"):
+            g._theme = mode
+            g._paint_theme()
+            g.root.update()
+            g.entry_target_id.insert("end", "9")
+            self.assertEqual(g.var_target_id.get(), FIRST)
+            self.assertEqual(g.entry_target_id["disabledbackground"], g.entry_target_id["background"])
+            self.assertFalse(g._paste_button._enabled)
+            self.assertTrue(g.btn_connect.winfo_ismapped())
+        g._client_status_from_thread("stopped", "已断开", client)
+        g.root.update()
+        self.assertTrue(g.entry_target_pin.winfo_ismapped())
+        self.assertEqual(g.entry_target_id["state"], "normal")
+        self.assertEqual(g.var_method.get(), "password")
+        self.assertTrue(g._paste_button._enabled)
+        self.assertEqual(g.lbl_client_status["text"], "已断开")
 
     def test_loading_account_preserves_explicit_code_and_password_fields(self):
         g = self.gui
@@ -150,7 +200,10 @@ class HomeDeviceTests(unittest.TestCase):
         self.snapshot({FIRST: "书房", SECOND: "客厅"}, "account_graph")
         result = Connection(FIRST, 9555, "a" * 64, "b" * 24)
         with patch("account_host.connect", return_value=result), patch.object(g, "_start_tunnel") as tunnel:
-            self.action().invoke()
+            self.action("连接").invoke()
+            g.root.update_idletasks()
+            self.assertTrue(g.lbl_client_status.winfo_ismapped())
+            self.assertFalse(g.entry_target_pin.winfo_ismapped())
             self.assertIn("核对设备", g.lbl_client_status["text"])
             self.assertIn("取消", g.btn_connect._text)
             target = self.center.connecting[0]
@@ -161,6 +214,8 @@ class HomeDeviceTests(unittest.TestCase):
             self.assertIsNone(self.center.connecting)
             self.assertIn("已取消", g.lbl_client_status["text"])
             self.assertEqual(g.btn_connect._text, "连接电脑")
+            self.assertTrue(g.entry_target_pin.winfo_ismapped())
+            self.assertEqual(g._client_title["text"], "手动连接")
             tunnel.assert_not_called()
 
     def test_status_updates_only_change_labels_and_preserve_selection_and_entry(self):

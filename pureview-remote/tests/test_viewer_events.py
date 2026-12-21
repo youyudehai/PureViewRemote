@@ -2,6 +2,7 @@
 import ctypes
 import json
 import os
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -400,47 +401,99 @@ class RelayAndSettingsTests(unittest.TestCase):
             self.assertEqual(v._requested_rate, rate)
 
     @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
-    def test_live_f8_uses_one_interpreter_and_reopens_with_pending_rate(self):
-        v, tk = self.v, viewer.tk
+    def test_isolated_f8_crash_does_not_end_session_and_can_reopen(self):
+        v = self.v
         self.addCleanup(v._close_settings)
+        v.authenticated = True
+        v._relay_options = ("A", "B")
+        v._relay_available = True
+        with patch.object(viewer.tk, "Tk", side_effect=AssertionError("Tk in the SDL process")):
+            v._open_settings_popup()
+            session = v._settings
+            v._open_settings_popup()
+            self.assertIs(v._settings, session)
+            self.assertTrue(session.ready.wait(12))
+            self.assertNotEqual(session.proc.pid, os.getpid())
+            # Exercise multiple Tk timer updates and diagnostics while idle.
+            time.sleep(1.05)
+            v._pump_settings()
+            self.assertTrue(v._settings_open)
+            self.assertIsNone(session.proc.poll())
+            session.proc.terminate()
+            session.worker.join(timeout=5)
+            v._pump_settings()
+            self.assertFalse(v._settings_open)
+            self.assertIn("F8", v._settings_notice)
+            self.assertTrue(v.authenticated)
+            self.assertFalse(v._stop_evt.is_set())
+            v._open_settings_popup()
+            second = v._settings
+            self.assertIsNot(second, session)
+            self.assertTrue(second.ready.wait(12))
+            v._close_settings()
+            second.worker.join(timeout=3)
+            self.assertFalse(second.worker.is_alive())
+            self.assertIsNotNone(second.proc.poll())
+            v.send_ctrl_reliable.assert_not_called()
+            v.sock.sendto.assert_not_called()
+
+    def test_panel_messages_are_limited_to_display_state_and_known_actions(self):
+        import settings_bridge
+        v = self.v
+        v.pin = "private test data"
+        v.monitors = [{"name": "screen", "width": 3840, "height": 2160, "other": v.pin}]
+        v.video_config.update(private=v.pin, hdr_mode="sdr")
+        initial = v._settings_initial()
+        self.assertNotIn(v.pin, json.dumps([initial, v._settings_status()]))
+        session = settings_bridge.SettingsSession(initial, v._settings_status)
+        session._commands.put_nowait({"op": "apply", "video": {"type": "set_video", "bitrate_mbps": 18},
+                                       "mode": "remote", "audio": False, "preset": False})
+        session._commands.put_nowait({"op": "relay", "options": ["expired"], "index": 1})
+        session._commands.put_nowait({"op": "other", "type": "set_video"})
+        v._choose_relay = Mock()
+        session.pump(v._settings_command)
+        v._choose_relay.assert_not_called()
+        self.assertEqual([c.args[0] for c in v.send_ctrl_reliable.call_args_list],
+                         [{"type": "set_video", "bitrate_mbps": 18}, {"type": "set_client_audio", "enabled": False}])
+        bad = {"type": "set_video", "persist": True}
+        with self.assertRaises(ValueError):
+            v._settings_command(dict(op="apply", video=bad, mode="remote", audio=False, preset=False),
+                                initial["video"])
+        self.assertEqual(v.send_ctrl_reliable.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
+    def test_f8_form_reopens_with_pending_rate_and_cleans_timers(self):
+        v, tk = self.v, viewer.tk
         v.video_config.update(bitrate_mbps=10)
         expected = 10
-        with patch("appearance.read_theme", return_value="dark"):
+
+        def inspect(win):
+            nonlocal expected
+            controls = [win]
+            for w in controls:
+                controls.extend(w.winfo_children())
+            slider = next(w for w in controls if isinstance(w, tk.Scale))
+            self.assertEqual(slider.get(), expected)
+            before = v.send_ctrl_reliable.call_count
+            for value in range(5, 25):
+                slider.set(value)
+            win.update()
+            self.assertEqual(v.send_ctrl_reliable.call_count, before)
+            if i % 3 == 2:
+                win.destroy()
+            else:
+                expected = 12 if expected == 10 else 10
+                slider.set(expected)
+                button = next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置")
+                button.invoke()
+                self.assertEqual(v.send_ctrl_reliable.call_args.args[0],
+                                 {"type": "set_video", "bitrate_mbps": expected})
+            self.assertFalse(win.tk.call("after", "info"))
+
+        with patch("appearance.read_theme", return_value="dark"), patch.object(tk.Tk, "mainloop", inspect):
             for i in range(12):
-                v._open_settings_popup()
-                if i == 0:
-                    root = v._tk_root
-                self.assertIs(v._tk_root, root)
-                win = v._settings_win
-                self.assertIs(win.master, root)
-                v._open_settings_popup()
-                self.assertIs(v._settings_win, win)
-                controls = [win]
-                for w in controls:
-                    controls.extend(w.winfo_children())
-                slider = next(w for w in controls if isinstance(w, tk.Scale))
-                self.assertEqual(slider.get(), expected)
-                before = v.send_ctrl_reliable.call_count
-                for value in range(5, 25):
-                    slider.set(value)
-                v._pump_settings()
-                self.assertEqual(v.send_ctrl_reliable.call_count, before)
-                if i % 3 == 2:
-                    win.destroy()
-                else:
-                    expected = 12 if expected == 10 else 10
-                    slider.set(expected)
-                    button = next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置")
-                    button.invoke()
-                    self.assertEqual(v.send_ctrl_reliable.call_args.args[0],
-                                     {"type": "set_video", "bitrate_mbps": expected})
+                v._run_settings_tk()
                 self.assertFalse(v._settings_open)
-                self.assertIsNone(v._settings_win)
-                self.assertFalse(root.tk.call("after", "info"))
-            v._open_settings_popup()
-            v._close_settings()
-            self.assertIsNone(v._tk_root)
-            self.assertFalse(v._settings_open)
 
     @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
     def test_apply_and_reopen_tk_dialog(self):

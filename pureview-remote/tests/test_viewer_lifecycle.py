@@ -154,10 +154,48 @@ class LauncherLifecycleTests(unittest.TestCase):
                 launch.assert_called_once()
             states = [s for s, _ in self.messages]
             self.assertEqual(states, ["connecting", "connected"] + ["authenticated"] * authorized + ["stopped"])
+            self.assertEqual(self.messages[-1][1], "远控窗口已关闭，连接已断开。")
             self.assertNotIn("test-only", str(self.messages))
             self.assertFalse(c.connected)
             self.assertTrue(parent.closed and child.closed)
             self.assertIsNone(c._viewer_proc)
+
+    def test_abnormal_exit_reports_only_the_unsigned_code_once(self):
+        for status, code in ((1, "0x00000001"), (-1073741819, "0xC0000005"), (3221225477, "0xC0000005")):
+            with self.subTest(status=status):
+                messages = []
+                client = tunnel.EasyTierClientTunnel(
+                    "12345678", "test-only", on_status=lambda *args: messages.append(args))
+                client._viewer_proc = proc = Mock()
+                proc.args = ["viewer", "--name", "PRIVATE_NAME"]
+                proc.poll.return_value = status
+                client.connected = True
+                with self.assertLogs(tunnel.log, "WARNING") as records:
+                    self.assertFalse(client._viewer_active())
+                    self.assertFalse(client._viewer_active())
+                    client._emit("stopped", "stale stop")
+                self.assertFalse(client.connected)
+                self.assertEqual(len(messages), 1)
+                self.assertEqual(messages[0][0], "error")
+                self.assertIn("异常退出", messages[0][1])
+                self.assertIn(code, messages[0][1])
+                self.assertEqual(len(records.output), 1)
+                self.assertIn(code, records.output[0])
+                for private in ("12345678", "test-only", "PRIVATE_NAME"):
+                    self.assertNotIn(private, str(records.output) + str(messages))
+
+    def test_cancel_racing_nonzero_exit_does_not_report_a_crash(self):
+        c = self.client
+        c._viewer_proc = proc = Mock()
+
+        def poll():
+            c.cancel()
+            return 1
+
+        proc.poll.side_effect = poll
+        with self.assertNoLogs(tunnel.log, "WARNING"):
+            self.assertFalse(c._viewer_active())
+        self.assertEqual(self.messages, [])
 
     def test_mesh_close_during_route_query_stops_core_without_late_update(self):
         c = self.client

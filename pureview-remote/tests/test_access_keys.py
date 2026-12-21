@@ -104,6 +104,7 @@ class KeyTests(unittest.TestCase):
         gui.config = AppConfig()
         gui.config.remember_device(DEVICE)
         gui.host, gui.btn_connect, gui.var_remember = Mock(), Mock(), Mock()
+        gui._connection_view = Mock()
         gui.var_remember.get.return_value = False
         gui.var_target_id, gui.var_target_pin, gui.var_method = Mock(), Mock(), Mock()
         gui.var_target_id.get.return_value = DEVICE

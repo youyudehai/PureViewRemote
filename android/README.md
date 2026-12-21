@@ -1,6 +1,6 @@
 # PureView Remote 安卓控制端 · v2.5.3
 
-[下载签名 APK · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.5.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.4/PureViewRemote.exe) · [安卓 v2.5.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.3)
+[下载签名 APK · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.5.5](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.5/PureViewRemote.exe) · [安卓 v2.5.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.3)
 
 **在「我的设备」下拉刷新。** 已登录或已关联文件时，从列表顶部下拉，看到「松开刷新」后松手，也可点右上角刷新按钮。 设备、手动连接和账号信息共用常驻底栏和主题，默认跟随系统，自动读取已登录账号的设备或已关联的 OneDrive 文件。同一设备只显示一张卡片，保留本机配对的证书校验。插画由本机绘制，不读取电脑壁纸或桌面截图。
 
@@ -12,7 +12,7 @@
 
 以上为 Android 15 离线渲染，使用示例设备。已登录微软账号时，手机按电脑发到 OneDrive 的[近期状态](../pureview-remote/ONEDRIVE.md#设备在线状态)显示在线或离线。首次同步、旧版电脑、仅读取本地配对或无法获取报告时可能显示「状态未知」。
 
-**Windows 更新到 v2.5.4，安卓可继续使用 v2.5.3**，在应用内登录同一微软个人账号，选择应用专属目录。Windows 电脑只要已列在同步设备中且被控服务运行，就会自动支持[同账号连接](../pureview-remote/ONEDRIVE.md#同账号连接)。点手机首页的设备卡片即可连接。保持应用在前台等待自动验证。若想输入授权码或连接密码，点卡片右侧「⋯」，直接选择「连接密码」或「授权码」。同账号验证失败时也可手动改选，无需退出微软登录。请核实设备身份，首次手动连接仍需核对安全码。
+**Windows 更新到 v2.5.5，安卓可继续使用 v2.5.3**，在应用内登录同一微软个人账号，选择应用专属目录。Windows 电脑只要已列在同步设备中且被控服务运行，就会自动支持[同账号连接](../pureview-remote/ONEDRIVE.md#同账号连接)。点手机首页的设备卡片即可连接。保持应用在前台等待自动验证。若想输入授权码或连接密码，点卡片右侧「⋯」，直接选择「连接密码」或「授权码」。同账号验证失败时也可手动改选，无需退出微软登录。请核实设备身份，首次手动连接仍需核对安全码。
 
 首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
 

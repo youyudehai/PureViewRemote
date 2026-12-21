@@ -1,10 +1,12 @@
 """Run the packaged Windows viewer on loopback, or use --source for local diagnostics.
 
 Run from pureview-remote with python -m tests.packaged_viewer after build_exe.py.
+Pass --settings on Windows to exercise the actual SDL and Tk windows twice.
 No host service, desktop capture, actual device or saved login is used.
 """
 
 import argparse
+import ctypes
 from contextlib import chdir
 import json
 from multiprocessing.connection import Pipe
@@ -12,6 +14,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -20,7 +23,10 @@ from unittest.mock import patch
 
 import access_keys
 from client_tunnel import _launch_viewer
-from udp_proto import C_AUTH, C_DISCONNECT, MAGIC, S_AUTH_OK, S_AUTH_PENDING
+from udp_proto import (
+    C_AUTH, C_CTRL, C_DISCONNECT, C_PING, CODEC_H264, MAGIC, S_AUTH_OK, S_AUTH_PENDING,
+    S_CTRL_ACK, S_PONG, pack_video_chunks,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +74,165 @@ def _receive(sock, proc, deadline, kind, peer=None):
     raise TimeoutError(f"Viewer did not send UDP type {kind}")
 
 
-def _exercise(sock, proc, control, password):
+def _viewer_tree(pid):
+    """Only this test's viewer, its one-file bootloader child and settings descendants."""
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+            ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD),
+            ("priority", w.LONG), ("flags", w.DWORD), ("name", w.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    for fn in (kernel.Process32FirstW, kernel.Process32NextW):
+        fn.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    parents = {}
+    try:
+        entry = Entry()
+        entry.size = ctypes.sizeof(entry)
+        found = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.name.lower() == "pureviewremote.exe":
+                parents[entry.pid] = entry.parent
+            found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    owned = {pid}
+    while children := {p for p, parent in parents.items() if parent in owned} - owned:
+        owned.update(children)
+    return owned
+
+
+class _Windows:
+    """Target specific test HWNDs, without activating windows or sending global keys."""
+
+    def __init__(self):
+        from ctypes import wintypes as w
+
+        self.user = ctypes.WinDLL("user32", use_last_error=True)
+        self.callback = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        self.user.EnumWindows.argtypes = [self.callback, w.LPARAM]
+        self.user.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        self.user.IsWindowVisible.argtypes = [w.HWND]
+        self.user.IsHungAppWindow.argtypes = [w.HWND]
+        self.user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        self.user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+
+    def owner(self, hwnd):
+        pid = ctypes.c_ulong()
+        self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    def find(self, root, prefix, marker=""):
+        pids = _viewer_tree(root)
+        matches = []
+
+        @self.callback
+        def visit(hwnd, _):
+            pid = self.owner(hwnd)
+            if pid in pids and self.user.IsWindowVisible(hwnd):
+                title = ctypes.create_unicode_buffer(1024)
+                self.user.GetWindowTextW(hwnd, title, len(title))
+                if title.value.startswith(prefix) and marker in title.value:
+                    matches.append((hwnd, pid))
+            return True
+
+        if not self.user.EnumWindows(visit, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if len(matches) > 1:
+            raise RuntimeError("Duplicate test windows")
+        return matches[0] if matches else None
+
+    def live(self, window):
+        hwnd, pid = window
+        return self.owner(hwnd) == pid and self.user.IsWindowVisible(hwnd) and not self.user.IsHungAppWindow(hwnd)
+
+    def post(self, window, message, key=0, flags=0):
+        if not self.live(window):
+            raise RuntimeError("Test window stopped responding or changed owner")
+        if not self.user.PostMessageW(window[0], message, key, flags):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _settings(sock, proc, peer, marker):
+    """Keep actual video and pings running while two F8 windows sit idle."""
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    # A single self-contained IDR. No screen capture or hardware encoder required.
+    frame = subprocess.check_output([
+        get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=navy:s=320x192",
+        "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-f", "h264", "pipe:1",
+    ], timeout=10)
+    windows = _Windows()
+    frame_id = pings = 0
+    sock.settimeout(0.05)
+
+    def stream(seconds):
+        nonlocal frame_id, pings
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Viewer exited during F8 test ({proc.returncode})")
+            frame_id += 1
+            for chunk in pack_video_chunks(frame, frame_id, True, CODEC_H264, 1, 0):
+                sock.sendto(chunk, peer)
+            try:
+                data, addr = sock.recvfrom(4096)
+            except TimeoutError:
+                continue
+            if addr != peer or data[:2] != MAGIC or len(data) < 3:
+                continue
+            if data[2] == C_PING and len(data) >= 11:
+                pings += 1
+                sock.sendto(MAGIC + bytes([S_PONG]) + data[3:11] + struct.pack(">HH", 200, 1), peer)
+            elif data[2] == C_CTRL and len(data) > 7:
+                if json.loads(data[7:]).get("type") == "set_video":
+                    raise RuntimeError("Opening settings unexpectedly changed video")
+                sock.sendto(MAGIC + bytes([S_CTRL_ACK]) + data[3:7], peer)
+            elif data[2] in (C_DISCONNECT, C_AUTH):
+                raise RuntimeError("Viewer lost the original session")
+
+    def wait_for(find, description):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            stream(0.15)
+            if result := find():
+                return result
+        raise TimeoutError(f"Timed out waiting for {description}")
+
+    main = wait_for(lambda: windows.find(proc.pid, "PureView", marker), "the test viewer")
+    panel = "PureView 画质与快捷控制"
+    for attempt in (1, 2):
+        windows.post(main, 0x0100, 0x77, 0x00420001)  # WM_KEYDOWN, VK_F8, scan 0x42
+        windows.post(main, 0x0101, 0x77, 0xC0420001)  # WM_KEYUP
+        dialog = wait_for(lambda: windows.find(main[1], panel), "the settings window")
+        if dialog[1] == main[1]:
+            raise RuntimeError("Settings must run outside the SDL process")
+        before = pings
+        for _ in range(11):
+            stream(0.5)
+            if not windows.live(main) or not windows.live(dialog):
+                raise RuntimeError("An idle F8 window or viewer closed or stopped responding")
+        if pings - before < 3:
+            raise RuntimeError("No sustained viewer heartbeat while settings were open")
+        windows.post(dialog, 0x0010)  # WM_CLOSE, only this test's settings window
+        wait_for(lambda: dialog[1] not in _viewer_tree(main[1]), "the settings process to exit")
+        before = pings
+        stream(1.2)
+        if pings == before or not windows.live(main):
+            raise RuntimeError("Closing F8 interrupted the viewer")
+        print(f"F8 {attempt}/2 passed with the original viewer window and connection", flush=True)
+
+
+def _exercise(sock, proc, control, password, marker=""):
     # A one-use synthetic password avoids creating a persistent DPAPI identity.
     challenge = dict(type="auth_challenge", proof_mode="password", device_id=DEVICE, nonce=secrets.token_hex(32))
     public = access_keys.public_key_hex(access_keys.password_key(password, DEVICE))
@@ -94,6 +258,8 @@ def _exercise(sock, proc, control, password):
     sock.sendto(MAGIC + bytes([S_AUTH_OK]) + b'{"monitors":[],"video_config":{}}', peer)
     if not control.poll(5) or control.recv_bytes(1) != b"A":
         raise RuntimeError("Missing authentication notification on the inherited pipe")
+    if marker:
+        _settings(sock, proc, peer, marker)
     control.send_bytes(b"X")
     _receive(sock, proc, time.monotonic() + 5, C_DISCONNECT, peer)
     if proc.wait(timeout=12) != 0:
@@ -103,19 +269,28 @@ def _exercise(sock, proc, control, password):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", action="store_true", help="Explicitly run the Python viewer instead")
-    source = parser.parse_args().source
+    parser.add_argument("--settings", action="store_true", help="Test native Windows F8 windows on the packaged EXE")
+    args = parser.parse_args()
+    source = args.source
+    if args.settings and (source or os.name != "nt"):
+        parser.error("--settings requires the packaged Windows build")
+    marker = "smoke-" + secrets.token_hex(8) if args.settings else ""
     cmd = _command(source)
     password = secrets.token_hex(16)
     with TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((LOCAL, 0))
         sock.settimeout(0.25)
         cmd.extend(["--host", LOCAL, "--port", str(sock.getsockname()[1]), "--name", "smoke"])
+        env = _environment(work)
+        if marker:
+            cmd.extend(["--label", marker])
+            env["SDL_VIDEODRIVER"] = "windows"
         parent, child = Pipe()
         with parent:
-            with child, chdir(work), patch.dict(os.environ, _environment(work), clear=True):
+            with child, chdir(work), patch.dict(os.environ, env, clear=True):
                 proc = _launch_viewer(cmd, password, True, DEVICE, child.fileno())
             try:
-                _exercise(sock, proc, parent, password)
+                _exercise(sock, proc, parent, password, marker)
             finally:
                 if proc.poll() is None:
                     # A failed one-file bootloader can also own a viewer child.
