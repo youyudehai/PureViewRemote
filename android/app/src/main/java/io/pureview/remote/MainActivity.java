@@ -12,10 +12,13 @@ import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -54,10 +57,18 @@ public final class MainActivity extends Activity {
     private AccountPanel directory;
     private TextView status;
     private AlertDialog dialog;
+    private boolean privateDialog;
+    private final TextWatcher protectInput = new TextWatcher() {
+        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+            refreshScreenProtection();
+        }
+        @Override public void afterTextChanged(Editable s) {}
+    };
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT >= 35) {
@@ -75,6 +86,23 @@ public final class MainActivity extends Activity {
         if (!recent.all().isEmpty()) target = recent.all().get(0);
         if (preferences.contains(LAST)) saveRecent();
         home("");
+        if (!receiveLogin(getIntent())) directory.restorePending();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        receiveLogin(intent);
+    }
+
+    private boolean receiveLogin(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())
+                || intent.getData() == null || !"msauth".equals(intent.getScheme())) return false;
+        // Do not retain the URL as this activity's launch intent.
+        String callback = intent.getDataString();
+        intent.setData(null);
+        setIntent(new Intent(this, MainActivity.class));
+        if (control != null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false;
+        return directory.redirect(callback);
     }
 
     int dp(int n) { return Math.round(getResources().getDisplayMetrics().density * n); }
@@ -152,7 +180,11 @@ public final class MainActivity extends Activity {
     }
 
     private void home(String message) {
-        if (secret != null) secret.setText("");
+        if (secret != null) {
+            secret.removeTextChangedListener(protectInput);
+            secret.setText("");
+        }
+        if (deviceIdField != null) deviceIdField.removeTextChangedListener(protectInput);
         secret = deviceIdField = portField = null;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);
@@ -204,6 +236,7 @@ public final class MainActivity extends Activity {
             deviceIdField.setRawInputType(InputType.TYPE_CLASS_NUMBER);
             deviceIdField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             deviceIdField.setText(draftId);
+            deviceIdField.addTextChangedListener(protectInput);
             add(card, deviceIdField, 6);
             add(card, portField, 8);
         } else {
@@ -222,6 +255,7 @@ public final class MainActivity extends Activity {
         add(card, modes, 14);
         secret = field("", true, 256);
         secret.setSingleLine(true);
+        secret.addTextChangedListener(protectInput);
         secret.setOnEditorActionListener((v, action, event) -> {
             if (action != EditorInfo.IME_ACTION_DONE) return false;
             startControl();
@@ -253,6 +287,7 @@ public final class MainActivity extends Activity {
         if (target != null && !target.token.isEmpty()) mode(row, "token", "扫码");
         mode(row, "pin", "授权码");
         mode(row, "password", "连接密码");
+        refreshScreenProtection();
     }
 
     private void mode(LinearLayout row, String key, String title) {
@@ -401,9 +436,10 @@ public final class MainActivity extends Activity {
             secret.setError(secret.getHint()); return;
         }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        control = new ControlScreen(this, pc, firstContact);
+        refreshScreenProtection();
         secret.setText("");
         root.removeAllViews();
-        control = new ControlScreen(this, pc, firstContact);
         control.open(root, method, value);
     }
 
@@ -417,10 +453,35 @@ public final class MainActivity extends Activity {
         home(reason);
     }
 
-    void present(AlertDialog window) {
+    private static void secure(Window window, boolean protect) {
+        int flag = WindowManager.LayoutParams.FLAG_SECURE;
+        if (((window.getAttributes().flags & flag) != 0) == protect) return;
+        if (protect) window.addFlags(flag);
+        else window.clearFlags(flag);
+    }
+
+    // Dialog windows do not inherit FLAG_SECURE. Keep the activity and its
+    // overlay in sync, including when a browser opens and the form is cleared.
+    void refreshScreenProtection() {
+        boolean protect = privateDialog || (control != null ? !control.screenshotsAllowed()
+                : CapturePolicy.protectForm(deviceIdField == null ? null : deviceIdField.getText(),
+                        secret != null && secret.length() > 0, "token".equals(method)));
+        secure(getWindow(), protect);
+        if (dialog != null) secure(dialog.getWindow(), protect);
+    }
+
+    void present(AlertDialog window) { present(window, false); }
+
+    void present(AlertDialog window, boolean sensitive) {
         dialog = window;
-        window.setOnDismissListener(d -> { if (dialog == window) dialog = null; });
-        window.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        privateDialog = sensitive;
+        window.setOnDismissListener(d -> {
+            if (dialog != window) return;
+            dialog = null;
+            privateDialog = false;
+            if (!isDestroyed()) refreshScreenProtection();
+        });
+        refreshScreenProtection();
         window.show();
     }
 

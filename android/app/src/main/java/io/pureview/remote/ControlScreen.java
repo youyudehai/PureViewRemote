@@ -33,7 +33,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
-    private final TextView title, status, pointer, zoom, hdr;
+    private final TextView title, status, pointer, zoom, hdr, capture;
+    private boolean allowScreenshots;
     private final MobileVideoState video = new MobileVideoState();
     private final MobileBitrate adaptive = new MobileBitrate();
     private Mode selected = Mode.ORIGINAL;
@@ -77,6 +78,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         pointer = ui.button("直接触控", SURFACE, MINT, this::togglePointer);
         zoom = ui.button("缩放", PANEL, WHITE, () -> zoom(!zoomMode));
         hdr = ui.button("HDR", PANEL, MINT, this::hdrSettings);
+        capture = ui.button("允许截图", PANEL, WHITE, this::toggleScreenshots);
     }
 
     void open(FrameLayout root, String method, String secret) {
@@ -106,6 +108,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         tool("复位", this::resetZoom);
         tools.addView(hdr);
         tool("详情", this::details);
+        tools.addView(capture);
         tool("回车", () -> input.key("Enter"));
         tool("退格", () -> input.key("Backspace"));
         tool("Esc", () -> input.key("Escape"));
@@ -410,6 +413,28 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         Toast.makeText(ui, trackpad ? "单指移动鼠标，轻点点击" : "轻点点击，滑动拖拽", Toast.LENGTH_SHORT).show();
     }
 
+    boolean screenshotsAllowed() { return allowScreenshots; }
+
+    private void toggleScreenshots() {
+        if (allowScreenshots) {
+            setScreenshots(false);
+            return;
+        }
+        ui.present(new AlertDialog.Builder(ui).setTitle("允许截取远程画面？")
+                .setMessage("本次连接期间，系统截图、录屏或屏幕共享可能包含电脑上的私人信息。"
+                        + "可随时点「禁止截图」恢复保护，断开后本次许可失效。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("仅本次允许", (d, i) -> setScreenshots(true)).create());
+    }
+
+    private void setScreenshots(boolean enabled) {
+        if (!ui.active(this)) return;
+        allowScreenshots = enabled;
+        ui.refreshScreenProtection();
+        capture.setText(enabled ? "禁止截图" : "允许截图");
+        capture.setTextColor(enabled ? WARN : WHITE);
+    }
+
     private void help() {
         ui.present(new AlertDialog.Builder(ui).setTitle("触控操作")
                 .setMessage("轻点点击，长按右键，双指上下滚动。\n\n直接触控时单指滑动可拖拽。点「直接触控」切换到触控板，滑动只移动指针。\n\n点「缩放」后双指缩放、单指平移，点「完成缩放」继续操作电脑。点「复位」恢复原比例。\n\n左右滑动下方工具栏可查看更多按键。返回或切到后台将断开连接。")
@@ -424,7 +449,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setNegativeButton("取消", null).create();
         text.requestFocus();
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        ui.present(dialog);
+        ui.present(dialog, true);
     }
 
     private void refreshHdr() {

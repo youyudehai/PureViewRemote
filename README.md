@@ -2,9 +2,15 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.2.1 · 安卓登录与截图
+
+**使用 Windows v2.2 的电脑无需更新。** 在手机上直接覆盖安装新版 APK，保留已有配对记录。点「登录微软账号」，在浏览器完成授权并选择打开 PureView Remote。浏览器提前返回时，应用会继续等待。若一直没有结果，点「换个浏览器登录」，选择 Chrome 或三星浏览器重新验证。
+
+首页、「我的设备」和登录提示可截图。远控画面默认受保护，滑动底部工具栏，点「允许截图 → 仅本次允许」。涉及远控密码、授权码或令牌时仍保护画面。[登录排查与截图说明](android/README.md#登录返回与截图)
 
 ## v2.2 · Windows 和安卓共用微软登录配置
 
@@ -24,7 +30,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。请把被控电脑和安卓手机都更新至 v2.2。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.2.1 和 Windows v2.2 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「配对码连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -125,13 +131,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.2.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.2.1`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.2.2`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.2.2`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.2.1
-git push origin refs/tags/v2.2.1
+git tag v2.2.2
+git push origin refs/tags/v2.2.2
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

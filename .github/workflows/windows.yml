@@ -167,10 +167,12 @@ jobs:
             [[ "$target" == "$COMMIT" ]] || { echo "Tag does not match tested commit"; exit 1; }
           }
           verify_tag
+          upgrade="建议两端同时更新。"
+          if [[ "$TAG" == "v2.2.1" ]]; then upgrade="本次修复只需要升级安卓端。"; fi
           cat > notes.md <<NOTES
           下载 **PureViewRemote.exe** 即可使用，适用于 Windows x64，已内置 EasyTier、FFmpeg 和 SDL2。
 
-          建议两端同时更新。请先在被控电脑旁检查本机确认和无人值守设置，确认能重新连接后再离开。详见[使用及升级说明](https://github.com/$GH_REPO/blob/$TAG/pureview-remote/README.md)。
+          ${upgrade}请先在被控电脑旁检查本机确认和无人值守设置，确认能重新连接后再离开。详见[使用及升级说明](https://github.com/$GH_REPO/blob/$TAG/pureview-remote/README.md)。
 
           SHA-256  \`$SHA256\`
           NOTES
@@ -352,6 +354,19 @@ jobs:
           - 微软已在未登录状态下按预期返回两个回调地址。尚未使用真实个人账号验证登录和跨设备同步。Windows EXE 未签名，请核对 SHA-256。
 
           [同步与迁移指南](https://github.com/youyudehai/PureViewRemote/blob/v2.2/pureview-remote/ONEDRIVE.md)
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.2.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 安卓微软登录与截图修复
+
+          - 本次只需在手机覆盖安装新版 APK。Windows 端仅同步版本号，v2.2 电脑可以继续使用，微软应用配置也无需变更。
+          - 浏览器先返回、微软回调稍后到达时不再误报「已取消」。系统重建应用后能在有效期内接收回调。若 Via 等浏览器未传回结果，点「换个浏览器登录」，选择 Chrome 或三星浏览器。
+          - 首页、设备列表和登录提示可以截图。输入远控密码、授权码或使用扫码令牌时自动保护。远控工具栏新增「允许截图 → 仅本次允许」，断开后恢复默认保护。
+          - 已在 Android 15 模拟环境复现旧问题并通过回归测试，未在真实设备上完成微软账号联测。Windows EXE 未签名，请核对校验值。
+
+          [登录排查与截图说明](https://github.com/youyudehai/PureViewRemote/blob/v2.2.1/android/README.md#登录返回与截图)
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

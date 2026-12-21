@@ -6,6 +6,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -26,14 +28,17 @@ import static io.pureview.remote.MainActivity.*;
 
 /** User-selected documents and Graph are independent sources, never implicitly mixed. */
 final class AccountPanel {
-    private static final int LOGIN = 9180, PICK = 9181;
+    private static final int PICK = 9181;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable timeout = this::checkExpiry;
     private final MainActivity ui;
     private final LocalDirectory local;
     private final MicrosoftLogin login;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private AlertDialog panel;
     private LinearLayout body;
-    private boolean busy, disposed;
+    private boolean busy, disposed, checkingRedirect;
+    private String nextRedirect;
 
     AccountPanel(MainActivity ui) {
         this.ui = ui;
@@ -57,6 +62,7 @@ final class AccountPanel {
     void show() {
         ensurePanel();
         if (busy) progress();
+        else if (login.waiting()) waiting("");
         else if (login.enabled() || local.enabled()) refresh();
         else render(null, "");
     }
@@ -70,6 +76,7 @@ final class AccountPanel {
     }
 
     void signIn() {
+        if (login.waiting()) { show(); return; }
         String bundled = BuildConfig.MICROSOFT_CLIENT_ID;
         if (!busy && directLogin(login.clientId(), login.appFolder(), bundled, login.enabled())) {
             authorize(bundled, true, MicrosoftLogin.Prompt.CHOOSE);
@@ -81,15 +88,102 @@ final class AccountPanel {
     }
 
     private void authorize(String id, boolean appFolder, MicrosoftLogin.Prompt prompt) {
-        try {
-            Intent browser = login.browser(id, appFolder, prompt);
-            ui.startActivityForResult(browser, LOGIN);
-            progress();
-        } catch (RuntimeException error) {
-            login.cancelPending();
+        startBrowser(() -> login.browser(id, appFolder, prompt), false);
+    }
+
+    private void startBrowser(Callable<Intent> request, boolean choose) {
+        if (busy || disposed) return;
+        ensurePanel();
+        progress("正在准备微软登录…");
+        background(request, browser -> {
+            waiting("");
+            try {
+                ui.startActivity(choose ? Intent.createChooser(browser, "选择浏览器重新登录") : browser);
+            } catch (RuntimeException unavailable) {
+                waiting("无法启动浏览器，请选择其他浏览器。");
+            }
+        }, "无法安全保存登录请求，请确认手机安全存储可用后重试。");
+    }
+
+    void restorePending() {
+        if (login.waiting() && !disposed && !busy) {
             ensurePanel();
-            render(null, "无法打开授权页面，请检查系统浏览器。");
+            waiting("");
         }
+    }
+
+    private void waiting(String note) {
+        busy = false;
+        if (disposed) return;
+        main.removeCallbacks(timeout);
+        long remaining = login.remaining();
+        if (remaining <= 0) { checkExpiry(); return; }
+        main.postDelayed(timeout, remaining);
+        if (!open()) return;
+        panel.setTitle("等待微软登录");
+        body.removeAllViews();
+        if (!note.isEmpty()) paragraph(note, WARN);
+        paragraph("请在浏览器完成验证。看到「打开应用」时，选择 PureView Remote。回到此处后会自动继续。", WHITE);
+        paragraph("如果浏览器没有返回授权结果，可改用 Chrome 或三星浏览器重新登录。新登录会替换上一次请求。", FADED);
+        action("换个浏览器登录", () -> startBrowser(login::retryBrowser, true));
+        action("取消本次登录", () -> stopWaiting("已取消本次微软登录。"));
+    }
+
+    private void checkExpiry() {
+        if (disposed || busy || !login.waiting()) return;
+        if (login.remaining() > 0) waiting("");
+        else stopWaiting("本次登录已超时，请重新登录。");
+    }
+
+    private void stopWaiting(String message) {
+        main.removeCallbacks(timeout);
+        progress("正在结束本次登录…");
+        background(() -> { login.cancelPending(); return true; },
+                done -> render(null, message), "无法清除本次登录请求，请稍后重试。");
+    }
+
+    boolean redirect(String url) {
+        // Browser lifecycle events and result codes are not OAuth responses.
+        if (disposed || !login.waiting() || url == null || url.length() > 32768) return false;
+        if (checkingRedirect) {
+            // A late response from the old browser can precede the new one.
+            // Keep one more result only until this check finishes.
+            nextRedirect = url;
+            return true;
+        }
+        if (busy) return false;
+        checkingRedirect = true;
+        main.removeCallbacks(timeout);
+        ensurePanel();
+        progress("正在核对微软登录结果…");
+        background(() -> login.consume(url), exchange -> {
+            checkingRedirect = false;
+            String queued = nextRedirect;
+            nextRedirect = null;
+            if (exchange.response == null && login.waiting() && queued != null) {
+                busy = false;
+                if (redirect(queued)) return;
+            }
+            if (exchange.response == null) {
+                if (login.waiting()) waiting(exchange.message);
+                else render(null, exchange.message);
+                return;
+            }
+            progress("正在完成微软授权…");
+            try {
+                login.complete(exchange, (session, error) -> {
+                    if (disposed) return;
+                    if (session == null) render(null, error);
+                    else {
+                        progress();
+                        readOnline(session, true);
+                    }
+                });
+            } catch (RuntimeException badResponse) {
+                render(null, "已收到登录回调，无法完成验证，请重新登录。");
+            }
+        }, "无法核对本次登录信息，请重新登录。");
+        return true;
     }
 
     private void signInOptions() {
@@ -107,6 +201,8 @@ final class AccountPanel {
     }
 
     private void render(List<DeviceList.Device> devices, String message) {
+        checkingRedirect = false;
+        nextRedirect = null;
         busy = false;
         if (!open()) return;
         panel.setTitle("我的设备");
@@ -291,11 +387,14 @@ final class AccountPanel {
         return button;
     }
 
-    private void progress() {
+    private void progress() { progress("正在读取设备目录…"); }
+
+    private void progress(String message) {
         busy = true;
         if (!open()) return;
+        panel.setTitle("我的设备");
         body.removeAllViews();
-        paragraph("正在读取设备目录…", BLUE);
+        paragraph(message, BLUE);
     }
 
     private <T> void background(Callable<T> job, Consumer<T> done, String failure) {
@@ -342,22 +441,15 @@ final class AccountPanel {
     }
 
     boolean result(int request, int code, Intent data) {
-        if (request != LOGIN && request != PICK) return false;
-        // Reopening a result must not concurrently refresh and re-save the previous login.
+        if (request != PICK) return false;
         ensurePanel();
         if (code != Activity.RESULT_OK || data == null) {
-            if (request == LOGIN) login.cancelPending();
-            render(null, "已取消。");
+            render(null, "已取消选择文件。");
             return true;
         }
         progress();
-        if (request == PICK) {
-            background(() -> local.attach(data), list -> render(list, ""),
-                    "请选择完整的 .pvlist 和 .pvlink 文件。如果云盘不支持长期读取，请先下载到手机后再选择。");
-        } else {
-            try { login.complete(data, session -> readOnline(session, true)); }
-            catch (RuntimeException invalid) { render(null, "微软登录未完成，请检查注册信息。"); }
-        }
+        background(() -> local.attach(data), list -> render(list, ""),
+                "请选择完整的 .pvlist 和 .pvlink 文件。如果云盘不支持长期读取，请先下载到手机后再选择。");
         return true;
     }
 
@@ -388,6 +480,8 @@ final class AccountPanel {
 
     void close() {
         disposed = true;
+        nextRedirect = null;
+        main.removeCallbacks(timeout);
         worker.shutdownNow();
         login.dispose();
     }

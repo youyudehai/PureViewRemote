@@ -1,12 +1,21 @@
-# PureView Remote 安卓控制端 · v2.2
+# PureView Remote 安卓控制端 · v2.2.1
 
-[下载签名 APK · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.exe) · [安卓 v2.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2)
+[下载签名 APK · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.exe) · [安卓 v2.2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2.1)
 
-**请同时更新安卓 APK 和被控电脑的 EXE 到 v2.2。** 首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
+**v2.2.1 修复安卓微软登录返回后误报「已取消」的问题。直接覆盖安装，已用 v2.2 的电脑无需更新。** 首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
 
 输入设备码和授权码或连接密码即可发起跨网连接，无需扫码、登录微软账号或另装 VPN。加密 UDP 视频、智能调码、手动 HDR 校色和局部放大均保留。
 
 适用于 Android 8.0 及以上的 ARM64 手机。手机只作控制端。只控制自己的电脑或已获授权的设备。若电脑启动时反复出现系统提示，可在电脑的[节点设置中检查权限](../pureview-remote/README.md#启动权限与系统提示)。
+
+## 登录返回与截图
+
+- **正常登录**。点「登录微软账号」，在系统浏览器完成验证。浏览器提示「打开应用」时选择 PureView Remote。若浏览器先返回，程序继续等待该次授权，最长 10 分钟。等待期间的授权请求使用 Android Keystore 加密保存，应用重建后仍可接收回调。
+- **一直等不到结果**。点「换个浏览器登录」，在系统选择器里选 Chrome 或三星浏览器，从新页面重新授权。前一个浏览器的旧链接会失效。系统如未列出其他浏览器，请先确认已安装并启用它们。点「取消本次登录」可立即结束等待，原有账号和配对不变。
+- **反馈问题**。首页、「我的设备」、等待和错误提示允许截图。若仍受保护，请先清空连接密码或授权码，并退出含令牌的扫码配对模式。分享截图前请遮住设备码、电脑名称及账号信息。不要发送登录地址、密码、回调链接或验证码。外部浏览器和系统策略仍可能单独限制截图。
+- **远控画面**。在底部横向工具栏「详情」右侧点「允许截图 → 仅本次允许」。该操作也可能允许系统录屏和屏幕共享，请先隐藏电脑上的私人信息。点「禁止截图」或断开即可恢复保护。远控键盘输入框保持保护。
+
+本次在 Android 15 模拟环境复现了浏览器提前返回的时序，并验证了随后到达的正确回调、手动取消、重复回调、应用重建和截图开关。令牌、密钥库和 OneDrive 使用模拟数据，真实手机及微软账号仍需实机验证。
 
 ## 最快连接方式
 
@@ -92,7 +101,7 @@
 
 ## 我的设备
 
-**v2.2 的安卓和 Windows 内置同一个公开客户端 ID** `ab64d775-7820-4051-ab0b-bf7dfb721a63`。首次登录默认使用应用专属目录。已在未登录状态下检查两端的 [Microsoft Entra 回调地址](../pureview-remote/ONEDRIVE.md#client-id)。真实个人账号登录与跨设备同步尚待联测。暂时无法登录时，可[免注册选择文件](#无需注册应用)或直接用设备码连接。
+**v2.2 起，安卓和 Windows 内置同一个公开客户端 ID** `ab64d775-7820-4051-ab0b-bf7dfb721a63`。首次登录默认使用应用专属目录。已在未登录状态下检查两端的 [Microsoft Entra 回调地址](../pureview-remote/ONEDRIVE.md#client-id)。真实个人账号登录与跨设备同步尚待联测。暂时无法登录时，可[免注册选择文件](#无需注册应用)或直接用设备码连接。
 
 先在 Windows 的「我的设备」核对当前同步方式，再按下表选择手机入口。**同一账号可以有不同设备列表。** 原本能看到设备，升级后请先保留旧配置。
 
