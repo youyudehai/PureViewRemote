@@ -432,7 +432,18 @@ jobs:
           [安卓界面与操作](https://github.com/youyudehai/PureViewRemote/blob/v2.4/android/README.md) · [同账号连接与权限说明](https://github.com/youyudehai/PureViewRemote/blob/v2.4/pureview-remote/ONEDRIVE.md#同账号连接)
           NOTES
           fi
-          if [[ "$TAG" == "v2.5" ]]; then
+          if [[ "$TAG" == "v2.5.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 新增安卓快捷操作
+
+          - 点侧边悬浮按钮，选择「快捷操作」。可直接用鼠标左右键、滚轮、键盘、桌面和任务视图。按住左键后，另一根手指滑动即可拖动窗口。拖动设置按钮可以换边，选择「收起」恢复之前的输入方式。
+          - 此项更新只需手机覆盖安装新版 APK。已经使用 v2.5 的 Windows 电脑可继续使用，早期版本请同步升级。以下为 v2.5 系列功能和注意事项。
+
+          ![安卓快捷操作示意，使用模拟桌面](https://raw.githubusercontent.com/youyudehai/PureViewRemote/v2.5.1/android/screenshots/quickpad.png)
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.5" || "$TAG" == "v2.5.1" ]]; then
             cat >> notes.md <<'NOTES'
 
           ### 安卓全屏远控
@@ -447,7 +458,7 @@ jobs:
           - 请从 Windows 托盘退出旧程序，替换 EXE 并启动被控服务。手机可覆盖安装。应用内登录同一微软个人账号并使用相同应用专属目录时，其他已登录设备可直接控制本机。请启用两步验证。要停止访问，请暂停被控服务，收至托盘会继续运行。授权码与连接密码均保留。
           - Windows EXE 未签名，请核对校验值。手机界面与云状态使用模拟环境测试，未使用真实微软账号跨网联测。
 
-          [安卓操作指南](https://github.com/youyudehai/PureViewRemote/blob/v2.5/android/README.md#操作电脑) · [设备在线状态](https://github.com/youyudehai/PureViewRemote/blob/v2.5/pureview-remote/ONEDRIVE.md#设备在线状态)
+          [安卓操作指南](https://github.com/youyudehai/PureViewRemote/blob/main/android/README.md#操作电脑) · [设备在线状态](https://github.com/youyudehai/PureViewRemote/blob/main/pureview-remote/ONEDRIVE.md#设备在线状态)
           NOTES
           fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.

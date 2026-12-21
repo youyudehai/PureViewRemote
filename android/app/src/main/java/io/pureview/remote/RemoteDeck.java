@@ -31,7 +31,8 @@ final class RemoteDeck extends FrameLayout {
     private final ArrayList<TextView> labels = new ArrayList<>();
     final TextView summary;
     private int safeLeft, safeTop, safeRight, safeBottom;
-    private boolean expanded;
+    private boolean expanded, shortcuts;
+    private QuickPad quickPad;
 
     RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect) {
         super(ui);
@@ -83,6 +84,27 @@ final class RemoteDeck extends FrameLayout {
         bounds(0, 0, 0, 0);
     }
 
+    void installPad(QuickPad.Actions actions) {
+        quickPad = new QuickPad(ui, actions);
+        quickPad.setMotionEventSplittingEnabled(false);
+        quickPad.setVisibility(GONE);
+        addView(quickPad, 0, new LayoutParams(FILL, FILL));
+    }
+
+    void releaseButtons() {
+        if (quickPad != null) quickPad.releaseButtons();
+    }
+
+    void showPad(boolean on) {
+        shortcuts = on;
+        if (!on) releaseButtons();
+        redrawPad();
+    }
+
+    private void redrawPad() {
+        if (quickPad != null) quickPad.setVisibility(shortcuts && !expanded ? VISIBLE : GONE);
+    }
+
     private void applyInsets(WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= 30) {
             android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.displayCutout()
@@ -128,6 +150,8 @@ final class RemoteDeck extends FrameLayout {
         // scrolls on shorter windows and when the user increases the font scale.
         int caption = MeasureSpec.getSize(h) - safeTop - safeBottom < ui.dp(470) ? GONE : VISIBLE;
         for (TextView label : labels) label.setVisibility(caption);
+        if (quickPad != null && shortcuts)
+            quickPad.position(anchor.right(), safeLeft, safeTop, safeRight, safeBottom);
         super.onMeasure(w, h);
     }
 
@@ -148,6 +172,7 @@ final class RemoteDeck extends FrameLayout {
         if (expanded) return;
         onOpen.run();
         expanded = true;
+        redrawPad();
         setClickable(true);
         setBackgroundColor(0x54040a14);
         handle.setVisibility(INVISIBLE);
@@ -159,6 +184,7 @@ final class RemoteDeck extends FrameLayout {
     boolean dismiss() {
         if (!expanded) return false;
         expanded = false;
+        redrawPad();
         panel.setVisibility(GONE);
         setBackgroundColor(0);
         setClickable(false);
@@ -234,10 +260,11 @@ final class RemoteDeck extends FrameLayout {
 
         void snap(boolean animate) {
             animate().cancel();
-            if (animate) animate().x(anchor.x()).y(anchor.y()).setDuration(145).start();
+            float y = shortcuts ? anchor.clampY(0) : anchor.y();
+            if (animate) animate().x(anchor.x()).y(y).setDuration(145).start();
             else {
                 setX(anchor.x());
-                setY(anchor.y());
+                setY(y);
             }
         }
 
@@ -267,7 +294,8 @@ final class RemoteDeck extends FrameLayout {
                     if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) snap(true);
                     else if (!drop) performClick();
                     else {
-                        anchor.drop(getX(), getY());
+                        anchor.drop(getX(), shortcuts ? anchor.y() : getY());
+                        if (shortcuts) requestLayout();
                         snap(true);
                     }
                 }

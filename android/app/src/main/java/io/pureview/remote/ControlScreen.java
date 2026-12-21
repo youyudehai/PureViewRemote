@@ -34,7 +34,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
-    private final TextView title, status, direct, pad, zoom, hdr;
+    private final TextView title, status, direct, pad, shortcuts, zoom, hdr;
     private final TextView[] fitButtons = new TextView[4];
     private final RemoteDeck deck;
     private boolean authenticated;
@@ -54,7 +54,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private volatile RemoteSession socket;
     private MeshLink link;
     private int videoWidth, videoHeight;
-    private boolean trackpad;
+    private boolean trackpad, quick;
     private Runnable begin;
     private final Runnable videoDeadline = this::videoLate;
     private final Runnable statsTick = this::showStats;
@@ -74,6 +74,15 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         deck = new RemoteDeck(ui, () -> {
             if (authenticated) releaseInput();
         }, () -> ui.disconnect(this, "已断开连接。"));
+        deck.installPad(new QuickPad.Actions() {
+            public void hide() { hidePad(); }
+            public void keyboard() { releaseInput(); typeText(); }
+            public void desktop() { input.showDesktop(); }
+            public void overview() { input.taskView(); }
+            public void button(int id, boolean down) { input.padButton(id, down); }
+            public void movePointer(boolean begin, float x, float y) { input.padMotion(begin, x, y); }
+            public void wheel(int delta) { input.padWheel(delta); }
+        });
         title = deck.summary;
         title.setText(HomeDevice.displayId(id) + (pc == null || pc.mesh ? "   ·   跨网" : "   ·   局域网"));
         status = ui.label("", 16, FADED, false);
@@ -94,6 +103,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         LinearLayout pointers = deck.row();
         direct = deck.button(pointers, "直接触控", () -> pointer(false));
         pad = deck.button(pointers, "触控板", () -> pointer(true));
+        shortcuts = deck.button(pointers, "快捷操作", this::togglePad);
+        shortcuts.setEnabled(false);
         highlightPointer();
 
         LinearLayout video = deck.row();
@@ -102,7 +113,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         zoom = deck.button(video, "缩放", () -> zoom(!zoomMode));
         deck.button(video, "复位", this::resetZoom);
 
-        deck.label("快捷操作");
+        deck.label("键盘与鼠标");
         LinearLayout shortcuts = deck.row();
         deck.button(shortcuts, "键盘", this::typeText);
         deck.button(shortcuts, "右键", input::rightClick);
@@ -130,7 +141,40 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 : pc.mesh ? "正在建立跨网连接…\n请保持电脑端被控服务开启。" : "正在连接局域网电脑…");
     }
 
-    boolean dismissPanel() { return deck.dismiss(); }
+    boolean dismissPanel() {
+        if (deck.dismiss()) return true;
+        if (!quick) return false;
+        hidePad();
+        return true;
+    }
+
+    // The previous input method is restored on collapse.
+    private void togglePad() {
+        if (quick) { hidePad(); return; }
+        if (!authenticated || !shortcuts.isEnabled()) return;
+        if (zoomMode) zoom(false);
+        presetConsidered = true;
+        quick = true;
+        input.setTrackpad(true);
+        deck.showPad(true);
+        highlightPointer();
+    }
+
+    private void hidePad() {
+        if (!quick) return;
+        quick = false;
+        releaseInput();
+        deck.showPad(false);
+        input.setTrackpad(trackpad);
+        highlightPointer();
+    }
+
+    private void enableInput(boolean playing) {
+        if (!playing) hidePad();
+        shortcuts.setEnabled(playing);
+        shortcuts.setAlpha(playing ? 1f : .5f);
+        input.setPlaying(playing);
+    }
 
     private void fitButton(LinearLayout row, String text, int mode) {
         fitButtons[mode] = deck.button(row, text, () -> {
@@ -267,7 +311,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (videoWidth > 0) title.setText(sourceTitle());
         stage.removeCallbacks(videoDeadline);
         stage.postDelayed(videoDeadline, 12_000);
-        input.setPlaying(false);
+        enableInput(false);
         screen.setOnTouchListener(null);
     }
 
@@ -431,7 +475,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             lostAtTick = socket.lostFrames();
             stage.postDelayed(statsTick, 1_000);
             status.setVisibility(View.GONE);
-            input.setPlaying(true);
+            enableInput(true);
             screen.setOnTouchListener(input);
         });
     }
@@ -442,13 +486,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             stage.removeCallbacks(statsTick);
             if (videoWidth > 0) title.setText(sourceTitle());
             releaseInput();
-            input.setPlaying(false);
+            enableInput(false);
             screen.setOnTouchListener(null);
             message(text + "\n请点侧边按钮，在「画质」中切换至兼容模式。");
         });
     }
 
     private void zoom(boolean enabled) {
+        if (enabled) hidePad();
         zoomMode = enabled;
         input.setZoomMode(enabled);
         zoom.setText(enabled ? "完成缩放" : "缩放");
@@ -464,11 +509,13 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void highlightPointer() {
-        deck.selected(direct, !trackpad);
-        deck.selected(pad, trackpad);
+        deck.selected(direct, !quick && !trackpad);
+        deck.selected(pad, !quick && trackpad);
+        deck.selected(shortcuts, quick);
     }
 
     private void pointer(boolean usePad) {
+        hidePad();
         presetConsidered = true;
         if (zoomMode) zoom(false);
         trackpad = usePad;
@@ -482,7 +529,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setMessage("轻点点击，长按右键，双指上下滚动。直接触控时单指滑动可拖拽。触控板模式下，单指滑动只移动鼠标。"
                         + "\n\n智能模式优先铺满，裁切过多时显示完整画面。铺满屏幕会等比裁边，拉伸可能改变比例。"
                         + "\n\n点「缩放」后双指缩放、单指平移查看边缘，再点「完成缩放」操作电脑。点「复位」恢复当前显示模式的初始比例。"
-                        + "\n\n拖动侧边按钮可换边。返回先收起面板，再返回或切到后台会断开连接。")
+                        + "\n\n快捷操作会临时进入触控板模式。按住左键，用另一指滑动可拖动窗口。滑动滚轮可滚动页面。桌面和任务视图分别发送 Win+D 和 Win+Tab。\n\n拖动侧边按钮可换边。返回依次收起面板和快捷操作，全部收起后再返回或切到后台会断开连接。")
                 .setPositiveButton("知道了", null).create());
     }
 
@@ -592,7 +639,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void send(byte[] data) { if (socket != null) socket.send(data); }
     @Override public void sendJson(JSONObject msg) { if (socket != null) socket.sendJson(msg); }
-    void releaseInput() { input.release(); }
+    void releaseInput() { deck.releaseButtons(); input.release(); }
 
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) {}
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
@@ -610,7 +657,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.removeCallbacks(videoDeadline);
         begin = null;
         releaseInput();
-        input.setPlaying(false);
+        enableInput(false);
         screen.setOnTouchListener(null);
         screen.setSurfaceTextureListener(null);
         if (socket != null) socket.close();

@@ -1,5 +1,6 @@
 package io.pureview.remote;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -36,6 +37,19 @@ final class InputPackets {
 
     static byte[] wheel(int dy) {
         return pair(0x13, 0, limit(dy, 1200));
+    }
+
+    // The host accepts browser deltaY, which is the inverse of Win32 wheel ticks.
+    static byte[] padWheel(int windowsDelta) {
+        return wheel(-limit(windowsDelta, 1200));
+    }
+
+    static JSONObject showDesktop() {
+        return message("combo", "codes", new JSONArray().put("MetaLeft").put("KeyD"));
+    }
+
+    static JSONObject taskView() {
+        return message("combo", "codes", new JSONArray().put("MetaLeft").put("Tab"));
     }
 
     private static JSONObject message(String type, Object... fields) {

@@ -1,7 +1,5 @@
 package io.pureview.remote;
 
-import android.os.Handler;
-import android.os.Looper;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -9,6 +7,8 @@ import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 
 import org.json.JSONObject;
+
+import java.util.function.Consumer;
 
 /** Only attach to the authenticated video surface. Coordinates exclude letterboxing. */
 public final class TouchController implements View.OnTouchListener {
@@ -22,6 +22,7 @@ public final class TouchController implements View.OnTouchListener {
 
     private final Listener listener;
     private final TouchGesture gesture;
+    private final Pad pad;
     private final TouchZoom zoom = new TouchZoom();
     private final CursorState cursor = new CursorState();
     private boolean zoomMode, playing, trackpad, touching;
@@ -30,12 +31,12 @@ public final class TouchController implements View.OnTouchListener {
     private CursorOverlay pointer;
     private View video;
     private final View.OnLayoutChangeListener layout = (view, l, t, r, b, ol, ot, or, ob) -> resize(view);
-    private final Handler timer = new Handler(Looper.getMainLooper());
     private final Runnable hold;
 
     public TouchController(Listener listener) {
         this.listener = listener;
         gesture = new TouchGesture(this::sendInput);
+        pad = new Pad(this::sendInput);
         hold = gesture::hold;
     }
 
@@ -135,17 +136,16 @@ public final class TouchController implements View.OnTouchListener {
             onZoom(event);
             return true; // Local gestures must never reach mouse or long-press handling.
         }
-        if (action != MotionEvent.ACTION_MOVE) timer.removeCallbacks(hold);
+        if (action != MotionEvent.ACTION_MOVE) view.removeCallbacks(hold);
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 // Android already inverted the view matrix for absolute and relative input.
                 // Keep the drag threshold in physical pixels even at high magnification.
-                int slop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
                 touching = true;
                 gesture.begin(inputX(event), inputY(event), view.getWidth(), view.getHeight(),
-                        Math.max(1, Math.round(slop / zoom.scale())),
+                        dragSlop(view),
                         view.getResources().getDisplayMetrics().density);
-                timer.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
+                view.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
                 if (event.getPointerCount() == 2) gesture.beginScroll(midpointY(event));
@@ -171,14 +171,19 @@ public final class TouchController implements View.OnTouchListener {
         return true;
     }
 
+    private int dragSlop(View view) {
+        int slop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        return Math.max(1, Math.round(slop / zoom.scale()));
+    }
+
     // A following viewport changes the local coordinates of a stationary
     // finger. Undo that translation only when measuring relative movement.
     private float inputX(MotionEvent e) {
-        return e.getX() + (trackpad ? zoom.translationX() / zoom.scale() : 0f);
+        return e.getX() + (trackpad || pad.held() ? zoom.translationX() / zoom.scale() : 0f);
     }
 
     private float inputY(MotionEvent e) {
-        return e.getY() + (trackpad ? zoom.translationY() / zoom.scale() : 0f);
+        return e.getY() + (trackpad || pad.held() ? zoom.translationY() / zoom.scale() : 0f);
     }
 
     private float midpointY(MotionEvent e) {
@@ -238,8 +243,9 @@ public final class TouchController implements View.OnTouchListener {
 
     private void cancelGesture() {
         touching = false;
-        timer.removeCallbacks(hold);
+        if (video != null) video.removeCallbacks(hold);
         gesture.cancel();
+        pad.release();
         zoom.cancel();
     }
 
@@ -259,13 +265,80 @@ public final class TouchController implements View.OnTouchListener {
     }
 
     public void setTrackpad(boolean on) {
-        timer.removeCallbacks(hold);
+        if (on != trackpad) cancelGesture();
         trackpad = on;
         gesture.setTrackpad(on);
     }
 
+    /** Only the keys themselves may change the pressed state during a pad drag. */
+    static final class Pad {
+        private final Consumer<byte[]> send;
+        private final TouchGesture motion;
+        private int held;
+
+        Pad(Consumer<byte[]> send) {
+            this.send = send;
+            motion = new TouchGesture(send);
+            motion.setTrackpad(true);
+        }
+
+        boolean held() { return held != 0; }
+
+        void button(int id, boolean down) {
+            if (id != 0 && id != 2) return;
+            int bit = 1 << id;
+            if (((held & bit) != 0) == down) return;
+            held ^= bit;
+            if (!held()) stopMotion();
+            send.accept(InputPackets.button(id, down));
+        }
+
+        void begin(float x, float y, int width, int height, int slop, float density) {
+            if (held()) motion.begin(x, y, width, height, slop, density);
+        }
+
+        void move(float x, float y) { motion.move(x, y); }
+
+        // Never use end() here. Releasing the moving finger must not click.
+        void stopMotion() { motion.cancel(); }
+
+        void release() {
+            button(0, false);
+            button(2, false);
+        }
+    }
+
+    public void padButton(int id, boolean down) {
+        if ((id != 0 && id != 2) || (down && (!playing || zoomMode))) return;
+        if (down && !pad.held()) cancelGesture();
+        pad.button(id, down);
+    }
+
+    // Relative deltas from the key's stable local coordinate system. The
+    // video may pan under the finger as the pointer approaches an edge.
+    void padMotion(boolean begin, float x, float y) {
+        if (!pad.held() || !playing || zoomMode || video == null) return;
+        x /= zoom.scale();
+        y /= zoom.scale();
+        if (begin) pad.begin(x, y, video.getWidth(), video.getHeight(), dragSlop(video),
+                video.getResources().getDisplayMetrics().density);
+        else pad.move(x, y);
+    }
+
+    public void padWheel(int delta) {
+        if (playing && !zoomMode && delta != 0) sendInput(InputPackets.padWheel(delta));
+    }
+
+    public void showDesktop() {
+        if (playing && !zoomMode) listener.sendJson(InputPackets.showDesktop());
+    }
+
+    public void taskView() {
+        if (playing && !zoomMode) listener.sendJson(InputPackets.taskView());
+    }
+
     public void rightClick() {
-        gesture.rightClick();
+        if (!pad.held()) gesture.rightClick();
     }
 
     public void key(String code) {

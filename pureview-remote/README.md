@@ -1,10 +1,10 @@
-# PureView Remote · Windows v2.5
+# PureView Remote · Windows v2.5.1
 
-[下载 Windows x64 EXE · v2.5](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5/PureViewRemote.apk) · [Windows v2.5 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5)
+[下载 Windows x64 EXE · v2.5.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.1/PureViewRemote.apk) · [Windows v2.5.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.1)
 
 **三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，同账号验证失败时不会自动提交其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
 
-**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.5，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
+**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.5.1，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
