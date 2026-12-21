@@ -84,6 +84,26 @@ class GraphFixture:
 
 
 class HostTests(GraphFixture, unittest.TestCase):
+    def test_host_ready_check_needs_running_process_but_no_cli_diagnostics(self):
+        from easytier_mgr import EasyTierManager
+        manager = EasyTierManager(self.app.config.easytier)
+        self.app.host.server.easytier = manager
+        manager._proc = SimpleNamespace(returncode=None)
+        self.assertTrue(self.schedule())
+        with patch.object(manager, "_query_cli_json") as cli, patch.object(manager, "get_status") as diagnostics:
+            self.assertEqual(self.poll(iterations=2), [0, 4, 4])
+            self.assertTrue(self.monitor.ready)
+            manager._proc.returncode = 0
+            with self.assertRaises(UserSyncError):
+                self.monitor._check_host(self.monitor._run)
+            manager._proc = None
+            with self.assertRaises(UserSyncError):
+                self.monitor._check_host(self.monitor._run)
+            manager._external_running = True
+            self.monitor._check_host(self.monitor._run)
+            diagnostics.assert_not_called()
+            cli.assert_not_called()
+
     def test_existing_login_starts_in_background_and_stops_offline(self):
         self.assertIsNone(account_host.connect(self.b, HOME, threading.Event()))
         self.a.load()  # Existing user, no stored epoch and no toggle.
@@ -191,7 +211,7 @@ class HostTests(GraphFixture, unittest.TestCase):
         self.schedule()
         with patch.object(self.store, "read_all",
                           side_effect=[UserSyncError("busy", retry_after=37), self.records.copy()]):
-            self.assertEqual(self.poll(iterations=2), [0, 37, 8])
+            self.assertEqual(self.poll(iterations=2), [0, 37, 4])
         self.assertTrue(self.monitor.ready, self.monitor.warning)
         self.assertEqual(self.box.writes, ["open|" + self.monitor.epoch])
 
@@ -271,6 +291,19 @@ class CombinedAccessTests(GraphFixture, unittest.IsolatedAsyncioTestCase):
         if self.monitor.warning:
             raise UserSyncError(self.monitor.warning)
         self.assertTrue(self.box.item[0].startswith("ok|"))
+
+    async def test_mobile_password_and_approved_pin_keep_their_authority_without_browser_probe(self):
+        request = {**self.password_request, "mode": "webcodecs", "mobile_video": 1}
+        invalid = Ed25519PrivateKey.generate()
+        self.assertEqual(await self.ws_auth(request, invalid), ["auth_challenge", "auth_fail"])
+        self.host._build_viewer_state.assert_not_called()
+        self.assertIn("auth_ok", await self.ws_auth(request, self.password))
+        self.host.approval_callback.assert_not_awaited()
+        self.assertEqual((await self.ws_auth({**self.pin, "mobile_video": 1}))[:2],
+                         ["auth_pending", "auth_ok"])
+        self.host.approval_callback.assert_awaited_once()
+        self.assertEqual(self.host._build_viewer_state.call_count, 2)
+        self.host._get_state_payload.assert_not_awaited()
 
     async def check_local_access(self):
         self.assertTrue(self.cfg.password_active)

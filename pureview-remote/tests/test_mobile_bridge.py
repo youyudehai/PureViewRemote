@@ -26,6 +26,7 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
               patch.object(server, "AudioStreamer"), patch.object(encoder, "get_ffmpeg_exe", return_value="unused")):
             self.host = server.PureViewServer(self.cfg, config_path=None)
         self.host._get_state_payload = AsyncMock(return_value={})
+        self.enterContext(patch.object(server, "list_monitors", return_value=[]))
         self.host.audio.meta = {}
         self.udp = self.host.udp
         self.udp._raw_sock = Mock()
@@ -95,6 +96,25 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.udp.port += 1
         self.assertFalse(self.host._can_offer_mobile(self.sess, {"mobile_video": 1}))
 
+    async def test_tls_mobile_avoids_browser_probes_even_on_video_fallback(self):
+        self.host._ensure_pipelines_started = AsyncMock()
+        self.host._maybe_stop_pipelines_if_idle = AsyncMock()
+        self.udp._raw_sock = None
+        self.host._get_state_payload.return_value = {"pair_token": "browser-only"}
+        for extra in ({"mobile_video": 1}, {"mobile_cursor": 1}, {}, {"mobile_video": 1, "mode": "mse"}):
+            self.ws.send.reset_mock()
+            self.host._get_state_payload.reset_mock()
+            self.ws.recv.return_value = json.dumps({"type": "auth", "pin": self.cfg.pin, **extra})
+            await self.host._handle_ws(self.ws)
+            first = self.messages()[0]
+            self.assertEqual(first["type"], "auth_ok")
+            if extra and extra.get("mode") != "mse":
+                self.host._get_state_payload.assert_not_awaited()
+                self.assertEqual(set(first), {"type", "session_id", "monitors", "video_config", "hot_bitrate"})
+            else:
+                self.host._get_state_payload.assert_awaited_once()
+                self.assertEqual(first["pair_token"], "browser-only")
+
     async def test_media_only_with_confirmed_address_and_stream(self):
         path = self.attach()
         self.video.init_info = self.info
@@ -104,6 +124,8 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.ws.send.assert_not_awaited()
         path._pacer.enqueue.assert_not_called()
         await self.confirm(path)
+        # The session loop may also observe the same init info after startup.
+        await self.host._send_stream(self.sess, self.info)
         msg, = self.messages()
         self.assertEqual((msg["type"], msg["codec_id"], msg["generation"]), ("mobile_init", 1, 1))
         self.assertTrue(msg["runtime"]["hdr_detected"])

@@ -1,16 +1,20 @@
 package io.pureview.remote;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.BindException;
+import java.net.ConnectException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.Map;
@@ -220,6 +224,7 @@ public final class MeshLinkTest {
                 return child;
             });
             assertThrows(IllegalStateException.class, () -> link.start("pin", "123456"));
+            assertThrows(IllegalStateException.class, () -> link.openForwarder("pin", "123456"));
             Future<MeshLink.Preview> result = worker.submit(() -> link.preview("pin", "123456"));
             assertTrue(ready.await(4, TimeUnit.SECONDS));
             server.setSoTimeout(4000);
@@ -239,6 +244,92 @@ public final class MeshLinkTest {
     @Test public void refusesDifferentPublicKeyOrAddress() throws Exception {
         probe(false, true);
         probe(true, false);
+    }
+
+    @Test public void onlyShortensRetriesForRefusedLoopbackSockets() {
+        int[] delays = {50, 100, 200, 400, 400};
+        for (int i = 0; i < delays.length; i++) {
+            assertEquals(delays[i], MeshLink.retryDelay(new ConnectException(), i));
+            assertEquals(400, MeshLink.retryDelay(new IOException(), i));
+        }
+    }
+
+    private static final class Events implements RemoteSession.Listener {
+        final CountDownLatch closed = new CountDownLatch(1);
+        String reason;
+        @Override public void onStatus(String text) {}
+        @Override public void onAuthenticated() { fail("No authorization was granted"); }
+        @Override public void onStream(org.json.JSONObject stream) {}
+        @Override public void onVideo(byte[] data) {}
+        @Override public void onClosed(String text) { reason = text; closed.countDown(); }
+    }
+
+    @Test public void pairedTlsCarriesUpgradeAndDoesNotRetryHttpFailure() throws Exception {
+        paired(true, true, false);
+    }
+
+    @Test public void retriesAfterLocalListenerAcceptsButRouteStallsBeforeTls() throws Exception {
+        paired(true, true, true);
+    }
+
+    @Test public void pairedWssFailsImmediatelyOnBadPinOrAddress() throws Exception {
+        paired(false, true, false);
+        paired(true, false, false);
+    }
+
+    private void paired(boolean pinOk, boolean addressOk, boolean stall) throws Exception {
+        HeldCertificate cert = new HeldCertificate.Builder().commonName("Test")
+                .addSubjectAlternativeName(addressOk ? target.host : "127.0.0.1").build();
+        HandshakeCertificates credentials = new HandshakeCertificates.Builder().heldCertificate(cert).build();
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.certificate().getPublicKey().getEncoded());
+        String pin = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        Pairing pc = pinOk ? Pairing.parse(MESH.replace(PairingTest.DIGEST, pin)) : target;
+        child.stopped = false;
+        Events events = new Events();
+        try (ServerSocket server = credentials.sslContext().getServerSocketFactory().createServerSocket()) {
+            link = new MeshLink(pc, FAKE, null, builder -> {
+                server.bind(new InetSocketAddress("127.0.0.1", localPort(builder, pc)));
+                return child;
+            });
+            int port = link.openForwarder("pin", "123456");
+            assertTrue(link.forwarding(pc, port));
+            assertThrows(IllegalArgumentException.class, () -> new RemoteSession(pc, events, port - 1, link));
+            server.setSoTimeout(5000);
+            try (RemoteSession session = new RemoteSession(pc, events, port, link)) {
+                session.connect("pin", "123456");
+                // The first socket can sit in EasyTier before the route is ready.
+                try (Socket waiting = stall ? server.accept() : null;
+                     SSLSocket peer = (SSLSocket) server.accept()) {
+                    peer.setSoTimeout(4000);
+                    try {
+                        peer.startHandshake();
+                        BufferedReader request = new BufferedReader(new InputStreamReader(
+                                peer.getInputStream(), StandardCharsets.US_ASCII));
+                        if (pinOk && addressOk) {
+                            assertEquals("GET /ws HTTP/1.1", request.readLine());
+                            boolean host = false;
+                            String header;
+                            while (!(header = request.readLine()).isEmpty()) {
+                                if (header.equalsIgnoreCase("Host: " + pc.host + ":" + pc.port)) host = true;
+                            }
+                            assertTrue(host);
+                            peer.getOutputStream().write(("HTTP/1.1 403 Forbidden\r\n"
+                                    + "Content-Length: 0\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                            peer.getOutputStream().flush();
+                        } else {
+                            assertNull(request.readLine());
+                        }
+                    } catch (IOException rejected) {
+                        if (pinOk && addressOk) throw rejected;
+                    }
+                }
+                assertTrue(events.closed.await(3, TimeUnit.SECONDS));
+                assertEquals(!pinOk || !addressOk, events.reason.contains("证书"));
+            } finally {
+                link.close();
+            }
+            assertFalse(link.forwarding(pc, port));
+        }
     }
 
     private void probe(boolean pinOk, boolean addressOk) throws Exception {

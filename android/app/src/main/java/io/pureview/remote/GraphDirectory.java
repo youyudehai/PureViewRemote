@@ -45,13 +45,18 @@ public final class GraphDirectory {
         return read(accessToken, appFolder, client());
     }
 
-    static OkHttpClient client() {
-        return new OkHttpClient.Builder()
+    // Reuse warm HTTPS connections across the list, profile and account request.
+    // No cookies, cache or default credentials. Each call supplies its own token.
+    private static final class Http {
+        static final OkHttpClient CLIENT = new OkHttpClient.Builder()
+                .connectionPool(new okhttp3.ConnectionPool(4, 20, TimeUnit.SECONDS))
                 .proxy(Proxy.NO_PROXY)
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
                 .connectTimeout(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS)
                 .callTimeout(18, TimeUnit.SECONDS).build();
     }
+
+    static OkHttpClient client() { return Http.CLIENT; }
 
     // Keep diagnostics independent of Graph response bodies, signed URLs and transport exceptions.
     static final class SyncError extends IOException {

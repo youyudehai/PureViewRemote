@@ -893,8 +893,8 @@ class PureViewServer:
             pass
 
     def _build_viewer_state(self) -> dict:
-        # Native UDP clients only consume these fields. Avoid CLI/DNS probes and
-        # exclude web-only pairing credentials from the datagram.
+        # Native and mobile viewers only consume these fields. Skip CLI/DNS
+        # probes and exclude web-only pairing credentials from their login.
         return {
             "monitors": [m.to_dict() for m in list_monitors()],
             "video_config": asdict(self.video.config),
@@ -1027,10 +1027,15 @@ class PureViewServer:
                 return
 
         # Finish the slow probe before registering this socket for broadcasts.
+        mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
+        mobile_viewer = (mode == "webcodecs" and self.config.use_tls
+                         and (auth.get("mobile_video") == 1 or auth.get("mobile_cursor") == 1)
+                         and ws.transport is not None and ws.transport.get_extra_info("ssl_object") is not None)
         state = None
         if self._auth_still_valid(auth, grant):
-            # Keep browser pairing tokens and network settings out of mobile sessions.
-            if grant.policy == "account":
+            # A mobile viewer also uses this state when UDP is unavailable.
+            # The login authority and its validity checks remain independent.
+            if grant.policy == "account" or mobile_viewer:
                 state = await asyncio.to_thread(self._build_viewer_state)
             else:
                 state = await self._get_state_payload()
@@ -1041,12 +1046,10 @@ class PureViewServer:
         if len(self.clients) >= self.config.max_clients:
             await ws.close(4008, "Max clients")
             return
-        mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
         audio_en = bool(auth.get("audio", True))
         sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en, grant=grant)
         pointer_task = None
-        wants_pointer = (auth.get("mobile_cursor") == 1 and mode == "webcodecs"
-                         and self.config.use_tls and ws.transport.get_extra_info("ssl_object") is not None)
+        wants_pointer = mobile_viewer and auth.get("mobile_cursor") == 1
         if self._can_offer_mobile(sess, auth):
             sess.mobile = MobileVideo(_UdpPacer())
         self.clients[ws] = sess

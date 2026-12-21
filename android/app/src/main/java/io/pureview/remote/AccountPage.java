@@ -72,8 +72,8 @@ final class AccountPage extends ScrollView {
         row.addView(badge);
         ui.add(card, row, 3);
         if (!directory.isEmpty()) {
-            ui.add(card, ui.label(directory, 14, theme.muted, false), 8);
-            if (available) ui.add(card, ui.label("已同步 " + devices + " 台设备", 14, theme.accent, false), 4);
+            String count = available ? "  ·  " + devices + " 台设备" : "";
+            ui.add(card, ui.label(directory + count, 14, theme.muted, false), 8);
         }
     }
 

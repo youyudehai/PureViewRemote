@@ -66,6 +66,8 @@ final class AccountMailbox implements AccountAccess.Mailbox {
                 ? safeMessage : safeMessage + "（" + stage + "）");
     }
 
+    @Override public boolean replyBuffered() { return pending != null; }
+
     /** Null indicates an unchanged version. Never accept an eTag from a different attempt. */
     @Override public Item read(String previous) throws IOException {
         try {

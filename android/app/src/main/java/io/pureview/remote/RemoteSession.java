@@ -48,6 +48,11 @@ public final class RemoteSession implements AutoCloseable {
     private final Listener listener;
     private final WebSocket.Factory transport;
     private final int loopbackPort;
+    private final MeshLink forwarder;
+    private ScheduledFuture<?> handshakeDeadline;
+    private OkHttpClient meshClient;
+    private boolean peerVerified;
+    private int openingFailures;
     private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, job -> {
         Thread th = new Thread(job, "PureView-WSS");
         th.setDaemon(true);
@@ -70,12 +75,18 @@ public final class RemoteSession implements AutoCloseable {
 
     /** Connect via this app's local forwarder. IP SAN validation still uses target.host. */
     public RemoteSession(Pairing target, Listener listener, int loopbackPort) {
-        if (!target.mesh || loopbackPort <= 0 || loopbackPort > 65535) {
+        this(target, listener, loopbackPort, null);
+    }
+
+    RemoteSession(Pairing target, Listener listener, int loopbackPort, MeshLink forwarder) {
+        if (!target.mesh || loopbackPort <= 0 || loopbackPort > 65535
+                || (forwarder != null && !forwarder.forwarding(target, loopbackPort))) {
             throw new IllegalArgumentException("请使用跨网配对链接和有效的本机端口。");
         }
         this.target = target;
         this.listener = listener;
         this.loopbackPort = loopbackPort;
+        this.forwarder = forwarder;
         this.transport = null;
         timers.setRemoveOnCancelPolicy(true);
     }
@@ -87,6 +98,7 @@ public final class RemoteSession implements AutoCloseable {
         this.listener = listener;
         this.transport = transport;
         this.loopbackPort = 0;
+        this.forwarder = null;
         timers.setRemoveOnCancelPolicy(true);
     }
 
@@ -94,19 +106,60 @@ public final class RemoteSession implements AutoCloseable {
         if (phase != Phase.NEW) throw new IllegalStateException("请新建连接");
         auth = new AuthProof(target, mode, secret);
         phase = Phase.OPENING;
-        timeout(15, "连接超时，请检查电脑地址和网络。");
+        if (forwarder == null) timeout(15, "连接超时，请检查电脑地址和网络。");
+        else timeout(30, "组网超时，请检查电脑端跨网服务、连接凭据和网络。");
         timers.execute(() -> {
             try {
-                WebSocket.Factory factory = transport != null ? transport : client(target, loopbackPort);
                 Request request = new Request.Builder()
                         .url("wss://" + target.host + ":" + target.port + "/ws").build();
-                synchronized (this) {
-                    if (phase == Phase.OPENING) socket = factory.newWebSocket(request, incoming);
+                if (forwarder != null) {
+                    // Keep OkHttp's default SAN verifier and the same pinned trust
+                    // manager. Record success before OkHttp writes its HTTP upgrade.
+                    OkHttpClient pinned = client(target, loopbackPort);
+                    meshClient = pinned.newBuilder().hostnameVerifier((name, session) ->
+                            pinned.hostnameVerifier().verify(name, session) && verified()).build();
+                    openMesh(request);
+                } else {
+                    WebSocket.Factory factory = transport != null ? transport : client(target, loopbackPort);
+                    synchronized (this) {
+                        if (phase == Phase.OPENING) socket = factory.newWebSocket(request, incoming);
+                    }
                 }
             } catch (GeneralSecurityException | RuntimeException failure) {
                 finish("无法建立安全连接，请检查系统时间和网络。");
             }
         });
+    }
+
+    // Only a paired, not-yet-verified EasyTier route can retry. Neither
+    // HTTP upgrade nor any authentication message is ever replayed.
+    private synchronized void openMesh(Request request) {
+        if (phase != Phase.OPENING || peerVerified) return;
+        if (!forwarder.forwarding(target, loopbackPort)) {
+            finish("内置组网已停止，请重新连接。");
+            return;
+        }
+        try {
+            WebSocket attempt = meshClient.newWebSocket(request, incoming);
+            socket = attempt;
+            // Local TCP can accept before a route exists. Bound that wait
+            // without shortening the subsequent upgrade or user authorization.
+            handshakeDeadline = timers.schedule(() -> {
+                synchronized (RemoteSession.this) {
+                    if (phase == Phase.OPENING && socket == attempt && !peerVerified) attempt.cancel();
+                }
+            }, 2200, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException unavailable) {
+            finish("无法启动安全连接，请重新连接。");
+        }
+    }
+
+    private synchronized boolean verified() {
+        if (phase != Phase.OPENING || socket == null || !forwarder.forwarding(target, loopbackPort)) return false;
+        peerVerified = true;
+        handshakeDeadline.cancel(false);
+        timeout(15, "连接超时，请检查电脑地址和网络。");
+        return true;
     }
 
     // The generated Windows certificate is self-signed. Accept that exact leaf
@@ -190,6 +243,10 @@ public final class RemoteSession implements AutoCloseable {
             try {
                 synchronized (RemoteSession.this) {
                     if (phase != Phase.OPENING || ws != socket) { ws.cancel(); return; }
+                    if (forwarder != null && (!peerVerified || !forwarder.forwarding(target, loopbackPort))) {
+                        finish("跨网连接已停止，请重新连接。");
+                        return;
+                    }
                     phase = auth.requiresProof() ? Phase.CHALLENGE : Phase.AUTH;
                     timeout(55, "验证超时，请检查被控电脑是否收到请求。");
                     if (!ws.send(auth.initial().toString())) {
@@ -232,7 +289,19 @@ public final class RemoteSession implements AutoCloseable {
         }
 
         @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
-            finish(error instanceof SSLException
+            boolean invalidPeer = MeshLink.certificateError(error);
+            synchronized (RemoteSession.this) {
+                if (phase == Phase.CLOSED || socket != ws) return;
+                if (forwarder != null && phase == Phase.OPENING && !peerVerified && response == null
+                        && error instanceof IOException && !invalidPeer) {
+                    handshakeDeadline.cancel(false);
+                    socket = null;
+                    int delay = MeshLink.retryDelay(error, openingFailures++);
+                    timers.schedule(() -> openMesh(ws.request()), delay, TimeUnit.MILLISECONDS);
+                    return;
+                }
+            }
+            finish(invalidPeer || error instanceof SSLException
                     ? "证书或地址验证失败，请检查手机时间并重新扫描电脑二维码。"
                     : "无法连接电脑，请确认被控服务已开启，手机可访问该地址。");
         }
@@ -453,6 +522,7 @@ public final class RemoteSession implements AutoCloseable {
             if (auth != null) auth.close();
             auth = null;
             if (deadline != null) deadline.cancel(false);
+            if (handshakeDeadline != null) handshakeDeadline.cancel(false);
             WebSocket ws = socket;
             socket = null;
             if (ws != null) {

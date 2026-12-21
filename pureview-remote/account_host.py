@@ -192,7 +192,7 @@ class Monitor:
         cfg = self.app.config
         if not cfg.easytier.no_tun or cfg.port >= 65535 or not cfg.pin:
             raise UserSyncError("同账号连接需要默认免网卡组网和可用的相邻视频端口。")
-        MobileRecord.from_host(cfg, running=run.server.easytier.get_status().running)
+        MobileRecord.from_host(cfg, running=run.server.easytier.is_running)
 
     def _open(self, service, run, pool):
         from account_access import parse
@@ -244,7 +244,9 @@ class Monitor:
                     run.tag = respond(box, item, run.epoch, self.app.config, self.grants, check)
                 self._ensure_current(service, run)
                 run.ready, run.warning = True, ""
-                delay = 8
+                # Reuse the conditional GET and pool. Limit idle checks to
+                # fifteen per minute, with provider backoff below on failure.
+                delay = 4
             except _Changed as error:
                 self.grants.revoke(run.epoch)
                 run.ready, run.warning = False, str(error)

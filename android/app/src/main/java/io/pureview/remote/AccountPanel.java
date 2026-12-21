@@ -279,8 +279,8 @@ final class AccountPanel {
         page.begin(Section.WAITING, "等待微软登录", null);
         body = page.card();
         if (!note.isEmpty()) paragraph(note, theme.warning);
-        paragraph("请在浏览器完成验证。看到「打开应用」时，选择 PureView Remote。回到此处后会自动继续。", theme.ink);
-        paragraph("如果浏览器没有返回授权结果，可改用 Chrome 或三星浏览器重新登录。新登录会替换上一次请求。", theme.muted);
+        paragraph("请在浏览器完成登录，选择打开 PureView。", theme.ink);
+        paragraph("无法返回时，可改用 Chrome 或三星浏览器。", theme.muted);
         action("换个浏览器登录", () -> startBrowser(login::retryBrowser, true));
         action("取消本次登录", () -> stopWaiting("已取消本次微软登录。"));
     }
@@ -344,7 +344,7 @@ final class AccountPanel {
 
     private void signInOptions() {
         ui.add(body, ui.button("登录微软账号", theme.primary, 0xffffffff, this::signIn), 10);
-        paragraph("登录与电脑相同的微软个人账号，同步设备、昵称和头像。连接时会在 OneDrive 应用专属目录写入临时请求。", theme.muted);
+        paragraph("同一账号可同步资料并直接连接已开启被控服务的电脑。", theme.muted);
     }
 
     private void paragraph(String text, int color) {
@@ -407,14 +407,13 @@ final class AccountPanel {
         page.accountStatus(body, online, validCatalog(), path, catalog.size());
         if (!message.isEmpty()) paragraph(message, theme.warning);
         if (online) {
-            if (login.appFolder()) paragraph("两端更新后登录同一微软个人账号，保持电脑的被控服务运行。点设备即可连接。", theme.muted);
-            else paragraph("此目录仅同步列表。要使用同账号连接，请切换到应用专属目录。", theme.muted);
+            if (!login.appFolder()) paragraph("同账号连接需使用应用专属目录。", theme.muted);
         } else signInOptions();
 
         LinearLayout actions = page.card();
-        page.link(actions, online ? "切换账号或高级登录设置" : "高级登录设置", theme.ink, this::configure);
+        page.link(actions, online ? "切换账号与登录设置" : "高级登录设置", theme.ink, this::configure);
         if (!online) {
-            page.link(actions, files ? "重新选择文件" : "选择 OneDrive 文件  ·  免注册", theme.ink, this::pick);
+            page.link(actions, files ? "重新选择文件" : "导入 OneDrive 文件", theme.ink, this::pick);
             if (files) page.link(actions, "取消关联", theme.warning, this::remove);
         }
         page.link(actions, "内置组网与开源许可", theme.ink, ui::license);
@@ -422,7 +421,7 @@ final class AccountPanel {
     }
 
     private void fileOption() {
-        action("选择 OneDrive 文件  ·  免注册", this::pick);
+        action("导入 OneDrive 文件", this::pick);
         paragraph("在系统文件选择器中打开已登录的 OneDrive，进入 PureView Remote - Account，选中全部 .pvlist 和 .pvlink 文件。找不到 OneDrive 时，可先下载到手机。", theme.muted);
     }
 
@@ -507,10 +506,18 @@ final class AccountPanel {
             this.device = row.synced;
             this.known = ui.known(device.id);
             this.version = version;
-            owner.setPadding(ui.dp(21), ui.dp(6), ui.dp(21), ui.dp(20));
-            ui.add(owner, ui.label("正在请求连接 " + device.label + "…\n请保持此窗口打开，最多等待 45 秒。",
-                    14, ui.theme().accent, false), 6);
-            prompt = new AlertDialog.Builder(ui, ui.theme().dialogTheme).setTitle("同账号连接")
+            owner.setPadding(ui.dp(22), ui.dp(22), ui.dp(22), ui.dp(6));
+            TextView name = ui.label(device.label, 19, ui.theme().ink, true);
+            name.setSingleLine();
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            ui.add(owner, name, 0);
+            android.widget.ProgressBar progress = new android.widget.ProgressBar(ui, null,
+                    android.R.attr.progressBarStyleHorizontal);
+            progress.setIndeterminate(true);
+            progress.setIndeterminateTintList(ColorStateList.valueOf(ui.theme().accent));
+            ui.add(owner, progress, 9);
+            ui.add(owner, ui.label("正在验证账号…", 14, ui.theme().muted, false), 4);
+            prompt = new AlertDialog.Builder(ui, ui.theme().dialogTheme)
                     .setView(owner).setNegativeButton("取消", null).create();
         }
 
@@ -518,6 +525,7 @@ final class AccountPanel {
 
         void start() {
             busy = true;
+            ui.beginLandscape();
             owner.addOnAttachStateChangeListener(this);
             ui.present(prompt);
             main.postDelayed(deadline, AccountAccess.TIMEOUT_MS);
@@ -567,16 +575,20 @@ final class AccountPanel {
 
         private void finish(AccountAccess.Grant grant, String message) {
             if (cancelled) return;
-            cancel();
-            if (!prompt.isShowing() || disposed || ui.isFinishing() || ui.isDestroyed()) return;
-            prompt.dismiss();
-            if (!current(version)) {
-                clearCatalog();
-                ui.directoryMessage(SIGN_IN);
-            } else if (!validOrigin(row)) {
-                ui.directoryMessage("登录状态或电脑证书已更改，请重新核对设备。");
-            } else if (grant == null) ui.accountUnavailable(row, message);
-            else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret);
+            stopRequest();
+            try {
+                if (!prompt.isShowing() || disposed || ui.isFinishing() || ui.isDestroyed()) return;
+                prompt.dismiss();
+                if (!current(version)) {
+                    clearCatalog();
+                    ui.directoryMessage(SIGN_IN);
+                } else if (!validOrigin(row)) {
+                    ui.directoryMessage("登录状态或电脑证书已更改，请重新核对设备。");
+                } else if (grant == null) ui.accountUnavailable(row, message);
+                else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret);
+            } finally {
+                ui.endLandscapeIfIdle();
+            }
         }
 
         void dismiss() {
@@ -585,6 +597,12 @@ final class AccountPanel {
         }
 
         void cancel() {
+            if (cancelled) return;
+            stopRequest();
+            ui.endLandscapeIfIdle();
+        }
+
+        private void stopRequest() {
             cancelled = true;
             owner.removeOnAttachStateChangeListener(this);
             main.removeCallbacks(deadline);
@@ -599,7 +617,8 @@ final class AccountPanel {
         @Override public void onViewDetachedFromWindow(View view) { cancel(); }
     }
 
-    private void pick() {
+    void pick() {
+        if (busy || disposed || login.waiting() || login.enabled()) return;
         try { ui.startActivityForResult(LocalDirectory.picker(), PICK); }
         catch (RuntimeException invalid) { render("无法打开系统文件选择器。"); }
     }

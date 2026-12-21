@@ -27,6 +27,7 @@ final class AccountAccess {
     interface Mailbox {
         AccountMailbox.Item read(String previousEtag) throws IOException;
         String write(String ask, String etag) throws IOException;
+        default boolean replyBuffered() { return false; }
     }
 
     /** Only fixed messages may cross the UI boundary. Never display transport or crypto errors. */
@@ -52,6 +53,19 @@ final class AccountAccess {
         long left = TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS) - (System.nanoTime() - start);
         if (left <= 0) throw new Failure(TIMEOUT);
         return left;
+    }
+
+    // Front-load the checks during a normal connection. Back off for a slow
+    // host so the 45-second deadline never generates more traffic than before.
+    static int replyDelayMs(int attempt) {
+        return switch (attempt) {
+            case 0 -> 600;
+            case 1 -> 900;
+            case 2 -> 1200;
+            case 3 -> 1500;
+            case 4 -> 1800;
+            default -> 2500;
+        };
     }
 
     static Grant request(Mailbox box, String did, Pairing known, Pairing cloud,
@@ -80,8 +94,11 @@ final class AccountAccess {
             remaining(current, start);
             String etag = box.write(ask, item.etag);
             if (etag == null || etag.isEmpty() || etag.equals(item.etag)) throw new Failure(INVALID);
-            while (true) {
-                TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.SECONDS.toNanos(2), remaining(current, start)));
+            for (int attempt = 0; ; attempt++) {
+                if (!box.replyBuffered()) {
+                    long delay = TimeUnit.MILLISECONDS.toNanos(replyDelayMs(attempt));
+                    TimeUnit.NANOSECONDS.sleep(Math.min(delay, remaining(current, start)));
+                }
                 remaining(current, start);
                 AccountMailbox.Item reply = box.read(etag);
                 remaining(current, start);

@@ -70,7 +70,7 @@ final class RemoteSettings {
         quality.setOnClickListener(v -> chooseQuality());
         ui.add(session, quality, 0);
         line(session);
-        ui.add(session, ui.label("默认操作方式", 16, colors.ink, true), 13);
+        ui.add(session, ui.label("操作方式", 16, colors.ink, true), 13);
         LinearLayout input = ui.stack(false);
         input.setBaselineAligned(false);
         int selected = SessionPreferences.shortcuts(ui) ? 2 : saved.trackpad ? 1 : 0;
@@ -85,13 +85,29 @@ final class RemoteSettings {
             }));
         }
         ui.add(session, input, 12);
-        hint(body, "自动记住上次选用的操作方式。触控板从鼠标原位移动。默认画质仅在独享画面时应用。");
+        ui.add(session, ui.label("指针大小", 16, colors.ink, true), 13);
+        LinearLayout sizes = ui.stack(false);
+        sizes.setBaselineAligned(false);
+        String[] sizeNames = {"小", "中", "大"};
+        int cursor = SessionPreferences.cursorSize(ui);
+        for (int i = 0; i < sizeNames.length; i++) {
+            int index = i;
+            ui.share(sizes, segment(sizeNames[i], cursor == i, () -> {
+                SessionPreferences.rememberCursorSize(ui, index);
+                for (int j = 0; j < sizes.getChildCount(); j++) {
+                    TextView option = (TextView) sizes.getChildAt(j);
+                    option.setSelected(index == j);
+                    option.setTextColor(index == j ? Color.WHITE : colors.accent);
+                    option.setBackground(ui.shape(index == j ? colors.primary : colors.tint, 13));
+                }
+            }));
+        }
+        ui.add(session, sizes, 10);
 
         LinearLayout display = section(body, "远控显示");
         toggle(display, "保持屏幕常亮", saved.awake, true);
         line(display);
-        toggle(display, "控制面板显示性能数据", saved.stats, false);
-        hint(body, "隐藏后仍可点「详情」查看帧率、延迟和丢帧。进入远控时固定横屏，退出后恢复原方向。");
+        toggle(display, "显示性能数据", saved.stats, false);
 
         TextView reset = ui.button("恢复默认设置", colors.background, colors.accent, this::reset);
         ui.add(body, reset, 14);
@@ -162,12 +178,6 @@ final class RemoteSettings {
         box.setPadding(ui.dp(13), ui.dp(10), ui.dp(13), ui.dp(10));
         ui.add(body, box, 7);
         return box;
-    }
-
-    private void hint(LinearLayout body, String label) {
-        TextView caption = ui.label(label, 12, colors.muted, false);
-        caption.setPadding(ui.dp(5), 0, ui.dp(5), 0);
-        ui.add(body, caption, 6);
     }
 
     private void line(LinearLayout parent) {

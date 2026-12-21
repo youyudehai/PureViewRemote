@@ -481,6 +481,29 @@ jobs:
           [编辑布局指南](https://github.com/youyudehai/PureViewRemote/blob/v2.5.2/android/README.md#编辑布局) · [昵称和头像同步指南](https://github.com/youyudehai/PureViewRemote/blob/v2.5.2/pureview-remote/ONEDRIVE.md#昵称和头像)
           NOTES
           fi
+          if [[ "$TAG" == "v2.5.3" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 安卓横屏和鼠标指针
+
+          - 进入远控时请求锁定横屏。若系统仍提供竖向窗口，应用会旋转整个远程桌面、触控坐标和侧边菜单。退出后恢复原方向。缩放或切换窗口时，画面与触点一起更新。
+          - 手机绘制的箭头进一步缩小，可在首页设置或远控侧边菜单选择「指针大小」小、中、大。默认中档，自动记住选择。若电脑已把鼠标合入视频，手机无法单独调整它。
+          - 首页精简为设备卡片和在线状态。已登录或关联文件时，从列表顶部下拉刷新，也可点右上角刷新按钮。保留「⋯」内的其他连接方式。安卓远控全屏、快捷操作、编辑布局、头像和昵称同步均保留。
+
+          ### 减少连接等待
+
+          - 同账号连接时，Windows 检查请求的间隔从 8 秒缩短到 4 秒，空闲查询增至每分钟约 15 次。遇到限流或错误时延长间隔。手机会更早检查答复，等待较久时降低频率。
+          - 已配对手机跨网连接时省去一次重复的 TLS 握手。电脑跳过手机端不需要的硬件和网络诊断。保留首次配对核对安全码、证书验证和每次连接授权。默认画质不变。实际耗时取决于 OneDrive、组网和电脑状态。
+
+          ### 更新方法
+
+          请在 Windows 托盘完全退出旧版后替换 EXE，安卓可直接覆盖安装 APK。建议同时更新两端。在应用内登录同一微软个人账号并使用相同应用专属目录时，该账号下的设备可直接连接运行被控服务的电脑。请只在可信设备上登录，开启两步验证，不共享应用目录。暂停被控服务或退出账号即可停止同账号访问。
+
+          Windows EXE 未签名，请核对校验值。手机界面通过离线模拟验证，未在三星 S25+ 和真实 OneDrive 跨网环境中测量连接耗时。
+
+          [安卓界面与操作](https://github.com/youyudehai/PureViewRemote/blob/v2.5.3/android/README.md) · [同账号连接和隐私](https://github.com/youyudehai/PureViewRemote/blob/v2.5.3/pureview-remote/ONEDRIVE.md)
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

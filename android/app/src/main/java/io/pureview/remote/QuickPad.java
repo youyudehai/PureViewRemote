@@ -338,15 +338,15 @@ final class QuickPad extends FrameLayout {
             case MotionEvent.ACTION_DOWN -> {
                 select(index);
                 owner = e.getPointerId(0);
-                downX = e.getRawX();
-                downY = e.getRawY();
+                downX = e.getX() + controls[index].getX();
+                downY = e.getY() + controls[index].getY();
                 Box box = placed[index];
                 centerX = box.x + box.w / 2f;
                 centerY = box.y + box.h / 2f;
             }
             case MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                 if (owner != e.getPointerId(0)) return true;
-                float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
+                float dx = e.getX() + controls[index].getX() - downX, dy = e.getY() + controls[index].getY() - downY;
                 if (Math.abs(dx) + Math.abs(dy) > ui.dp(2)) {
                     rememberPositions();
                     draft.move(index, centerX + dx, centerY + dy, width, height);

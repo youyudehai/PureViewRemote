@@ -153,11 +153,11 @@ final class AppProfile {
         title.setOnClickListener(v -> editName());
         title.setEnabled(editable());
         identity.addView(title, WRAP, WRAP);
-        String status = !cloud ? "仅在本机显示，不修改微软账号" :
+        String status = !cloud ? "仅本机可见" :
                 busy && writing ? "正在保存到 OneDrive…" :
                 !warning.isEmpty() ? warning :
                 record == null ? "正在读取 OneDrive 资料…" :
-                record.itemId.isEmpty() ? "还没有云端资料，可直接修改或导入" : "已同步至 OneDrive";
+                record.itemId.isEmpty() ? "尚未设置云端资料" : "已同步至 OneDrive";
         identity.addView(ui.label(status, 13, warning.isEmpty() ? theme.muted : theme.warning, false));
         card.addView(identity, new LinearLayout.LayoutParams(0, WRAP, 1));
         if (!cloud) return card;
@@ -177,7 +177,6 @@ final class AppProfile {
         retry.setAlpha(busy ? .5f : 1f);
         ui.share(actions, retry);
         ui.add(group, actions, 8);
-        ui.add(group, ui.label("昵称和头像随 PureView 账号同步，不修改微软资料。请勿共享应用目录。", 12, theme.muted, false), 6);
         return group;
     }
 

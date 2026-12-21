@@ -70,7 +70,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         input = new TouchController(this);
         trackpad = defaults.trackpad;
         input.setTrackpad(trackpad);
-        stage = new FrameLayout(ui);
+        stage = new FrameLayout(ui) {
+            @Override protected void onMeasure(int width, int height) {
+                // Use the incoming landscape size now. Waiting until onLayout
+                // can leave the old TextureView bounds for the first touch.
+                input.prepareMeasurement(MeasureSpec.getSize(width), MeasureSpec.getSize(height));
+                super.onMeasure(width, height);
+            }
+        };
         screen = new TextureView(ui);
         String id = pc == null ? firstContact.id : pc.deviceId;
         deck = new RemoteDeck(ui, () -> {
@@ -125,6 +132,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         LinearLayout more = deck.row();
         editLayout = deck.button(more, "编辑布局", this::editPad);
         editLayout.setEnabled(false);
+        deck.button(more, "指针大小", this::cursorSize);
         deck.button(more, "详情", this::details);
         deck.button(more, "操作说明", this::help);
     }
@@ -138,11 +146,12 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fitVideo());
         stage.addView(screen, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER));
         input.attach(stage, screen);
+        input.setCursorSize(SessionPreferences.cursorSize(ui));
         stage.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         stage.addView(deck, FILL, FILL);
-        root.addView(stage, FILL, FILL);
-        message(pc == null ? "正在查找设备 " + firstContact.id + "…\n首次配对需要核对安全码。"
-                : pc.mesh ? "正在建立跨网连接…\n请保持电脑端被控服务开启。" : "正在连接局域网电脑…");
+        root.addView(new LandscapeFrame(stage, deck), FILL, FILL);
+        message(pc == null ? "正在查找设备 " + firstContact.id + "…"
+                : pc.mesh ? "正在建立跨网连接…" : "正在连接局域网电脑…");
     }
 
     boolean dismissPanel() {
@@ -153,6 +162,19 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         return true;
     }
 
+    private void cursorSize() {
+        ui.present(new AlertDialog.Builder(ui).setTitle("指针大小")
+                .setSingleChoiceItems(new String[]{"小", "中", "大"}, SessionPreferences.cursorSize(ui),
+                        (dialog, index) -> {
+                            dialog.dismiss();
+                            if (!ui.active(this)) return;
+                            SessionPreferences.rememberCursorSize(ui, index);
+                            input.setCursorSize(index);
+                            if (input.cursorEmbedded())
+                                Toast.makeText(ui, "电脑已将鼠标合入视频，本次无法调整。", Toast.LENGTH_SHORT).show();
+                        }).setNegativeButton("取消", null).create());
+    }
+
     private void editPad() {
         if (!authenticated || !editLayout.isEnabled() || deck.editing()) return;
         boolean wasQuick = quick;
@@ -161,7 +183,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         showPad(true);
         deck.editLayout(() -> {
             rememberInput();
-            Toast.makeText(ui, "布局已保存，下次连接自动使用。", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ui, "布局已保存", Toast.LENGTH_SHORT).show();
         }, () -> showPad(wasQuick));
     }
 
@@ -254,7 +276,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                     active(() -> confirmIdentity(candidate, result.localPort, method, secret));
                     return;
                 }
-                int port = mesh.start(method, secret);
+                int port = mesh.openForwarder(method, secret);
                 active(() -> authenticate(method, secret, port));
             } catch (javax.net.ssl.SSLPeerUnverifiedException mismatch) {
                 active(() -> ui.disconnect(this, "电脑证书不匹配或无效，连接已停止。请核实设备和手机时间。电脑如更换了证书，请先向机主核实后重新配对。"));
@@ -298,7 +320,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private void authenticate(String method, String secret, int port) {
         message("正在核验证书和设备…");
         try {
-            socket = pc.mesh ? new RemoteSession(pc, this, port) : new RemoteSession(pc, this);
+            socket = pc.mesh ? new RemoteSession(pc, this, port, firstContact == null ? link : null) : new RemoteSession(pc, this);
             socket.connect(method, secret);
         } catch (IllegalArgumentException invalid) {
             ui.disconnect(this, "请重新配对并核对连接方式。");
@@ -323,7 +345,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             if (monitor != null) input.setDesktopSize(monitor.optInt("width"), monitor.optInt("height"));
             refreshHdr();
             if (video.hint()) {
-                Toast.makeText(ui, "检测到电脑开启 HDR。若画面过亮，请点侧边按钮，选择 HDR 转为 SDR。", Toast.LENGTH_LONG).show();
+                Toast.makeText(ui, "已检测到 HDR，可在侧边菜单转为 SDR。", Toast.LENGTH_LONG).show();
             }
         });
     }

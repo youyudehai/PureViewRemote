@@ -55,8 +55,20 @@ final class SessionPreferences {
         storage(context).edit().putInt(fitKey(landscape), mode).apply();
     }
 
+    static int cursorSize(Context context) {
+        try {
+            int size = storage(context).getInt("cursor_size", CursorSize.DEFAULT);
+            if (CursorSize.valid(size)) return size;
+        } catch (ClassCastException malformed) { /* Use the adaptive default. */ }
+        return CursorSize.DEFAULT;
+    }
+
+    static void rememberCursorSize(Context context, int size) {
+        if (CursorSize.valid(size)) storage(context).edit().putInt("cursor_size", size).apply();
+    }
+
     static void resetDisplay(Context context) {
-        storage(context).edit().remove(fitKey(true)).remove(fitKey(false)).apply();
+        storage(context).edit().remove(fitKey(true)).remove(fitKey(false)).remove("cursor_size").apply();
     }
 
     // Store the base mode as well as the overlay. Folding the overlay later

@@ -25,6 +25,7 @@ public final class TouchController implements View.OnTouchListener {
     private final Pad pad;
     private final TouchZoom zoom = new TouchZoom();
     private final CursorState cursor = new CursorState();
+    private int cursorSize = CursorSize.DEFAULT;
     private boolean zoomMode, playing, trackpad, touching;
     private int mode = AUTO, sourceWidth, sourceHeight, desktopWidth, desktopHeight;
     private FrameLayout stage;
@@ -48,6 +49,14 @@ public final class TouchController implements View.OnTouchListener {
         stage.addView(pointer);
     }
 
+    void prepareMeasurement(int sw, int sh) {
+        if (video == null || sw < 1 || sh < 1 || sourceWidth < 1 || sourceHeight < 1) return;
+        TouchZoom.Layout fit = new TouchZoom.Layout(sourceWidth, sourceHeight, sw, sh, mode);
+        // The parent is measuring now. No second requestLayout is necessary.
+        video.getLayoutParams().width = fit.width;
+        video.getLayoutParams().height = fit.height;
+    }
+
     public void fitVideo(int width, int height) {
         if (width < 1 || height < 1) return;
         sourceWidth = width;
@@ -57,6 +66,7 @@ public final class TouchController implements View.OnTouchListener {
         TouchZoom.Layout fit = new TouchZoom.Layout(width, height, sw, sh, mode);
         if (fit.width != video.getLayoutParams().width || fit.height != video.getLayoutParams().height)
             video.setLayoutParams(new FrameLayout.LayoutParams(fit.width, fit.height, Gravity.CENTER));
+        pointer.resize(cursorSize, width, height, fit.width, fit.height);
         if (zoom.resize(fit.width, fit.height, sw, sh, fit.base)) {
             cancelGesture();
             if (!zoomMode) zoom.follow(cursor.x(), cursor.y(), 0);
@@ -65,6 +75,11 @@ public final class TouchController implements View.OnTouchListener {
     }
 
     public int fitMode() { return mode; }
+
+    void setCursorSize(int size) {
+        cursorSize = CursorSize.valid(size) ? size : CursorSize.DEFAULT;
+        fitVideo(sourceWidth, sourceHeight);
+    }
 
     public void setFitMode(int value) {
         if (value < FILL || value > AUTO) throw new IllegalArgumentException();
@@ -85,6 +100,8 @@ public final class TouchController implements View.OnTouchListener {
         if (!on) cancelGesture();
         updatePointer(on);
     }
+
+    boolean cursorEmbedded() { return cursor.embedded(); }
 
     public void setEmbedded(boolean embedded) {
         cursor.legacyEmbedded(embedded);

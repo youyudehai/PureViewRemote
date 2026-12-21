@@ -4,6 +4,7 @@ import android.content.Context;
 import java.io.File;
 import java.io.IOException;
 import java.net.BindException;
+import java.net.ConnectException;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -16,7 +17,6 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
 import okhttp3.OkHttpClient;
@@ -37,6 +37,7 @@ public final class MeshLink implements AutoCloseable {
     private Process process;
     private Socket probing;
     private boolean started;
+    private int forwarderPort;
 
     public MeshLink(Context context, Pairing pairing) {
         this(pairing, new File(context.getApplicationInfo().nativeLibraryDir, "libeasytier_core.so"),
@@ -139,7 +140,22 @@ public final class MeshLink implements AutoCloseable {
     /** Run on a worker. A listening loopback socket alone is not evidence that the PC is reachable. */
     public int start(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
         if (target == null) throw new IllegalStateException("首次配对需要核对电脑身份。");
-        return launch(mode, secret).localPort;
+        return launch(mode, secret, true).localPort;
+    }
+
+    /**
+     * Start the local route for a known computer. This does NOT verify or
+     * establish reachability. RemoteSession owns the one pinned TLS handshake.
+     */
+    int openForwarder(String mode, String secret)
+            throws IOException, GeneralSecurityException, InterruptedException {
+        if (target == null) throw new IllegalStateException("首次配对需要核对电脑身份。");
+        return launch(mode, secret, false).localPort;
+    }
+
+    synchronized boolean forwarding(Pairing pc, int port) {
+        return pc == target && port > 0 && forwarderPort == port && process != null
+                && process.isAlive() && cancelled.getCount() != 0;
     }
 
     static final class Preview {
@@ -153,10 +169,11 @@ public final class MeshLink implements AutoCloseable {
 
     Preview preview(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
         if (target != null) throw new IllegalStateException("已配对电脑必须使用原证书验证。");
-        return launch(mode, secret);
+        return launch(mode, secret, true);
     }
 
-    private Preview launch(String mode, String secret) throws IOException, GeneralSecurityException, InterruptedException {
+    private Preview launch(String mode, String secret, boolean probe)
+            throws IOException, GeneralSecurityException, InterruptedException {
         synchronized (this) {
             if (started) throw new IllegalStateException("请新建组网连接。");
             started = true;
@@ -176,7 +193,7 @@ public final class MeshLink implements AutoCloseable {
                      DatagramSocket udp = remotePort < 65535 ? new DatagramSocket(null) : null) {
                     port = reserve(tcp, udp);
                     builder = command(mode, secret, port);
-                    client = target == null ? null : RemoteSession.client(target, port);
+                    client = !probe || target == null ? null : RemoteSession.client(target, port);
                     break;
                 } catch (BindException busy) {
                     if (attempt >= 7) throw busy;
@@ -191,8 +208,13 @@ public final class MeshLink implements AutoCloseable {
             } finally {
                 builder.environment().keySet().removeIf(key -> key.startsWith("ET_"));
             }
-            synchronized (this) { process = child; }
-            String candidate = awaitPeer(client, child, port);
+            synchronized (this) {
+                process = child;
+                checkCancelled();
+                if (!child.isAlive()) throw new IOException("内置组网已停止，请检查应用版本。");
+                if (!probe) forwarderPort = port;
+            }
+            String candidate = probe ? awaitPeer(client, child, port) : null;
             checkCancelled();
             ready = true;
             return new Preview(port, candidate);
@@ -209,9 +231,11 @@ public final class MeshLink implements AutoCloseable {
 
     private String awaitPeer(OkHttpClient client, Process child, int port) throws IOException, InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        int attempts = 0;
         while (System.nanoTime() < deadline) {
             checkCancelled();
             if (!child.isAlive()) throw new IOException("内置组网已停止，请检查应用版本。");
+            int delay;
             try (Socket socket = new RemoteSession.LoopbackTransport(port).createSocket()) {
                 synchronized (this) {
                     checkCancelled();
@@ -238,25 +262,33 @@ public final class MeshLink implements AutoCloseable {
                 }
                 checkCancelled();
                 if (child.isAlive()) return target.pin;
+                throw new IOException("内置组网已停止。");
             } catch (IOException unavailable) {
                 checkCancelled();
                 // While the mesh is starting, the local forwarder may accept TCP
                 // and immediately hang up (including during ClientHello).
-                if (unavailable instanceof SSLPeerUnverifiedException
-                        || (unavailable instanceof SSLException && certificateError(unavailable))) {
+                if (certificateError(unavailable))
                     throw new SSLPeerUnverifiedException("证书验证失败，请检查手机时间并重新扫码。");
-                }
+                delay = retryDelay(unavailable, attempts++);
             } finally {
                 synchronized (this) { probing = null; }
             }
-            cancelled.await(400, TimeUnit.MILLISECONDS);
+            cancelled.await(delay, TimeUnit.MILLISECONDS);
         }
         throw new IOException("暂未连通电脑，请检查电脑端跨网服务、连接凭据和网络。");
     }
 
-    private static boolean certificateError(Throwable failure) {
+    // A refused loopback connection never crossed the network. Back off to
+    // the original interval; never increase the rate of remote TLS probes.
+    static int retryDelay(Throwable failure, int attempts) {
+        return failure instanceof ConnectException ? 50 << Math.min(3, attempts) : 400;
+    }
+
+    static boolean certificateError(Throwable failure) {
         while (failure != null) {
-            if (failure instanceof java.security.cert.CertificateException) return true;
+            if (failure instanceof SSLPeerUnverifiedException
+                    || failure instanceof java.security.cert.CertificateException
+                    || failure instanceof java.security.cert.CertPathValidatorException) return true;
             failure = failure.getCause();
         }
         return false;

@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
     private AlertDialog dialog;
     private ImmersiveMode immersive;
     private int previousOrientation;
+    private boolean sessionOrientation;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -371,7 +372,7 @@ public final class MainActivity extends Activity {
         add(body, card, 16);
         if (target == null) {
             LinearLayout line = stack(false);
-            share(line, label("配对码连接", 18, theme.ink, true));
+            share(line, label("设备码", 16, theme.ink, true));
             portField = field("电脑端口，默认 8443", false, 5);
             portField.setSingleLine(true);
             portField.setInputType(InputType.TYPE_CLASS_NUMBER);
@@ -390,7 +391,7 @@ public final class MainActivity extends Activity {
             });
             line.addView(portButton);
             add(card, line, 0);
-            deviceIdField = field("电脑上的 8 位设备码", false, 32);
+            deviceIdField = field("输入 8 位设备码", false, 32);
             deviceIdField.setSingleLine(true);
             deviceIdField.setRawInputType(InputType.TYPE_CLASS_NUMBER);
             // A numeric keyboard does not constrain clipboard contents. Keep full
@@ -402,7 +403,7 @@ public final class MainActivity extends Activity {
                             + dest.subSequence(to, dest.length());
                     if (draft.matches("(?i)\\s*(?:PV?-?)?[0-9]{0,4}[ -]?[0-9]{0,4}\\s*")) return null;
                 }
-                if (end - start > 1) deviceIdField.setError("此处仅填写设备码。完整令牌请使用「粘贴链接或令牌」。");
+                if (end - start > 1) deviceIdField.setError("此处仅填写设备码。完整令牌请使用「粘贴令牌」。");
                 return dest.subSequence(from, to);
             }, new InputFilter.LengthFilter(32)});
             deviceIdField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
@@ -417,10 +418,11 @@ public final class MainActivity extends Activity {
             add(card, head, 0);
             String id = HomeDevice.displayId(target.deviceId);
             add(card, label(id, 24, theme.ink, true), 0);
-            add(card, label("请核对电脑设备码。", 13, theme.muted, false), 4);
         }
         LinearLayout modes = stack(false);
-        add(card, modes, 14);
+        modes.setBackground(shape(theme.background, 12));
+        modes.setPadding(dp(3), dp(3), dp(3), dp(3));
+        add(card, modes, 16);
         secret = field("", true, 256);
         secret.setSingleLine(true);
         // Some Android versions replace the password transformation in setSingleLine().
@@ -432,13 +434,12 @@ public final class MainActivity extends Activity {
         });
         add(card, secret, 10);
         showModes(modes, draftMethod);
-        add(card, button("连接电脑   →", theme.primary, 0xffffffff, this::startControl), 12);
-        if (target != null) add(body, button("使用配对码连接其他电脑", theme.tint, theme.accent, () -> fromDeviceId("")), 10);
+        add(card, button("连接电脑", theme.primary, 0xffffffff, this::startControl), 12);
+        if (target != null) add(body, button("更换设备", theme.tint, theme.accent, () -> fromDeviceId("")), 10);
         LinearLayout pair = stack(false);
         share(pair, button("扫码配对", theme.tint, theme.ink, this::scan));
-        share(pair, button("粘贴链接或令牌", theme.tint, theme.accent, this::paste));
+        share(pair, button("粘贴令牌", theme.tint, theme.accent, this::paste));
         add(body, pair, 10);
-        add(body, label("仅在本机保存设备码、地址和证书指纹。不会保存连接密码或授权码。", 13, theme.muted, false), 12);
     }
 
     private void showModes(LinearLayout row, String selected) {
@@ -446,7 +447,7 @@ public final class MainActivity extends Activity {
         secret.setText("");
         secret.setError(null);
         secret.setVisibility("token".equals(method) ? View.GONE : View.VISIBLE);
-        secret.setHint("password".equals(method) ? "电脑端设置的连接密码" : "电脑端当前授权码");
+        secret.setHint("password".equals(method) ? "输入连接密码" : "输入授权码");
         row.removeAllViews();
         if (target != null && !target.token.isEmpty()) mode(row, "token", "扫码");
         mode(row, "pin", "授权码");
@@ -455,13 +456,14 @@ public final class MainActivity extends Activity {
 
     private void mode(LinearLayout row, String key, String title) {
         boolean active = key.equals(method);
-        TextView v = button(title, active ? theme.tint : theme.paper, active ? theme.accent : theme.muted,
+        TextView v = button(title, active ? theme.paper : theme.background, active ? theme.accent : theme.muted,
                 () -> {
                     if (key.equals(method)) return;
                     status.setVisibility(View.GONE);
                     showModes(row, key);
                 });
         v.setSelected(active);
+        v.setMinHeight(dp(44));
         v.setPadding(dp(5), dp(6), dp(5), dp(6));
         share(row, v);
     }
@@ -706,6 +708,20 @@ public final class MainActivity extends Activity {
         openControl(pc, firstContact, method, value);
     }
 
+    // Keep a single orientation request across account verification and playback.
+    void beginLandscape() {
+        if (sessionOrientation) return;
+        previousOrientation = getRequestedOrientation();
+        sessionOrientation = true;
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+    }
+
+    void endLandscapeIfIdle() {
+        if (!sessionOrientation || control != null) return;
+        sessionOrientation = false;
+        if (!isDestroyed() && !isFinishing()) setRequestedOrientation(previousOrientation);
+    }
+
     private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value) {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         control = new ControlScreen(this, pc, firstContact);
@@ -719,10 +735,7 @@ public final class MainActivity extends Activity {
         directory.leavePage();
         root.removeAllViews();
         root.setPadding(0, 0, 0, 0);
-        // Keep the launcher responsive to system rotation, but a session is
-        // deliberately fixed to landscape, even if sensor rotation is disabled.
-        previousOrientation = getRequestedOrientation();
-        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        beginLandscape();
         immersive = new ImmersiveMode(getWindow());
         control.open(root, authMode, value);
         root.requestApplyInsets();
@@ -737,7 +750,7 @@ public final class MainActivity extends Activity {
         page.close();
         if (immersive != null) immersive.restore();
         immersive = null;
-        setRequestedOrientation(previousOrientation);
+        endLandscapeIfIdle();
         root.requestApplyInsets();
         HomeDevice failed = pendingAccount;
         home(reason);

@@ -31,7 +31,8 @@ final class RemoteDeck extends FrameLayout {
     private final ArrayList<TextView> labels = new ArrayList<>();
     final TextView summary;
     private int safeLeft, safeTop, safeRight, safeBottom;
-    private boolean expanded, shortcuts;
+    private boolean expanded, shortcuts, rotated;
+    private WindowInsets physicalInsets;
     private QuickPad quickPad;
 
     RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect) {
@@ -79,6 +80,7 @@ final class RemoteDeck extends FrameLayout {
         setClickable(false);
         setFocusable(false);
         setOnApplyWindowInsetsListener((view, insets) -> {
+            physicalInsets = insets;
             applyInsets(insets);
             return insets;
         });
@@ -123,6 +125,12 @@ final class RemoteDeck extends FrameLayout {
         if (quickPad != null) quickPad.setVisibility(shortcuts && !expanded ? VISIBLE : GONE);
     }
 
+    void rotated(boolean next) {
+        if (rotated == next) return;
+        rotated = next;
+        if (physicalInsets != null) applyInsets(physicalInsets);
+    }
+
     private void applyInsets(WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= 30) {
             android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.displayCutout()
@@ -146,6 +154,14 @@ final class RemoteDeck extends FrameLayout {
     }
 
     private void bounds(int left, int top, int right, int bottom) {
+        if (rotated) {
+            // The physical top edge is the logical left in our clockwise stage.
+            int physicalLeft = left;
+            left = top;
+            top = right;
+            right = bottom;
+            bottom = physicalLeft;
+        }
         int gap = ui.dp(6);
         left = Math.max(gap, left);
         right = Math.max(gap, right);
@@ -290,15 +306,15 @@ final class RemoteDeck extends FrameLayout {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN -> {
                     animate().cancel();
-                    downX = e.getRawX();
-                    downY = e.getRawY();
+                    downX = e.getX() + getX();
+                    downY = e.getY() + getY();
                     originalX = getX();
                     originalY = getY();
                     dragging = false;
                     setAlpha(1f);
                 }
                 case MotionEvent.ACTION_MOVE -> {
-                    float x = e.getRawX() - downX, y = e.getRawY() - downY;
+                    float x = e.getX() + getX() - downX, y = e.getY() + getY() - downY;
                     if (x*x + y*y > slop*slop) dragging = true;
                     if (dragging) {
                         setX(anchor.clampX(originalX + x));

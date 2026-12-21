@@ -478,14 +478,19 @@ class EasyTierManager:
         await self.stop()
         return await self.start()
 
+    @property
+    def is_running(self) -> bool:
+        """Use the existing process state without running CLI diagnostics."""
+        proc = self._proc
+        return (proc is not None and proc.returncode is None) or self._external_running
+
     def get_status(self) -> EasyTierStatus:
         core_exe, _ = find_easytier_binaries(self.bin_dir)
         installed = core_exe is not None
         ver_file = self.bin_dir / "version.txt"
         version = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else ""
         admin = is_windows_admin()
-        proc_running = self._proc is not None and self._proc.returncode is None
-        running = proc_running or self._external_running
+        running = self.is_running
 
         connected_peers: list[dict] = []
         connected_connectors = 0
