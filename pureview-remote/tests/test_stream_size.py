@@ -34,7 +34,19 @@ class StreamSizeTests(unittest.TestCase):
                 self.addCleanup(tunnel._session_pipe.close)
                 cmd = launch.call_args.args[0]
                 self.assertEqual(cmd[cmd.index("--resolution-mode") + 1], expected)
+                self.assertNotIn("--resolution-override", cmd)
                 self.assertEqual("--viewer" in cmd, frozen)
+
+    def test_tunnel_distinguishes_explicit_original_size_from_implicit_default(self):
+        with patch.object(client_tunnel, "_launch_viewer") as launch:
+            for mode in ("controller", "remote", "invalid"):
+                tunnel = client_tunnel.EasyTierClientTunnel("12345678", "fixture", resolution_mode=mode,
+                                                            resolution_override=True)
+                tunnel.local_udp_port = 18444
+                self.assertTrue(tunnel.open_window())
+                self.addCleanup(tunnel._session_pipe.close)
+                args = launch.call_args.args[0]
+                self.assertEqual("--resolution-override" in args, mode != "invalid")
 
     def test_native_for_remote_and_no_upscaling(self):
         self.assertEqual(stream_size("remote", MONITORS, 0, (1280, 720)), NATIVE)

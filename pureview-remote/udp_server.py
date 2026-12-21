@@ -79,6 +79,8 @@ class UdpClient:
     path: session_path.SessionPath | None = field(default=None, repr=False)
     last_rate_id: int = 0
     last_quality_id: int = 0
+    last_video_id: int = 0
+    monitor_count: int | None = None
 
 
 class _UdpPacer:
@@ -438,6 +440,7 @@ class PureViewUdpServer:
             "codec_id": self._codec_id,
             "stream_gen": self._stream_gen,
             "direct_quality": True,
+            "quality_restore": True,
             "width": info.width,
             "height": info.height,
             "extradata_b64": base64.b64encode(info.description).decode("ascii") if info.description else "",
@@ -448,9 +451,16 @@ class PureViewUdpServer:
     def _send_auth_state(self, addr: tuple[str, int]) -> None:
         state = self.parent._build_viewer_state()
         client = self.clients.get(addr)
+        if client:
+            # Restore can select only an output offered to this viewer.
+            # Do not enumerate displays again on the input/event loop.
+            client.monitor_count = len(state.get("monitors", ()))
         if client and client.path and addr[0] == "127.0.0.1":
             state = dict(state, path_key=client.path.key.hex())
         self._send_json(addr, S_AUTH_OK, state)
+        self._send_video_config(addr)
+
+    def _send_video_config(self, addr: tuple[str, int]) -> None:
         # Never replay the previous session's codec headers after a restart.
         video = self.parent.video
         if video.is_running and video.init_info is not None:
@@ -795,7 +805,9 @@ class PureViewUdpServer:
                 or client.grant and self.parent._account_revoked(client.grant)):
             return
         mtype = msg.get("type")
-        if mtype == "request_keyframe":
+        if mtype == "get_video_config":
+            self._send_video_config(client.addr)
+        elif mtype == "request_keyframe":
             # Only the live session can request a new IDR. Rate-limited across
             # all viewers. Never pause the stream or restart FFmpeg for this.
             self.parent.video.request_idr()
@@ -808,11 +820,17 @@ class PureViewUdpServer:
             if all(type(msg.get(k)) is int for k in ("stream_gen", "base", "mbps")):
                 await self.parent.direct_quality(client, req_id, msg["stream_gen"], msg["base"], msg["mbps"])
         elif mtype == "set_video":
+            # A delayed automatic profile must never undo a subsequent F8
+            # edit, including an edit that changed no bitrate field.
+            restore = "restore_gen" in msg
+            if restore and (req_id is None or req_id <= client.last_video_id):
+                return
             if req_id is not None:
+                client.last_video_id = max(client.last_video_id, req_id)
                 client.last_quality_id = max(client.last_quality_id, req_id)
             # Reliable controls are numbered in send order, but a retry may
             # arrive after the user has already selected another rate.
-            if req_id is not None and type(msg.get("bitrate_mbps")) is int:
+            if not restore and req_id is not None and type(msg.get("bitrate_mbps")) is int:
                 if req_id < client.last_rate_id:
                     msg.pop("bitrate_mbps")
                     if msg.keys() <= {"type", "persist"}:
@@ -820,8 +838,11 @@ class PureViewUdpServer:
                 else:
                     client.last_rate_id = req_id
             try:
-                await self.parent.apply_video_settings(
-                    msg, persist=bool(msg.get("persist", True)), udp_client=client)
+                if restore:
+                    await self.parent.apply_video_settings(msg, persist=False, udp_client=client, restore_id=req_id)
+                else:
+                    await self.parent.apply_video_settings(
+                        msg, persist=bool(msg.get("persist", True)), udp_client=client)
             except (TypeError, ValueError, OverflowError, OSError):
                 log.exception("Unable to apply native video settings")
                 self._send_json(client.addr, S_CTRL_JSON, {

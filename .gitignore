@@ -44,3 +44,6 @@ local.properties
 signing.properties
 android/app/src/main/jniLibs/
 .idea/
+
+# Local per-device viewer quality preferences
+viewer-quality/

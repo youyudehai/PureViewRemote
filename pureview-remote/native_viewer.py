@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from statistics import median, quantiles
 
 import access_keys
+import quality_preferences as quality
 import session_path
 from decode_worker import DecodeJob, DecodeQueue
 from direct_quality import DirectQuality
@@ -253,6 +254,7 @@ class NativeRemoteViewer(ViewerPath):
         controller_key: access_keys.Ed25519PrivateKey | None = None,
         account_key: access_keys.Ed25519PrivateKey | None = None,
         resolution_mode: str = "remote",
+        resolution_override: bool = False,
     ) -> None:
         self.host = host
         self.udp_port = int(udp_port)
@@ -294,7 +296,18 @@ class NativeRemoteViewer(ViewerPath):
         self.auth_error = ""
         self.auth_status = "正在连接目标电脑..."
         self.monitors: list[dict] = []
-        self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
+        self._profile_path = quality.for_device(DATA_DIR, device_id)
+        self._choice = quality.load(self._profile_path)
+        self._size_override = resolution_override or resolution_mode == "controller"
+        if self._size_override and resolution_mode in RESOLUTION_MODES:
+            self._choice = self._choice.with_size(resolution_mode)
+        self.resolution_mode = self._choice.mode
+        self._profile_gen = None
+        self._await_profile = self._profile_path is not None
+        self._profile_retry = False
+        self._office_pending = False
+        self._fixed_quality = False
+        self._profile_write = None
         self._controller_size = (0, 0)
         self.video_config: dict = {"codec": "h264", "width": 0, "height": 0, "fps": 60, "bitrate_mbps": 15, "chroma": "420", "preset": "ull", "monitor_index": 0, "draw_mouse": False}
         self.audio_enabled = True
@@ -602,6 +615,8 @@ class NativeRemoteViewer(ViewerPath):
             self._relay_capped_once = False
             with self._ctrl_lock:
                 self._cancel_auto_video()
+                if self._await_profile:
+                    return
                 if self.authenticated and self.is_relay:
                     self._authed_ts = now
                     self._relay_capped_once = True
@@ -610,7 +625,14 @@ class NativeRemoteViewer(ViewerPath):
                     # The route change may precede the host's config_updated.
                     self._restore_until = now + 4.0
 
-        if self.is_relay or not self._relay_overrides:
+        if self._office_pending and self._direct_available() and self._profile_gen is not None:
+            # A relay may be the first path. Combine restoration and the
+            # Office preset in one transaction on the first direct path.
+            with self._ctrl_lock:
+                if self._office_pending and self._office_available():
+                    self._restore_profile()
+                    return
+        if self.is_relay or not self._relay_overrides or (self._profile_gen is not None and route != "direct"):
             return
         with self._ctrl_lock:
             if self._user_manual_config:
@@ -629,7 +651,70 @@ class NativeRemoteViewer(ViewerPath):
                 return
             self._relay_overrides.clear()
             if restore:
+                # Guard returning preferences just like the initial restore.
+                # Legacy relay tuning can also contain session-only GOP fields.
+                if self._profile_gen is not None and restore.keys() <= quality.FIELDS:
+                    restore["restore_gen"] = self._profile_gen
                 self._auto_video_rid = self.send_ctrl_reliable({"type": "set_video", "persist": False, **restore})
+
+    def _remember(self, choice: quality.Choice) -> None:
+        if not self._profile_path or not self.authenticated:
+            return
+        try:
+            self._profile_write = quality.save(self._profile_path, choice)
+            self._choice = choice
+        except (ValueError, TypeError, RuntimeError):
+            self._settings_notice = " [画质偏好未保存]"
+
+    def _restore_profile(self) -> None:
+        """Called under _ctrl_lock. Only one startup edit, even after a new IDR or generation."""
+        self._await_profile = False
+        self._office_pending = False
+        if self._size_override:
+            self._remember(self._choice)
+            self._size_override = False
+        vc = self.video_config
+        office = self._choice.automatic and self._office_available()
+        desired = self._choice.desired(vc, self.monitors, self._controller_size, office)
+        self._fixed_quality = not self._choice.automatic
+        self._cancel_auto_video()
+        self._relay_overrides.clear()
+        if not self._direct_available():
+            self._office_pending = self._choice.automatic and self._choice.mode == "remote"
+            self._relay_capped_once = self.is_relay
+            for key, limit in (("bitrate_mbps", 10), ("fps", 60), ("chroma", "420")):
+                preferred = desired.get(key, vc[key])
+                cap = limit if key == "chroma" else min(limit, preferred)
+                if cap != preferred:
+                    self._relay_overrides[key] = (preferred, cap)
+                desired[key] = cap
+        changed = {k: v for k, v in desired.items() if vc.get(k) != v}
+        if "width" in changed or "height" in changed:
+            changed.update(width=desired["width"], height=desired["height"])
+        if changed:
+            self._auto_video_rid = self.send_ctrl_reliable(
+                dict(type="set_video", persist=False, restore_gen=self._profile_gen, **changed))
+
+    def _startup_profile(self, now: float) -> None:
+        # AUTH_OK and VIDEO_CONFIG may arrive in either order. The first
+        # frame and input need not wait for the capability announcement.
+        if not self._await_profile or not self.authenticated:
+            return
+        with self._ctrl_lock:
+            if not self._await_profile:
+                return
+            if self._profile_gen is not None and self._profile_gen == self._reassembler.stream_gen:
+                if self.is_relay or self._direct_available() or now - self._authed_ts >= 1:
+                    self._restore_profile()
+            elif self._direct_generation is not None or (self._ever_decoded and now - self._authed_ts >= 2):
+                self._await_profile = False
+                self._apply_startup_video()
+            elif (not self._profile_retry and self._reassembler.stream_gen is not None
+                  and now - self._authed_ts >= .45):
+                # The first metadata datagram may be lost or arrive before
+                # authentication. Never request another keyframe for this.
+                self._profile_retry = True
+                self.send_ctrl_reliable({"type": "get_video_config"})
 
     def _apply_startup_video(self) -> None:
         """Apply the size and any relay cap together to avoid restarting twice."""
@@ -910,6 +995,7 @@ class NativeRemoteViewer(ViewerPath):
         base = self.video_config.get("bitrate_mbps")
         fps = self.video_config.get("fps")
         if not (self._direct_available() and self._hot_bitrate and self._ever_decoded
+                and not self._fixed_quality and not self._await_profile
                 and self._playback_visible and not self._user_manual_config and not self._relay_overrides
                 and type(fps) is int and 15 <= fps <= 144
                 and self.video_w * self.video_h >= 3200 * 1800 and type(base) is int and 15 <= base <= 50):
@@ -1033,6 +1119,7 @@ class NativeRemoteViewer(ViewerPath):
             return
         self._direct = None
         self._direct_generation = None
+        self._profile_gen = None
         with self._frame_lock:
             self._decode_queue.advance_locked(generation)
             self._latest_frame = None
@@ -1106,6 +1193,8 @@ class NativeRemoteViewer(ViewerPath):
             if self.authenticated and now >= next_video_check:
                 next_video_check = now + 0.010
                 self._path_tick(now)
+                if self._await_profile:
+                    self._startup_profile(now)
                 watching = self._direct is not None and self._direct.watching(now, self._wheel_time)
                 if (now - last_ping_send) >= (.10 if watching else .35):
                     ts_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
@@ -1222,12 +1311,15 @@ class NativeRemoteViewer(ViewerPath):
                         continue
                     self._accept_generation(gen, now)
                     self._direct_generation = gen if meta.get("direct_quality") is True else None
+                    self._profile_gen = gen if meta.get("quality_restore") is True else None
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
                         self._hdr_pending_until = 0.0
                     runtime = meta.get("runtime") or {}
                     self._hot_bitrate = runtime.get("hot_bitrate") is True
                     self._update_hdr_runtime(runtime)
+                    if self._await_profile:
+                        self._startup_profile(now)
                 except Exception:
                     pass
             elif ptype == S_AUTH_OK:
@@ -1241,21 +1333,26 @@ class NativeRemoteViewer(ViewerPath):
                 if (not isinstance(st, dict) or not isinstance(st.get("monitors", []), list)
                         or not isinstance(st.get("video_config", {}), dict) or self._stop_evt.is_set()):
                     continue
+                if self.authenticated:
+                    continue
                 self.monitors = st.get("monitors") or self.monitors
-                if st.get("video_config"):
+                if self._profile_gen is None and st.get("video_config"):
                     self.video_config.update(st["video_config"])
-                if not self.authenticated:
+                if self._profile_gen is None:
                     self._hot_bitrate = st.get("hot_bitrate") is True
-                    self._authed_ts = now
-                    self.authenticated = True
-                    if signed_challenge and auth.get("path_v"):
-                        self._enable_path(st.get("path_key"))
-                    if self._session_pipe is not None:
-                        try:
-                            # Only the first accepted AUTH_OK can authorize saving a login.
-                            self._session_pipe.send_bytes(b"A")
-                        except OSError:
-                            pass
+                self._authed_ts = now
+                self.authenticated = True
+                if signed_challenge and auth.get("path_v"):
+                    self._enable_path(st.get("path_key"))
+                if self._session_pipe is not None:
+                    try:
+                        # Only the first accepted AUTH_OK can authorize saving a login.
+                        self._session_pipe.send_bytes(b"A")
+                    except OSError:
+                        pass
+                if self._await_profile:
+                    self._startup_profile(now)
+                else:
                     self._apply_startup_video()
                 if not self._ever_decoded:
                     self.auth_status = "已授权，正在接收首帧..."
@@ -1516,6 +1613,8 @@ class NativeRemoteViewer(ViewerPath):
             payload = {k: v for k, v in payload.items() if k == "type" or original.get(k) != v}
             if len(payload) == 1:
                 return
+        if self._profile_path is not None:
+            payload["persist"] = False
         if "width" in payload or "height" in payload or "monitor_index" in payload:
             # Keep display choices local to this session, even for quick presets.
             payload.setdefault("width", original.get("width", 0))
@@ -1539,8 +1638,27 @@ class NativeRemoteViewer(ViewerPath):
                 self._requested_rate = payload["bitrate_mbps"]
                 self._requested_rate_until = self._last_congestion_step_ts + 3.5
             rid = self.send_ctrl_reliable(payload)
-            if payload.keys() == {"type", "bitrate_mbps"}:
+            if "bitrate_mbps" in payload and payload.keys() <= {"type", "bitrate_mbps", "persist"}:
                 self._manual_rate_rid = rid
+
+    def _save_edits(self, video: dict, original: dict, mode: str, preset: bool) -> None:
+        edited = {k: v for k, v in video.items() if k in quality.FIELDS and (preset or original.get(k) != v)}
+        if not edited and mode == self.resolution_mode:
+            return  # Only audio changed, or the form was simply opened and closed.
+        self._await_profile = self._office_pending = False
+        self._cancel_auto_video()
+        # F8 shows the session profile, including temporary relay limits.
+        # Only replace fields which were actually edited by this person.
+        values = {k: original.get(k, self.video_config[k]) for k in quality.FIELDS}
+        for key, history in self._relay_overrides.items():
+            if key in values:
+                values[key] = history[0]
+        values.update(edited)
+        if values["codec"] == "av1":
+            values["chroma"] = "420"
+        if mode == "controller":
+            values["width"] = values["height"] = 0
+        self._remember(quality.Choice(mode, values))
 
     def _settings_initial(self):
         # Explicit allowlist. Never pass a login, connection handle or the
@@ -1557,7 +1675,14 @@ class NativeRemoteViewer(ViewerPath):
     def _settings_status(self):
         # Read only published counters and text. No SDL, Tk or network calls.
         direct = self._direct
+        saved = self._profile_write
+        hint = ""
+        if self._profile_path and self._profile_gen is not None:
+            hint = "画质按设备记忆"
+            if saved is not None and saved.done() and not saved.result():
+                hint = "本机未能保存画质偏好"
         return dict(summary=asdict(self._viewer_stats.summary), hot_bitrate=self._hot_bitrate,
+                    quality_hint=hint,
                     office_available=self._office_available(),
                     office_rate=direct.confirmed if direct is not None and not self._user_manual_config else 0,
                     latency=self._latency_text(time.perf_counter()),
@@ -1576,20 +1701,20 @@ class NativeRemoteViewer(ViewerPath):
         elif op == "hdr":
             self._toggle_hdr(compatibility=message["cpu"] is True)
         elif op == "office":
-            # Session only. Use the host monitor's own dimensions and keep
-            # its current HDR choice. Leave relay safety enabled on handoff.
+            # The preference stays on this controller. The host only changes
+            # the current stream. Keep HDR and relay safety independent.
             with self._ctrl_lock:
                 if not self._office_available():
                     return
+                self._await_profile = self._office_pending = self._fixed_quality = False
+                self._remember(quality.Choice(values={"monitor_index": self.video_config["monitor_index"]}))
                 self._cancel_auto_video()
                 self._pending_ctrl.pop(self._manual_rate_rid, None)
                 self._requested_rate_until = 0
                 self._user_manual_config = False
                 self._relay_overrides.clear()
                 self.resolution_mode = "remote"
-                self.send_ctrl_reliable(dict(type="set_video", persist=False, width=0, height=0,
-                                             preset="hq", codec="hevc", chroma="420", fps=60,
-                                             bitrate_mbps=30, draw_mouse=False))
+                self.send_ctrl_reliable(dict(type="set_video", persist=False, width=0, height=0, **quality.OFFICE))
         elif op == "apply":
             video = message["video"]
             mode = message["mode"]
@@ -1598,8 +1723,11 @@ class NativeRemoteViewer(ViewerPath):
                     or video.get("type") != "set_video" or not video.keys() <= {"type", *original}
                     or any(type(v) is not type(original[k]) for k, v in video.items() if k != "type")):
                 raise ValueError("Invalid video choice")
-            self.resolution_mode = mode
-            self._apply_video_choice(video, original, preset=message["preset"])
+            with self._ctrl_lock:
+                if self._profile_path and self.authenticated:
+                    self._save_edits(video, original, mode, message["preset"])
+                self.resolution_mode = mode
+                self._apply_video_choice(video, original, preset=message["preset"])
             if self.audio_enabled != message["audio"]:
                 self.audio_enabled = message["audio"]
                 self.send_ctrl_reliable({"type": "set_client_audio", "enabled": self.audio_enabled})
@@ -2194,6 +2322,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--relay", action="store_true")
     parser.add_argument("--resolution-mode", choices=RESOLUTION_MODES, default="remote")
+    parser.add_argument("--resolution-override", action="store_true")
     parser.add_argument("--relay-option", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--no-alternate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
@@ -2224,6 +2353,7 @@ def main(argv: list[str] | None = None) -> int:
         link_label=args.label,
         is_relay=args.relay,
         resolution_mode=args.resolution_mode,
+        resolution_override=args.resolution_override,
     )
     del code, account_key
     if args.route_channel:

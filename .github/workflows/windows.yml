@@ -79,7 +79,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_direct_host tests.test_direct_quality tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge tests.test_account_controller tests.test_account_grant tests.test_account_mailbox tests.test_account_access tests.test_account_host tests.test_device_presence tests.test_account_profile tests.test_profile_cloud
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_direct_host tests.test_direct_quality tests.test_quality_preferences tests.test_restore_host tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge tests.test_account_controller tests.test_account_grant tests.test_account_mailbox tests.test_account_access tests.test_account_host tests.test_device_presence tests.test_account_profile tests.test_profile_cloud
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -575,6 +575,19 @@ jobs:
           - 从两端系统托盘完全退出后再替换 EXE。安卓仍使用 [v2.5.3 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk)。
 
           [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.6/pureview-remote/README.md#验证下载来源) · EXE 目前没有 Windows 发布者签名，系统仍可能提示「未知发布者」。
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.6.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 记住每台电脑的画质
+
+          - 两台 Windows 电脑都从系统托盘退出旧版，替换 EXE 后重新启动。安卓仍使用 [v2.5.3 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk)。
+          - 首次连接 4K 设备，单人 P2P 或局域网直连且原生 NVENC 可用时，默认启用「4K 办公高清」。使用 HEVC、原始分辨率、60 帧和 30 Mbps 基础码率，网络允许时最高 50 Mbps。
+          - 主界面默认选择「上次设置」。在 F8 选档或修改画质并应用后，再次连接这台设备时自动恢复，不必每次重设。中继限速和动态调节不会改写你的选择。
+          - 画质只保存在本机，按设备码区分。选「被控端原画」或「适配控制端」可单独更换串流分辨率。HDR 转 SDR 仍由你手动开启。
+
+          [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.6.1/pureview-remote/README.md#验证下载来源) · EXE 目前没有 Windows 发布者签名，系统仍可能提示「未知发布者」。
           NOTES
           fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.

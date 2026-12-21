@@ -1,0 +1,199 @@
+"""Reconnect through the production F8 settings path, with temporary per-device files."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import native_viewer as viewer
+import quality_preferences as quality
+
+PRIMARY = {"width": 3840, "height": 2160}
+SECONDARY = {"width": 1920, "height": 1080}
+DEVICE = "12345678"
+
+
+class PreferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(viewer, "DATA_DIR", self.root))
+        self.enterContext(patch.object(viewer.socket, "socket"))
+        self.enterContext(patch.object(viewer, "disable_udp_connreset"))
+        self.enterContext(patch.object(viewer, "_detect_preferred_hwaccel", return_value=None))
+
+    def make(self, did=DEVICE, route="P2P直连", **kwargs):
+        v = viewer.NativeRemoteViewer("127.0.0.1", 1234, "test-pin", device_id=did,
+                                      link_label="demo·" + route, is_relay=route == "中继", **kwargs)
+        v.send_ctrl_reliable = Mock(return_value=1)
+        v._controller_size = (1920, 1080)
+        return v
+
+    def ready(self, v, *, hot=True, monitors=None, **video):
+        v.video_config.update(video)
+        v._authed_ts = 10
+        v.authenticated = True
+        v._hot_bitrate = hot
+        v.monitors = [PRIMARY, SECONDARY] if monitors is None else monitors
+        v._reassembler.accept_generation(1)
+        v._profile_gen = v._direct_generation = 1
+        v._startup_profile(10)
+        if v.send_ctrl_reliable.called:
+            sent = v.send_ctrl_reliable.call_args.args[0]
+            self.assertIs(sent['persist'], False)
+            self.assertEqual(sent.get("restore_gen"), 1)
+            v.video_config.update({k: x for k, x in sent.items() if k in quality.FIELDS})
+        return v
+
+    def edit(self, v, *, mode="remote", preset=False, **changes):
+        initial = v._settings_initial()["video"]
+        video = changes if preset else {**initial, **changes}
+        v._settings_command(dict(op="apply", mode=mode, audio=v.audio_enabled, preset=preset,
+                                 video=dict(type="set_video", **video)), initial)
+        if v._profile_write:
+            self.assertTrue(v._profile_write.result(timeout=3))
+
+    def test_default_office_once_even_when_metadata_and_login_reordered(self):
+        for reverse in (False, True):
+            v = self.make()
+            def packet(kind, **data):
+                return viewer.MAGIC + bytes([kind]) + json.dumps(data).encode(), v.target
+            auth = packet(viewer.S_AUTH_OK, monitors=[PRIMARY], video_config=dict(codec="h264"), hot_bitrate=False)
+            video = packet(viewer.S_VIDEO_CONFIG, stream_gen=7, quality_restore=True,
+                           direct_quality=True, runtime=dict(hot_bitrate=True), video_config=dict(codec="h264"))
+            again = packet(viewer.S_VIDEO_CONFIG, stream_gen=8, quality_restore=True, direct_quality=True,
+                           runtime=dict(hot_bitrate=True), video_config=quality.OFFICE)
+            v.sock.recvfrom.side_effect = [*([video, auth] if reverse else [auth, video]), video, again, auth, OSError()]
+            v._rx_loop()
+            v.send_ctrl_reliable.assert_called_once_with(dict(type="set_video", persist=False,
+                restore_gen=7, preset="hq", codec="hevc", bitrate_mbps=30))
+            self.assertEqual(v.video_config["codec"], "hevc")
+            self.assertTrue(v._hot_bitrate)
+
+    def test_unchanged_office_legacy_non_native_and_small_displays(self):
+        for v in (self.ready(self.make(), **quality.OFFICE), self.ready(self.make(), hot=False),
+                  self.ready(self.make(), monitors=[SECONDARY])):
+            v.send_ctrl_reliable.assert_not_called()
+        v = self.make()
+        v.authenticated = True
+        v._direct_generation = 1
+        v._startup_profile(3)
+        v.send_ctrl_reliable.assert_not_called()
+
+    def test_manual_reconnect_separate_devices_and_no_host_profile_write(self):
+        v = self.ready(self.make())
+        self.edit(v, width=1920, height=1080, monitor_index=1, fps=30, bitrate_mbps=18,
+                  codec="h264", chroma="444", draw_mouse=True)
+        self.assertFalse(v.send_ctrl_reliable.call_args.args[0]["persist"])
+        path = v._profile_path
+        self.assertNotIn(DEVICE, path.name)
+        data = path.read_text()
+        for forbidden in ("test-pin", DEVICE, "audio", "hdr_mode", "127.0.0.1", "auth"):
+            self.assertNotIn(forbidden, data)
+        again = self.ready(self.make(route="局域网直连"))
+        self.assertTrue(again._fixed_quality)
+        for key, value in dict(width=1920, height=1080, fps=30, bitrate_mbps=18,
+                               monitor_index=1, codec="h264", chroma="444", draw_mouse=True).items():
+            self.assertEqual(again.video_config[key], value)
+        other = self.ready(self.make("87654321"))
+        self.assertEqual(other.video_config["bitrate_mbps"], 30)
+        self.assertEqual(other.video_config["codec"], "hevc")
+        self.assertEqual(other.video_config["width"], 0)
+
+    def test_manual_rate_only_and_office_after_quick_preset(self):
+        v = self.ready(self.make())
+        self.edit(v, bitrate_mbps=37)
+        v.send_ctrl_reliable.assert_called_with(dict(type="set_video", bitrate_mbps=37, persist=False))
+        v = self.ready(self.make())
+        self.assertTrue(v._fixed_quality)
+        self.assertEqual(v.video_config["bitrate_mbps"], 37)
+        self.edit(v, preset=True, chroma="420", width=0, height=0, bitrate_mbps=6, codec="hevc", fps=30)
+        v = self.ready(self.make())
+        self.assertEqual(v.video_config["bitrate_mbps"], 6)
+        v._settings_command(dict(op="office"), {})
+        self.assertTrue(v._profile_write.result(timeout=3))
+        v = self.ready(self.make())
+        self.assertFalse(v._fixed_quality)
+        self.assertEqual(v.video_config["bitrate_mbps"], 30)
+
+    def test_fit_recomputes_and_explicit_resolution_wins_without_losing_encoder_settings(self):
+        v = self.ready(self.make())
+        self.edit(v, width=1280, height=720, bitrate_mbps=27)
+        v = self.ready(self.make(resolution_mode="controller", resolution_override=True))
+        self.assertEqual(v.video_config["width"], 1920)
+        self.assertTrue(v._profile_write.result(timeout=3))
+        v = self.make()
+        v._controller_size = (2560, 1600)
+        self.ready(v)
+        self.assertEqual((v.video_config["width"], v.video_config["height"]), (2560, 1440))
+        self.assertEqual(v.video_config["bitrate_mbps"], 27)
+        v = self.ready(self.make(resolution_mode="remote", resolution_override=True))
+        self.assertEqual(v.video_config["width"], 0)
+        self.assertTrue(v._profile_write.result(timeout=3))
+        self.assertEqual(self.ready(self.make()).video_config["width"], 0)
+
+    def test_relay_cap_is_not_remembered_after_unrelated_edit_or_handoff(self):
+        v = self.ready(self.make())
+        self.edit(v, fps=90, bitrate_mbps=36)
+        v = self.ready(self.make(route="中继"))
+        self.assertEqual(v.video_config["bitrate_mbps"], 10)
+        self.assertEqual(v.video_config["fps"], 60)
+        self.edit(v, width=1280, height=720)
+        v = self.ready(self.make())
+        self.assertEqual(v.video_config["bitrate_mbps"], 36)
+        self.assertEqual(v.video_config["fps"], 90)
+        self.assertEqual(v.video_config["width"], 1280)
+        v = self.ready(self.make("87654321", route="中继"))
+        v._read_route = lambda: "direct"
+        v._poll_route(12)
+        v._poll_route(14)
+        self.assertEqual(v.send_ctrl_reliable.call_count, 2)
+        self.assertEqual(v.send_ctrl_reliable.call_args.args[0]["bitrate_mbps"], 30)
+
+    def test_custom_handoff_uses_current_generation_and_new_manual_choice_wins(self):
+        self.edit(self.ready(self.make()), bitrate_mbps=36)
+        v = self.ready(self.make(route="中继"))
+        v._read_route = lambda: "direct"
+        v._poll_route(12)
+        v.send_ctrl_reliable.assert_called_with(dict(type="set_video", persist=False,
+                                                   restore_gen=1, bitrate_mbps=36))
+        v = self.ready(self.make(route="中继"))
+        self.edit(v, bitrate_mbps=18)
+        v.send_ctrl_reliable.reset_mock()
+        v._read_route = lambda: "direct"
+        v._poll_route(12)
+        v._poll_route(18)
+        v.send_ctrl_reliable.assert_not_called()
+        self.assertEqual(self.ready(self.make()).video_config["bitrate_mbps"], 18)
+
+    def test_missing_monitor_uses_primary_and_untrusted_file_is_ignored(self):
+        v = self.ready(self.make())
+        self.edit(v, monitor_index=1)
+        again = self.ready(self.make(), monitors=[PRIMARY])
+        self.assertEqual(again.video_config["monitor_index"], 0)
+        for data in (b"not json", b'{"mode":"remote","values":{"hdr_mode":"sdr"}}',
+                     b'{"mode":"remote","values":{"monitor_index":true}}', b'1' * 2049):
+            v._profile_path.write_bytes(data)
+            self.assertEqual(quality.load(v._profile_path), quality.Choice())
+        self.assertIsNone(quality.for_device(self.root, "../../x"))
+        self.assertIsNone(quality.for_device(self.root, ""))
+
+    def test_audio_hdr_and_adaptive_feedback_do_not_save_preferences(self):
+        v = self.ready(self.make(), hdr_mode="off")
+        v._toggle_hdr()
+        original = v._settings_initial()["video"]
+        v._settings_command(dict(op="apply", mode="remote", audio=False, preset=False,
+                                 video=dict(type="set_video", **original)), original)
+        self.assertIsNone(v._profile_write)
+        self.assertFalse(v._profile_path.exists())
+
+    def test_missing_metadata_is_requested_once_and_early_f8_edit_wins(self):
+        v = self.make()
+        v.authenticated = True
+        v._reassembler.accept_generation(1)
+        for t in (.5, .7, 1.2):
+            v._startup_profile(t)
+        v.send_ctrl_reliable.assert_called_once_with({"type": "get_video_config"})
+        self.edit(v, bitrate_mbps=35)
+        v._profile_gen = v._direct_generation = 1
+        v._startup_profile(3)
+        self.assertEqual(v.send_ctrl_reliable.call_count, 2)

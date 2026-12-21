@@ -59,7 +59,11 @@ def build_settings(win, initial, status, submit) -> None:
     pad = tk.Frame(canvas, bg=BG, padx=18, pady=14)
     content = canvas.create_window(0, 0, anchor="nw", window=pad)
 
-    tk.Label(pad, text="画质与快捷控制", bg=BG, fg=ACCENT, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(0, 10))
+    title = tk.Frame(pad, bg=BG)
+    title.pack(fill="x", pady=(0, 10))
+    tk.Label(title, text="画质与快捷控制", bg=BG, fg=ACCENT, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+    quality_hint = tk.Label(title, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
+    quality_hint.pack(side="right")
 
     vc = initial["video"]
     state = {}
@@ -218,6 +222,7 @@ def build_settings(win, initial, status, submit) -> None:
         _sync_relay()
         _sync_hdr()
         latency.configure(text=state["latency"])
+        quality_hint.configure(text=state.get("quality_hint", ""))
         _sync_frames()
         if state.get("office_available"):
             rate = state.get("office_rate")

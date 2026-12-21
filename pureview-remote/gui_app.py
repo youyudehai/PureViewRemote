@@ -917,25 +917,14 @@ class PureViewGUI:
         sizing, launch = self._columns(pad)
         choices = Surface(sizing, fill=INPUT_BG, radius=9, edge=None)
         choices.pack(fill="x")
-        choices.columnconfigure((0, 1), weight=1, uniform="size")
+        choices.columnconfigure((0, 1, 2), weight=1, uniform="size")
         self._resolution_buttons = {}
-
-        def select_size(mode, *, notify=True):
-            self.resolution_mode = mode
-            for key, option in self._resolution_buttons.items():
-                selected = key == mode
-                option.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
-            if notify and self.client_tunnel is not None:
-                self.lbl_client_status.configure(
-                    text="所选分辨率下次连接生效，当前连接请在远程窗口按 F8 调整。",
-                    fg=themed(self.root, ACCENT),
-                )
-
-        for i, (key, label) in enumerate((("remote", "被控端原画"), ("controller", "适配控制端"))):
-            option = self._action(choices, label, lambda mode=key: select_size(mode), pixels=38, padx=4)
+        sizes = (("last", "上次设置"), ("remote", "被控端原画"), ("controller", "适配控制端"))
+        for i, (key, label) in enumerate(sizes):
+            option = self._action(choices, label, lambda mode=key: self._select_resolution(mode), pixels=38, padx=4)
             option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._resolution_buttons[key] = option
-        select_size("remote", notify=False)
+        self._select_resolution("last", notify=False)
 
         self.btn_connect = self._action(
             launch,
@@ -964,6 +953,20 @@ class PureViewGUI:
                 self.lbl_client_status.configure(wraplength=event.width)
 
         launch.bind("<Configure>", fit_status)
+
+    def _select_resolution(self, mode, *, notify=True):
+        # A fresh click, even on the same option, is for the next launch.
+        self._resolution_submitted = False
+        self._resolution_override = mode != "last"
+        self.resolution_mode = mode if self._resolution_override else "remote"
+        for key, option in self._resolution_buttons.items():
+            selected = key == mode
+            option.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
+        if notify and self.client_tunnel is not None:
+            self.lbl_client_status.configure(
+                text="所选分辨率下次连接生效，当前连接请在远程窗口按 F8 调整。",
+                fg=themed(self.root, ACCENT),
+            )
 
     def _connection_view(self, active, *, account=False):
         # Keep the cancellation button in its usual position. An in-progress
@@ -1711,12 +1714,14 @@ class PureViewGUI:
             self._pending_history = None
             extra = dict(account_seed=account.seed, account_mesh=account.mesh)
             self.var_target_id.set(format_device_id(did))
+        self._resolution_submitted = getattr(self, "_resolution_override", False)
         client = EasyTierClientTunnel(
             **extra,
             device_id=did,
             auth_code=code,
             password_mode=use_password,
             resolution_mode=getattr(self, "resolution_mode", "remote"),
+            resolution_override=self._resolution_submitted,
             peers=self.config.easytier.active_peers,
             dual_stack=self.config.easytier.dual_stack,
             remote_ip="10.126.126.1" if account else self.config.easytier.target_ip,
@@ -1759,6 +1764,10 @@ class PureViewGUI:
                 return
             self.lbl_client_status.configure(text=msg, fg=themed(self.root, colors.get(state, MUTED)))
             if state == "authenticated":
+                # Failed attempts retain the choice. Never consume a later
+                # selection made while this viewer was waiting for approval.
+                if self._resolution_submitted:
+                    self._select_resolution("last", notify=False)
                 self.btn_connect.style(text="断开连接", fill=DANGER, hover="#e05868", symbol="stop")
                 pending, self._pending_history = self._pending_history, None
                 if pending:

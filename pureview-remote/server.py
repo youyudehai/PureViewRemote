@@ -63,6 +63,8 @@ _AUTH_MAX_IPS = 1024
 # from a phone's saved preference when a stream starts.
 _MOBILE_PRESET_FIELDS = ("codec", "chroma", "width", "height", "fps", "bitrate_mbps",
                          "draw_mouse", "gop_seconds", "auto_bitrate")
+_RESTORE_FIELDS = {"codec", "chroma", "width", "height", "fps", "bitrate_mbps",
+                   "draw_mouse", "preset", "monitor_index"}
 
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -522,11 +524,41 @@ class PureViewServer:
                 self._abr_last_change = 0.0
                 await self.audio.stop()
 
+    def _restore_patch(self, updates: dict, client: UdpClient, seq: int) -> dict | None:
+        """Check a startup preference under the pipeline lock, after any queued F8 edits."""
+        generation = updates.get("restore_gen")
+        if (type(generation) is not int or generation != self.udp._stream_gen
+                or not self.video.is_running or self.video.init_info is None
+                or self.clients or self.udp.client_count != 1 or client.grant is None
+                or client.monitor_count is None or seq != client.last_video_id
+                or updates.get("persist") is not False):
+            return None
+        patch = {k: v for k, v in updates.items() if k not in ("type", "persist", "restore_gen")}
+        current = self.video.config
+        if (not patch or not patch.keys() <= _RESTORE_FIELDS
+                or any(type(v) is not type(getattr(current, k)) for k, v in patch.items())
+                or ("monitor_index" in patch and not 0 <= patch["monitor_index"] < client.monitor_count)
+                or ("width" in patch) != ("height" in patch)):
+            return None
+        if "width" in patch:
+            w, h = patch["width"], patch["height"]
+            if (w or h) and (w < 320 or h < 240):
+                return None
+        proposed = replace(current, **patch)
+        # Reject out-of-range, odd or incompatible values as a unit. Avoid
+        # restarting for an unchanged or partially sanitized preference.
+        if proposed == current or replace(proposed).sanitize() != proposed:
+            return None
+        return patch
+
     async def apply_video_settings(self, updates: dict, *, persist: bool = True,
                                    mobile_auto: ClientSession | None = None,
                                    mobile_preset: ClientSession | None = None,
-                                   udp_client: UdpClient | None = None) -> VideoConfig:
+                                   udp_client: UdpClient | None = None,
+                                   restore_id: int | None = None) -> VideoConfig:
         """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
+        if "restore_gen" in updates and (udp_client is None or restore_id is None):
+            return self.video.config
         # Only collapse adjacent, still queued native rate edits. Unlike a
         # timer this introduces no delay, never interrupts a driver transaction
         # and preserves ordering around other fields, profiles and viewers.
@@ -547,6 +579,14 @@ class PureViewServer:
                 if (self.udp.clients.get(udp_client.addr) is not udp_client
                         or udp_client.grant and self._account_revoked(udp_client.grant)):
                     return self.video.config
+                if restore_id is not None:
+                    patch = self._restore_patch(updates, udp_client, restore_id)
+                    if patch is None:
+                        return self.video.config
+                    updates = patch
+                    persist = False
+                    if "bitrate_mbps" in patch:
+                        udp_client.last_rate_id = restore_id
                 # Native viewers handle congestion separately from browser ABR.
                 if "hdr_mode" not in updates and persist:
                     updates = dict(updates, auto_bitrate=False)

@@ -182,6 +182,7 @@ class EasyTierClientTunnel:
         dual_stack: bool = True,
         resolution_mode: str = "remote",
         *,
+        resolution_override: bool = False,
         account_seed: str | None = None,
         account_mesh: str | None = None,
     ) -> None:
@@ -199,6 +200,7 @@ class EasyTierClientTunnel:
         self.password_mode = password_mode
         self.dual_stack = dual_stack
         self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
+        self.resolution_override = resolution_override and resolution_mode in RESOLUTION_MODES
         self.auth_code = str(auth_code or "") if password_mode else str(auth_code or "").strip()
         self.peers = list(peers) if peers else list(DEFAULT_EASYTIER_PEERS)
         self._active_nodes: list[str] = []
@@ -335,6 +337,8 @@ class EasyTierClientTunnel:
             "--label", label,
             "--resolution-mode", self.resolution_mode,
         ]
+        if self.resolution_override:
+            base_args.append("--resolution-override")
         if self._channel and self._channel.name:
             base_args += ["--route-channel", self._channel.name]
             if self._relays:

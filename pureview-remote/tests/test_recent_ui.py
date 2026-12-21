@@ -102,6 +102,7 @@ class RecentDeviceTests(unittest.TestCase):
         self.seed()
         self.row_action()
         self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "remote")
+        self.assertFalse(self.tunnel.call_args.kwargs["resolution_override"])
         g._resolution_buttons["controller"].invoke()
         self.assertIn("F8", g.lbl_client_status["text"])
         self.tunnel.assert_called_once()
@@ -109,6 +110,7 @@ class RecentDeviceTests(unittest.TestCase):
         self.status("stopped")
         self.row_action()
         self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "controller")
+        self.assertTrue(self.tunnel.call_args.kwargs["resolution_override"])
         self.status("stopped")
         g.var_target_id.set("192.0.2.1")
         g._methods["code"].invoke()
@@ -116,7 +118,40 @@ class RecentDeviceTests(unittest.TestCase):
         g._resolution_buttons["remote"].invoke()
         g.btn_connect.invoke()
         self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "remote")
+        self.assertTrue(self.tunnel.call_args.kwargs["resolution_override"])
         self.assertEqual(self.tunnel.call_args.kwargs["device_id"], "192.0.2.1")
+
+    def test_retry_preserves_resolution_until_success_then_uses_device_preference(self):
+        g = self.gui
+        self.seed()
+        g._resolution_buttons["controller"].invoke()
+        self.row_action()
+        self.status("error")
+        self.row_action()
+        self.assertTrue(self.tunnel.call_args.kwargs["resolution_override"])
+        self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "controller")
+        self.status("authenticated")
+        self.status("stopped")
+        self.row_action()
+        self.assertFalse(self.tunnel.call_args.kwargs["resolution_override"])
+        self.status("stopped")
+        g._resolution_buttons["remote"].invoke()
+        g._resolution_buttons["last"].invoke()
+        self.row_action()
+        self.assertFalse(self.tunnel.call_args.kwargs["resolution_override"])
+
+    def test_same_choice_during_login_is_reserved_for_next_connection(self):
+        g = self.gui
+        self.seed()
+        g._resolution_buttons["remote"].invoke()
+        self.row_action()
+        self.status("connected")
+        g._resolution_buttons["remote"].invoke()
+        self.status("authenticated")
+        self.status("stopped")
+        self.row_action()
+        self.assertTrue(self.tunnel.call_args.kwargs["resolution_override"])
+        self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "remote")
 
     def test_password_recorded_once_after_authentication_and_reconnected_in_one_click(self):
         g = self.gui
