@@ -294,6 +294,7 @@ class PureViewUdpServer:
         self._denied_until: dict[tuple[str, int], float] = {}
 
         self._stream_gen: int = 0
+        self._video_revision = 0
         self._frame_id: int = 0
         self._codec_id: int = CODEC_H264
         self._nal_len_size: int = 4
@@ -417,11 +418,16 @@ class PureViewUdpServer:
         self._repair_cache.clear()
 
     def notify_video_settings(self, update: dict) -> None:
-        self._broadcast_json(S_CTRL_JSON, update)
+        # A hot bitrate edit does not start a new stream. Order these
+        # notifications against metadata replies as well as one another.
+        self._video_revision += 1
+        self._broadcast_json(S_CTRL_JSON, dict(update, stream_gen=self._stream_gen,
+                                               video_revision=self._video_revision))
 
     def on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
         self.clear_video_queue()
         self._stream_gen = (self._stream_gen + 1) & 0xFF
+        self._video_revision += 1
         self._codec_id = codec_name_to_id(info.codec)
         if self._codec_id == CODEC_H264:
             self._annexb_headers, self._nal_len_size = avcc_to_annexb_headers(info.description)
@@ -439,6 +445,7 @@ class PureViewUdpServer:
             "codec": info.codec,
             "codec_id": self._codec_id,
             "stream_gen": self._stream_gen,
+            "video_revision": self._video_revision,
             "direct_quality": True,
             "quality_restore": True,
             "width": info.width,

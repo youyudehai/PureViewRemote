@@ -90,10 +90,67 @@ class DirectQualityTests(unittest.TestCase):
         for _ in range(45):
             self.step(load=.9, stalled=True)
         self.assertEqual(min(self.sent), 10)
-        for _ in range(100):
+        for _ in range(35):
             self.step(load=.8)
         self.assertGreater(self.q.target, 10)
         self.assertLess(self.q.target, 30)
+        for _ in range(65):
+            self.step(load=.8, smooth=False)
+        self.assertEqual(self.q.target, 30)
+
+    def test_independent_delay_or_fec_bursts_keep_base_and_do_not_pump(self):
+        for kind in ("delay", "fec", "nack"):
+            with self.subTest(kind=kind):
+                self.q = DirectQuality(30, self.now, self.drops, self.fec, office=True)
+                self.sent.clear()
+                for i in range(1, 45):
+                    spike = i in (4, 9, 14)
+                    if spike and kind == "fec":
+                        self.fec += 3
+                    if spike and kind == "nack":
+                        self.q.repair(i * 2)
+                        self.q.repair(i * 2 + 1)
+                    self.step(load=.9 if i <= 16 else .01, wheel=i <= 16,
+                              rtt=28 if spike and kind == "delay" else 10)
+                self.assertEqual(self.sent, [36, 30])
+
+    def test_only_distinct_pongs_confirm_persistent_queue_at_base(self):
+        for _ in range(4):
+            self.step()
+        self.step(rtt=29, load=.9)
+        self.step(rtt=None, load=.9)
+        self.assertFalse(self.sent)
+        self.step(rtt=32, load=.9)
+        self.assertLess(self.q.target, 30)
+        for _ in range(15):
+            self.step(rtt=55, load=.9)
+        self.assertEqual(self.q.target, 10)
+
+    def test_office_wheel_needs_delta_traffic_and_extra_headroom(self):
+        self.q = DirectQuality(30, self.now, 0, 0, office=True)
+        self.assertEqual(self.q.ping_interval(self.now, 0), .35)
+        for _ in range(6):
+            self.step(wheel=True, load=.01)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.q.ping_interval(self.now, self.now), .075)
+        for _ in range(5):
+            self.step(wheel=True, load=.28)
+        self.assertEqual(self.q.target, 42)
+        for _ in range(5):
+            self.step(load=.01)
+        self.assertEqual(self.q.target, 42)
+        for _ in range(3):
+            self.step(load=.01)
+        self.assertEqual(self.q.target, 30)
+
+    def test_office_probes_sustained_motion_faster_but_only_on_healthy_link(self):
+        for smooth, expected in ((True, 50), (False, 30)):
+            self.q = DirectQuality(30, self.now, 0, 0, office=True)
+            for _ in range(6):
+                self.step()
+            for _ in range(7):
+                self.step(load=.9, wheel=True, smooth=smooth)
+            self.assertEqual(self.q.target, expected)
 
     def test_scheduling_pause_discards_old_feedback_until_a_new_pong(self):
         self.step(load=.9)
@@ -112,7 +169,7 @@ class DirectQualityTests(unittest.TestCase):
         self.assertTrue(self.q.watching(self.now, 0))
         self.now += .08
         self.q.pong(self.now, 26, self.q.target)
-        self.assertLess(self.q.sample(self.now, wheel=0, smooth=True, stalled=False, drops=0, repaired=0), 30)
+        self.assertEqual(self.q.sample(self.now, wheel=0, smooth=True, stalled=False, drops=0, repaired=0), 30)
         self.assertFalse(self.q.watching(self.now + 2, 0))
 
 
@@ -136,6 +193,37 @@ class DirectViewerTests(unittest.TestCase):
         self.now += .18
         self.clock.return_value = self.v._last_video_present = self.now + 500.
         self.v._check_direct_quality(self.now)
+
+    def test_native_office_uses_text_feedback_but_manual_choices_stay_fixed(self):
+        v = self.v
+        self.assertFalse(v._direct.office)
+        self.assertFalse(v._settings_status()["office_active"])
+        v.video_config.update(viewer.quality.OFFICE)
+        self.tick()
+        self.assertTrue(v._direct.office)
+        self.assertTrue(v._settings_status()["office_active"])
+        v._fixed_quality = True
+        self.tick()
+        self.assertFalse(v._settings_status()["office_active"])
+        self.assertIsNone(v._direct)
+        v.sock.sendto.assert_not_called()
+
+    def test_local_present_pause_with_fresh_decodes_is_not_a_network_stall(self):
+        v = self.v
+        for _ in range(10):
+            self.now += .18
+            self.clock.return_value = self.now + 500.
+            v._last_decoded_ts = self.now - .025
+            v._direct.pong(self.now, 10, 30)
+            for _ in range(10):
+                v._direct.picture(65000)
+            v._check_direct_quality(self.now)
+        v.sock.sendto.assert_not_called()
+        self.now += .35
+        self.clock.return_value = self.now + 500.
+        v._direct.pong(self.now, 10, 30)
+        v._check_direct_quality(self.now)
+        self.assertLess(v._direct.target, 30)
 
     def test_temporary_feedback_never_retries_or_changes_profile(self):
         v = self.v
@@ -206,7 +294,8 @@ class DirectViewerTests(unittest.TestCase):
         try:
             viewer_settings.build_settings(win, v._settings_initial(), v._settings_status, submit)
             button = win.nametowidget(".!canvas.!frame.office")
-            self.assertIn("30 Mbps", button.cget("text"))
+            self.assertIn("启用 4K 办公高清", button.cget("text"))
+            self.assertIn("基础 30 Mbps", button.cget("text"))
             submit.assert_not_called()
             button.invoke()
             submit.assert_called_once_with({"op": "office"})

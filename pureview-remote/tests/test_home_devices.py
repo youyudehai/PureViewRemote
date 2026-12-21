@@ -63,6 +63,28 @@ class HomeDeviceTests(unittest.TestCase):
         return next(w for w in row.winfo_children()
                     if isinstance(w, self.module.Action) and w._text == title)
 
+    def test_sync_follows_profile_and_footer_keeps_only_status_and_help(self):
+        g = self.gui
+        g.root.geometry("880x590")
+        for mode, source in (("", "设备同步"), ("shared", "密钥同步"), ("account_graph", "账号同步")):
+            self.snapshot({LOCAL: "本机", FIRST: "书房"}, mode=mode)
+            self.center._status()
+            g.root.update()
+            self.assertTrue(g.btn_sync.winfo_ismapped())
+            self.assertIn(source, g.btn_sync._text)
+            self.assertIs(g.profile.master, g.btn_sync.master)
+            self.assertGreaterEqual(g.btn_sync.winfo_y(), g.profile.winfo_y() + g.profile.winfo_height())
+            self.assertLess(g.btn_sync.winfo_rooty(), g.btn_devices.winfo_rooty())
+            self.assertGreaterEqual(g.btn_sync.winfo_width(), g.btn_sync.winfo_reqwidth())
+            self.assertEqual(g.btn_password.master.grid_size(), (2, 1))
+            self.assertTrue(g.btn_trust.winfo_ismapped())
+        with patch.object(self.center, "show") as show:
+            g.btn_sync.invoke()
+            show.assert_called_once_with()
+        children = g.lbl_log.master.winfo_children()
+        self.assertEqual(len(children), 2)
+        self.assertEqual([w._text for w in children if isinstance(w, self.module.Action)], ["关于与帮助"])
+
     def test_synced_devices_show_without_opening_dialog_or_loading_credentials(self):
         g = self.gui
         self.snapshot({LOCAL: "本机设备"})
@@ -114,7 +136,6 @@ class HomeDeviceTests(unittest.TestCase):
         self.assertEqual(g._client_title["text"], "手动连接")
         self.assertTrue(g.entry_target_pin.winfo_ismapped())
         self.assertEqual(g.var_method.get(), "password")
-        self.assertFalse(g.lbl_account_access.winfo_ismapped())
         g.var_target_pin.set("old-pin")
         row = g._recent_box.winfo_children()[0]
         row.event_generate("<Button-1>", x=4, y=4)
@@ -184,7 +205,6 @@ class HomeDeviceTests(unittest.TestCase):
             g._methods[mode].invoke()
             self.snapshot({LOCAL: "本机", FIRST: "工作站"}, mode="account_graph")
             self.assertEqual(g.var_method.get(), mode)
-            self.assertTrue(g.lbl_account_access.winfo_ismapped())
             g.var_target_id.set(FIRST)
             g.var_target_pin.set("typed")
             self.snapshot({LOCAL: "本机", FIRST: "其他名称"}, mode="account_graph")

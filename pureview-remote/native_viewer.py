@@ -305,6 +305,9 @@ class NativeRemoteViewer(ViewerPath):
         self._profile_gen = None
         self._await_profile = self._profile_path is not None
         self._profile_retry = False
+        self._metadata_supported = False
+        self._metadata_due: tuple[float, ...] = ()
+        self._video_revision = -1
         self._office_pending = False
         self._fixed_quality = False
         self._profile_write = None
@@ -1002,16 +1005,20 @@ class NativeRemoteViewer(ViewerPath):
             self._direct = None
             return
         wire = self._reassembler
-        if self._direct is None or self._direct.base != base:
-            self._direct = DirectQuality(base, now, wire.incomplete_drops, wire.fec_recoveries)
+        office = all(self.video_config.get(k) == value for k, value in quality.OFFICE.items())
+        if self._direct is None or self._direct.base != base or self._direct.office != office:
+            self._direct = DirectQuality(base, now, wire.incomplete_drops, wire.fec_recoveries, office=office)
         presented = time.perf_counter() - self._last_video_present
         # Normal periodic IDRs also set waiting_keyframe during assembly.
         # Only a reference gap with no IDR in flight indicates a broken GOP.
         missing = wire.waiting_keyframe and wire.get_keyframe_progress() is None
+        # Dragging the window can pause SDL presentation while the network
+        # and decoder remain healthy. Pause increases without cutting the rate.
+        stalled = presented > .25 and now - self._last_decoded_ts > .20
         rate = self._direct.sample(
             now, wheel=self._wheel_time, drops=wire.incomplete_drops, repaired=wire.fec_recoveries,
             smooth=min(self.render_fps, self.server_fps) >= fps * .82 and presented < .12,
-            stalled=presented > .25 or missing or self._decode_queue.needs_keyframe)
+            stalled=stalled or missing or self._decode_queue.needs_keyframe)
         if rate is not None:
             with self._ctrl_lock:
                 if self._user_manual_config:
@@ -1120,12 +1127,42 @@ class NativeRemoteViewer(ViewerPath):
         self._direct = None
         self._direct_generation = None
         self._profile_gen = None
+        if self._metadata_supported:
+            # A new generation may first appear in the video packets. Its
+            # one-shot S_VIDEO_CONFIG can be lost independently of the IDR.
+            self._hot_bitrate = False
+            self._metadata_due = (now + .30, now + 1.)
         with self._frame_lock:
             self._decode_queue.advance_locked(generation)
             self._latest_frame = None
             self._frame_dirty = False
         self._initial_key_deadline = now + 0.5
         self._reset_playback()
+
+    def _poll_metadata(self, now: float) -> None:
+        if not self._metadata_due or now < self._metadata_due[0]:
+            return
+        # An ACK only confirms receipt of the request, not delivery of its
+        # response. Use at most two distinct requests, with no control retries.
+        self._metadata_due = tuple(t for t in self._metadata_due if t > now)
+        rid = self.send_ctrl_reliable({"type": "get_video_config"})
+        with self._ctrl_lock:
+            self._pending_ctrl.pop(rid, None)
+
+    def _fresh_video_settings(self, message: dict) -> bool:
+        # A hot edit can overtake both the first frame and its metadata.
+        # Don't advance the decoder here, but reject a previous generation.
+        generation = message.get("stream_gen")
+        current = self._reassembler.stream_gen
+        if generation is not None and (type(generation) is not int or not 0 <= generation <= 255
+                                       or current is not None and ((generation - current) & 255) >= 128):
+            return False
+        revision = message.get("video_revision", -1)
+        if (type(revision) is not int or revision < self._video_revision
+                or not isinstance(message.get("video_config"), dict)):
+            return False
+        self._video_revision = revision
+        return True
 
     def _poll_keyframe(self, now: float) -> None:
         wire = self._reassembler
@@ -1195,8 +1232,10 @@ class NativeRemoteViewer(ViewerPath):
                 self._path_tick(now)
                 if self._await_profile:
                     self._startup_profile(now)
-                watching = self._direct is not None and self._direct.watching(now, self._wheel_time)
-                if (now - last_ping_send) >= (.10 if watching else .35):
+                elif self._metadata_due:
+                    self._poll_metadata(now)
+                interval = self._direct.ping_interval(now, self._wheel_time) if self._direct else .35
+                if (now - last_ping_send) >= interval:
                     ts_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                     self._send(MAGIC + bytes([C_PING]) + struct.pack(">Q", ts_us))
                     last_ping_send = now
@@ -1312,7 +1351,11 @@ class NativeRemoteViewer(ViewerPath):
                     self._accept_generation(gen, now)
                     self._direct_generation = gen if meta.get("direct_quality") is True else None
                     self._profile_gen = gen if meta.get("quality_restore") is True else None
-                    if meta.get("video_config"):
+                    self._metadata_supported = self._profile_gen is not None
+                    self._metadata_due = ()
+                    # A later hot edit can arrive before this metadata. Keep
+                    # its settings, but still learn this generation's runtime.
+                    if meta.get("video_config") and self._fresh_video_settings(meta):
                         self.video_config.update(meta["video_config"])
                         self._hdr_pending_until = 0.0
                     runtime = meta.get("runtime") or {}
@@ -1415,7 +1458,12 @@ class NativeRemoteViewer(ViewerPath):
                 try:
                     msg = json.loads(body.decode("utf-8"))
                     if msg.get("type") == "config_updated" and msg.get("video_config"):
-                        if "hot_bitrate" in msg:
+                        if not self._fresh_video_settings(msg):
+                            continue
+                        # The transient restart notification can report False
+                        # before NVENC is ready. The stream metadata supersedes
+                        # it, including for v2.6.1 hosts without revisions.
+                        if "hot_bitrate" in msg and self._profile_gen is None:
                             self._hot_bitrate = msg["hot_bitrate"] is True
                         if any(self.video_config.get(k) != value for k, value in msg["video_config"].items()):
                             self._reset_playback()
@@ -1684,6 +1732,8 @@ class NativeRemoteViewer(ViewerPath):
         return dict(summary=asdict(self._viewer_stats.summary), hot_bitrate=self._hot_bitrate,
                     quality_hint=hint,
                     office_available=self._office_available(),
+                    office_active=bool(direct and direct.office and not self._user_manual_config
+                                       and not self._fixed_quality),
                     office_rate=direct.confirmed if direct is not None and not self._user_manual_config else 0,
                     latency=self._latency_text(time.perf_counter()),
                     hdr_mode=self.video_config.get("hdr_mode"), hdr_detail=self._hdr_detail,

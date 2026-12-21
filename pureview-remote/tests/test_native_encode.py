@@ -85,6 +85,29 @@ class NativeEncodeTests(unittest.IsolatedAsyncioTestCase):
                         "--width", "3840", "--height", "2160", "--fps", "60",
                         "--mbps", "36", "--codec", codec, "--preset", "hq", "--gop", "120"])
 
+    def test_office_is_only_for_native_size_4k_hevc_hq_and_keeps_explicit_gop(self):
+        def command(cfg, w=3840, h=2160):
+            mon = MonitorInfo(0, "test", "Screen", 0, 0, w, h, 60, True)
+            return nv.command(Path("worker"), cfg, mon, (w, h), white_nits=203)
+
+        for hdr in ("off", "sdr"):
+            cfg = VideoConfig(codec="hevc", preset="hq", hdr_mode=hdr, fps=60, bitrate_mbps=30)
+            for dimensions in ((3840, 2160), (2160, 3840), (3200, 1800)):
+                args = command(cfg, *dimensions)
+                self.assertEqual(args[15:18], ["--gop", "120", "--office"])
+                self.assertEqual(args[18:], ["--hdr-white", "203000"] if hdr == "sdr" else [])
+            self.assertEqual(cfg.gop_seconds, 1)
+            self.assertEqual(command(replace(cfg, fps=30))[16], "60")
+            self.assertEqual(command(replace(cfg, gop_seconds=4))[16], "240")
+            smaller = command(cfg, 2560, 1440)
+            self.assertEqual(smaller[16], "60")
+            self.assertNotIn("--office", smaller)
+            for edits in (dict(codec="h264"), dict(preset="balanced"), dict(preset="ull"),
+                          dict(width=3840, height=2160)):
+                args = command(replace(cfg, **edits))
+                self.assertEqual(args[16], "60")
+                self.assertNotIn("--office", args)
+
     def setup_host(self, mode="off", white=187.25):
         monitor = MonitorInfo(0, "test", "Synthetic", 0, 0, 3840, 2160, 60, True)
         for attr, value in (("get_ffmpeg_exe", "unused"), ("get_nvenc_helper", Path(__file__)),

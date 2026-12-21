@@ -48,6 +48,25 @@ class RestoreHostTests(unittest.IsolatedAsyncioTestCase):
         request.update(patch)
         await self.udp._handle_ctrl_json(self.client, json.dumps(request).encode(), seq)
 
+    async def test_metadata_replay_is_current_and_does_not_restart_or_force_idr(self):
+        with (patch.object(self.udp, "_broadcast_json") as broadcast,
+              patch.object(self.udp, "_send_json") as reply,
+              patch.object(self.video, "request_idr") as idr):
+            self.udp.on_video_init(self.video.init_info, {})
+            initial = broadcast.call_args.args[1]
+            self.video.config.bitrate_mbps = 32
+            self.udp.notify_video_settings(dict(type="config_updated", video_config=dict(bitrate_mbps=32)))
+            updated = broadcast.call_args.args[1]
+            await self.udp._handle_ctrl_json(self.client, b'{"type":"get_video_config"}', 4)
+            addr, kind, meta = reply.call_args.args
+        self.assertEqual((addr, kind), (self.client.addr, S_VIDEO_CONFIG))
+        self.assertLess(initial["video_revision"], updated["video_revision"])
+        self.assertEqual(updated["video_revision"], meta["video_revision"])
+        self.assertEqual(updated["stream_gen"], meta["stream_gen"])
+        self.assertEqual(meta["video_config"]["bitrate_mbps"], 32)
+        idr.assert_not_called()
+        self.video.restart.assert_not_awaited()
+
     async def test_office_single_restart_and_no_profile_write_or_hdr_change(self):
         saved = replace(self.host.config.video)
         profile = dict(width=0, height=0, codec="hevc", preset="hq", chroma="420",

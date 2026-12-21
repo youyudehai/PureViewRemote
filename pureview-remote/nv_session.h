@@ -11,6 +11,7 @@ struct Options {
     bool hevc;
     GUID preset;
     UINT hdrWhiteMilliNits = 0; // 0 selects unmodified BGRA desktop capture.
+    bool office = false;
 };
 
 inline void setBitrate(NV_ENC_CONFIG& cfg, UINT mbps, UINT fps) {
@@ -33,6 +34,11 @@ inline void configure(NV_ENC_CONFIG& cfg, const Options& opts) {
     rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
     rc.enableLookahead = rc.enableExtLookahead = rc.lookaheadDepth = 0;
     rc.zeroReorderDelay = 1;
+    if (opts.office) {
+        // Avoid shifting bits from high-frequency glyphs into flat page
+        // backgrounds. Override driver preset defaults even on fallback.
+        rc.enableAQ = rc.aqStrength = rc.enableTemporalAQ = 0;
+    }
     setBitrate(cfg, opts.mbps, opts.fps);
 
     NV_ENC_CONFIG_H264_VUI_PARAMETERS vui{};
@@ -103,11 +109,13 @@ inline void initializeEncoder(const NV_ENCODE_API_FUNCTION_LIST& api, void* devi
             enhance = api.nvEncGetEncodeCaps(session, init.encodeGUID, &cap, &modes) == NV_ENC_SUCCESS
                       && (modes & NV_ENC_PARAMS_RC_CBR) != 0;
             if (enhance) {
-                // Both passes work on the current frame. Keep spatial AQ mild
-                // so dense text retains bits alongside flat page backgrounds.
+                // Both passes work on the current frame. Other P5 streams
+                // keep the existing mild spatial AQ.
                 auto& rc = cfg.rcParams;
-                rc.enableAQ = 1;
-                rc.aqStrength = 4;
+                if (!opts.office) {
+                    rc.enableAQ = 1;
+                    rc.aqStrength = 4;
+                }
                 rc.enableTemporalAQ = 0;
                 rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
             }

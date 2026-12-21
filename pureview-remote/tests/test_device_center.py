@@ -53,7 +53,16 @@ class DeviceCenterTests(unittest.TestCase):
         gui.root.update()
         self.center = gui._devices()
         self.center.service.local = LocalProfile(self.folder / "state" / "onedrive.bin")
-        self.addCleanup(self.center.stop)
+        self.addCleanup(self.stop_center)
+
+    def stop_center(self):
+        # The last offline marker may still be open when TemporaryDirectory
+        # cleans up on Windows. Wait here only, never in the real Tk loop.
+        self.center.stop()
+        worker = self.center._presence._worker
+        if worker is not None:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
 
     def tearDown(self):
         self.gui.root.report_callback_exception.assert_not_called()
@@ -372,9 +381,16 @@ class DeviceCenterTests(unittest.TestCase):
         g = self.gui
         g._fit_hardware(("Long hardware label" * 15, "1920×1080"))
         self.assertEqual(g.lbl_hw["text"], "1920×1080")
-        with patch("device_center.webbrowser.open") as external:
+        g.tray.available = False
+        with patch("device_center.webbrowser.open") as external, patch.object(g, "_quit") as quit_app:
             self.center.about()
             g.root.update()
+            box = next(w for w in g.root.winfo_children() if isinstance(w, self.module.tk.Toplevel))
+            body = box.winfo_children()[0].winfo_children()[0]
+            exit_button = next(w for w in body.winfo_children() if getattr(w, "_text", "") == "退出程序")
+            self.assertTrue(exit_button.winfo_ismapped())
+            exit_button.invoke()
+            quit_app.assert_called_once_with()
             external.assert_not_called()
 
     def test_destroy_releases_images_and_fonts_even_when_old_controls_are_retained(self):
@@ -661,15 +677,13 @@ class DeviceCenterTests(unittest.TestCase):
             monitor.assert_called_with(dc.service)
             self.assertEqual(g.var_method.get(), "code")
             self.assertTrue(g.entry_target_pin.winfo_ismapped())
-            self.assertTrue(g.lbl_account_access.winfo_ismapped())
-            for text in ("同一微软账号", "直接控制本机", "暂停服务", "退出账号"):
-                self.assertIn(text, g.lbl_account_access["text"])
-            dc.show()
+            self.assertIn("账号同步", g.btn_sync._text)
+            g.btn_sync.invoke()
             self.assert_account_notice()
             next(b for b in dc.controls if b._text == "退出账号").invoke()
             monitor.assert_called_with()
             self.drain()
-            self.assertFalse(g.lbl_account_access.winfo_ismapped())
+            self.assertIn("未启用", g.btn_sync._text)
             self.assertEqual(g.var_method.get(), "code")
 
     def test_host_status_updates_monitor_without_resuming_after_unlink_or_exit(self):

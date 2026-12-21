@@ -26,7 +26,7 @@ Options parse(int argc, const wchar_t* const* argv) {
     // The helper is never passed an arbitrary path, command, node or credential.
     constexpr std::wstring_view keys[] = {L"--device", L"--width", L"--height", L"--fps",
                                           L"--mbps", L"--codec", L"--preset", L"--gop"};
-    if (argc != 17 && argc != 19) throw std::runtime_error("Invalid argument count");
+    if (argc < 17 || argc > 20) throw std::runtime_error("Invalid argument count");
     for (int i = 0; i < 8; ++i) {
         if (keys[i] != argv[1 + 2*i]) throw std::runtime_error("Invalid argument");
     }
@@ -49,9 +49,16 @@ Options parse(int argc, const wchar_t* const* argv) {
     else if (preset == L"hq") result.preset = NV_ENC_PRESET_P5_GUID;
     else throw std::runtime_error("Invalid preset");
     result.gop = number<wchar_t>(argv[16], result.fps, 10 * result.fps);
-    if (argc == 19) {
-        if (std::wstring_view(argv[17]) != L"--hdr-white") throw std::runtime_error("Invalid HDR option");
-        result.hdrWhiteMilliNits = number<wchar_t>(argv[18], 40000, 10000000);
+    int next = 17;
+    if (argc == 18 || argc == 20) {
+        if (std::wstring_view(argv[next++]) != L"--office" || !result.hevc || preset != L"hq" ||
+            result.width * result.height < 3200u * 1800u)
+            throw std::runtime_error("Invalid office profile");
+        result.office = true;
+    }
+    if (next < argc) {
+        if (std::wstring_view(argv[next]) != L"--hdr-white") throw std::runtime_error("Invalid HDR option");
+        result.hdrWhiteMilliNits = number<wchar_t>(argv[next + 1], 40000, 10000000);
     }
     return result;
 }
@@ -238,13 +245,13 @@ void testShader() {
 void testOptions() {
     const wchar_t* args[]{L"nv_encode", L"--device", L"\\\\.\\DISPLAY1", L"--width", L"3840",
                           L"--height", L"2160", L"--fps", L"60", L"--mbps", L"15", L"--codec",
-                          L"hevc", L"--preset", L"ull", L"--gop", L"60", L"--hdr-white", L"203375"};
+                          L"hevc", L"--preset", L"ull", L"--gop", L"60", L"--hdr-white", L"203375", L""};
     if (parse(17, args).hdrWhiteMilliNits || parse(19, args).hdrWhiteMilliNits != 203375)
         throw std::runtime_error("Unexpected HDR mode or white level");
     auto reject = [&](int argc) {
         try { parse(argc, args); }
         catch (const std::runtime_error&) { return; }
-        throw std::runtime_error("Invalid HDR option accepted");
+        throw std::runtime_error("Invalid NVENC option accepted");
     };
     reject(18);
     reject(20);
@@ -258,6 +265,22 @@ void testOptions() {
     }
     args[17] = L"--other";
     reject(19);
+    args[17] = L"--office";
+    args[18] = L"--hdr-white";
+    args[19] = L"203375";
+    reject(18); // ULL
+    args[14] = L"hq";
+    args[16] = L"120";
+    reject(19); // truncated HDR option
+    const auto sdr = parse(18, args), hdr = parse(20, args);
+    if (!sdr.office || !hdr.office || sdr.hdrWhiteMilliNits || hdr.hdrWhiteMilliNits != 203375 ||
+        sdr.gop != 120 || hdr.gop != 120 || parse(17, args).office)
+        throw std::runtime_error("Unexpected office profile");
+    args[12] = L"h264";
+    reject(20);
+    args[12] = L"hevc";
+    args[4] = L"1920";
+    reject(18);
 }
 
 // Exercise the actual initialization/reconfiguration code with a local driver
@@ -266,6 +289,7 @@ void testQuality() {
     struct Probe {
         int modes;
         bool reject;
+        bool office;
         int opened = 0, closed = 0, enhanced = 0, rates = 0;
     };
     NV_ENCODE_API_FUNCTION_LIST api{};
@@ -289,15 +313,19 @@ void testQuality() {
         else return NV_ENC_ERR_INVALID_PARAM;
         return NV_ENC_SUCCESS;
     };
-    api.nvEncGetEncodePresetConfigEx = [](void*, GUID, GUID, NV_ENC_TUNING_INFO, NV_ENC_PRESET_CONFIG* preset) {
+    api.nvEncGetEncodePresetConfigEx = [](void* session, GUID, GUID, NV_ENC_TUNING_INFO, NV_ENC_PRESET_CONFIG* preset) {
         preset->presetCfg.frameIntervalP = 4;
         preset->presetCfg.rcParams.enableLookahead = 1;
         preset->presetCfg.rcParams.lookaheadDepth = 16;
+        if (static_cast<Probe*>(session)->office) {
+            preset->presetCfg.rcParams.enableAQ = preset->presetCfg.rcParams.enableTemporalAQ = 1;
+            preset->presetCfg.rcParams.aqStrength = 8;
+        }
         return NV_ENC_SUCCESS;
     };
     api.nvEncInitializeEncoder = [](void* session, NV_ENC_INITIALIZE_PARAMS* init) {
         auto& p = *static_cast<Probe*>(session);
-        if (init->encodeConfig->rcParams.enableAQ) {
+        if (init->encodeConfig->rcParams.multiPass == NV_ENC_TWO_PASS_QUARTER_RESOLUTION) {
             ++p.enhanced;
             if (p.reject) {
                 init->frameRateNum = 0; // Failed state must not leak into the retry.
@@ -311,9 +339,9 @@ void testQuality() {
         return ++static_cast<Probe*>(session)->rates == 1 ? NV_ENC_ERR_UNSUPPORTED_PARAM : NV_ENC_SUCCESS;
     };
     for (bool hevc : {false, true}) {
-        auto checkPreset = [&](GUID preset, int modes, bool reject, bool enhanced) {
-            Probe p{modes, reject};
-            Options opts{L"", 3840, 2160, 60, 10, 60, hevc, preset};
+        auto checkPreset = [&](GUID preset, int modes, bool reject, bool enhanced, bool office = false) {
+            Probe p{modes, reject, office};
+            Options opts{L"", 3840, 2160, 60, 10, office ? 120u : 60u, hevc, preset, 0, office};
             NV_ENC_INITIALIZE_PARAMS init{};
             init.encodeGUID = hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
             init.presetGUID = opts.preset;
@@ -329,11 +357,14 @@ void testQuality() {
                 rc.vbvBufferSize != 333333 || !reconfigureRate(api, session, init, cfg, 10) || p.rates != 1 ||
                 !reconfigureRate(api, session, init, cfg, 12) || rc.averageBitRate != 12000000)
                 throw std::runtime_error("NVENC rate change did not preserve the last accepted rate");
+            const bool spatial = enhanced && !office;
+            const UINT idrPeriod = hevc ? cfg.encodeCodecConfig.hevcConfig.idrPeriod
+                                        : cfg.encodeCodecConfig.h264Config.idrPeriod;
             if (rc.maxBitRate != rc.averageBitRate || rc.rateControlMode != NV_ENC_PARAMS_RC_CBR ||
                 rc.vbvBufferSize != 400000 || rc.vbvInitialDelay != rc.vbvBufferSize ||
-                cfg.frameIntervalP != 1 || cfg.gopLength != 60 || !rc.zeroReorderDelay ||
+                cfg.frameIntervalP != 1 || cfg.gopLength != opts.gop || idrPeriod != opts.gop || !rc.zeroReorderDelay ||
                 rc.enableLookahead || rc.enableExtLookahead || rc.lookaheadDepth || rc.enableTemporalAQ ||
-                bool(rc.enableAQ) != enhanced || rc.aqStrength != (enhanced ? 4u : 0u) ||
+                bool(rc.enableAQ) != spatial || rc.aqStrength != (spatial ? 4u : 0u) ||
                 rc.multiPass != (enhanced ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED))
                 throw std::runtime_error("Incorrect low-latency NVENC quality profile");
         };
@@ -344,6 +375,11 @@ void testQuality() {
         checkPreset(NV_ENC_PRESET_P5_GUID, NV_ENC_PARAMS_RC_VBR, false, false);
         checkPreset(NV_ENC_PRESET_P5_GUID, -1, false, false);
         checkPreset(NV_ENC_PRESET_P5_GUID, modes, true, false);
+        if (hevc) {
+            checkPreset(NV_ENC_PRESET_P5_GUID, modes, false, true, true);
+            checkPreset(NV_ENC_PRESET_P5_GUID, modes, true, false, true);
+            checkPreset(NV_ENC_PRESET_P5_GUID, -1, false, false, true);
+        }
     }
 }
 

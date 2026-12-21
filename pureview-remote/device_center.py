@@ -939,13 +939,15 @@ class DeviceCenter:
         if self.app._hardware:
             self.caption(body, self.app._hardware[0], fg=BLUE, wraplength=p(400), justify="left").pack(
                 anchor="w", pady=(p(11), 0))
+        close_action = "收至托盘" if self.app.tray.available else "最小化"
         for line in ("远程窗口按 F8 调整画质、HDR 和连接线路。",
-                     "主窗口点 × 可收至托盘。关闭远程画面会结束当前连接。",
+                     f"主窗口点 × 可{close_action}。关闭远程画面会结束当前连接。",
                      "同一微软账号可直接连接，也可使用连接密码或授权码。"):
             self.caption(body, line).pack(anchor="w", pady=(p(11), 0))
         tk.Frame(body, height=1, bg=LINE).pack(fill="x", pady=p(18))
         self.action(body, "同步指南", lambda: webbrowser.open(_HELP), symbol="cloud").pack(side="left")
         self.action(body, "查看新版", lambda: webbrowser.open(_RELEASES), symbol="arrow").pack(side="left", padx=p(9))
         self.action(body, "关闭", box.destroy, fill=CARD, fg=BLUE).pack(side="right")
+        self.action(body, "退出程序", self.app._quit, fill=CARD, fg=SECONDARY).pack(side="right", padx=p(6))
         box.bind("<Escape>", lambda _: box.destroy())
         apply_theme(box, self.app._theme)

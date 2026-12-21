@@ -226,8 +226,11 @@ def build_settings(win, initial, status, submit) -> None:
         _sync_frames()
         if state.get("office_available"):
             rate = state.get("office_rate")
-            hint = f"当前目标 {rate} Mbps" if rate else "动态码率"
-            office.configure(text=f"4K 办公高清   ·   HEVC 60 帧   ·   {hint}")
+            if state.get("office_active") and rate:
+                label = f"✓ 4K 办公高清   ·   HEVC 60 帧   ·   当前目标 {rate} Mbps"
+            else:
+                label = "启用 4K 办公高清   ·   HEVC 60 帧   ·   基础 30 Mbps"
+            office.configure(text=label)
             if not office.winfo_manager():
                 office.pack(after=frame_panel, fill="x", pady=(0, 8))
         elif office.winfo_manager():

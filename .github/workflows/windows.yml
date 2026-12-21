@@ -590,6 +590,20 @@ jobs:
           [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.6.1/pureview-remote/README.md#验证下载来源) · EXE 目前没有 Windows 发布者签名，系统仍可能提示「未知发布者」。
           NOTES
           fi
+          if [[ "$TAG" == "v2.6.2" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 4K 办公高清与 Windows 首页
+
+          - 两台 Windows 电脑都从系统托盘退出旧版，替换 EXE 后启动。保留「上次设置」，安卓仍使用 [v2.5.3 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk)。
+          - 直连时更快响应滚动，减少单次轻微 RTT 波动和已修复丢包导致的持续低画质。线路稳定时最高 50 Mbps。真实丢帧或持续拥堵仍会降码率。
+          - 原生 NVENC 的 4K HEVC 高清原画档调整文字编码，减少整屏关键帧造成的画质起伏。发生参考帧丢失时仍可按需请求关键帧。未增加视频缓冲。画质和延迟取决于硬件及网络。
+          - 切换 HDR 或画质后可自动补取缺失的编码信息。F8 显示「✓ 4K 办公高清」和当前目标时，该档正在运行。
+          - 点击左上角头像下方的同步状态管理账号与设备。主窗口精简访问权限区和右下角，点 × 仍收至托盘，退出入口在托盘和「关于与帮助」。
+
+          [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.6.2/pureview-remote/README.md#验证下载来源) · EXE 目前没有 Windows 发布者签名，系统仍可能提示「未知发布者」。
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

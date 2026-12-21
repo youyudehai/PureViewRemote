@@ -388,7 +388,7 @@ class PureViewGUI:
         self.root = tk.Tk()
         self.root.title(f"{PRODUCT_NAME} v{VERSION}")
         self.root.configure(bg=BG)
-        # Leave space for the tray/exit row and the access controls on scaled displays.
+        # Leave space for status and access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
         width = min(int(1090 * scale), self.root.winfo_screenwidth() - 40)
         height = min(int(710 * scale), self.root.winfo_screenheight() - 84)
@@ -420,8 +420,7 @@ class PureViewGUI:
             or bool(self.config.trusted_devices) or bool(self._devices().monitor.epoch),
             on_unavailable=self._tray_unavailable,
         )
-        if not self.tray.start():
-            self.lbl_tray.configure(text="托盘不可用，点 × 最小化")
+        self.tray.start()
 
         # Auto-start host & detect hardware asynchronously
         threading.Thread(target=self._probe_hardware_bg, daemon=True).start()
@@ -591,12 +590,6 @@ class PureViewGUI:
 
         footer = tk.Frame(self.root, bg=BG)
         footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
-        self._action(footer, "退出程序", self._quit, fill=BG, fg=MUTED, pixels=28).pack(side="right")
-        self.lbl_tray = self._caption(footer, "主窗口 × 收至托盘")
-        self.lbl_tray.pack(side="right", padx=p(12))
-        self.btn_sync = self._action(footer, "设备同步  ·  未启用", lambda: self._devices().show(),
-                                     fill=BG, fg=MUTED, pixels=28, padx=6)
-        self.btn_sync.pack(side="left", padx=(0, p(12)))
         self._action(footer, "关于与帮助", lambda: self._devices().about(), fill=BG, fg=MUTED,
                      pixels=28, padx=6).pack(side="right")
         self.lbl_log = self._caption(footer, "就绪", anchor="w", width=1)
@@ -774,12 +767,6 @@ class PureViewGUI:
         self.btn_password.grid(row=0, column=0, padx=(0, p(4)), sticky="ew")
         self.btn_trust = self._action(access, "长期授权", self._show_trust_list, pixels=34)
         self.btn_trust.grid(row=0, column=1, padx=(p(4), 0), sticky="ew")
-        self.lbl_account_access = self._caption(
-            access, "同一微软账号的其他设备可直接控制本机。\n暂停服务或在「我的设备」退出账号即可停止。",
-            size=8, fg=ACCENT, anchor="w", justify="left", wraplength=p(242),
-        )
-        self.lbl_account_access.grid(row=1, column=0, columnspan=2, pady=(p(8), 0), sticky="ew")
-        self.lbl_account_access.grid_remove()
         self._sync_access()
         tk.Frame(settings, bg=BORDER, height=1).pack(fill="x")
         quality = tk.Frame(settings, bg=CARD)
@@ -1003,7 +990,10 @@ class PureViewGUI:
         pad.pack(fill="both", expand=True, padx=p(13), pady=p(13))
         self.profile = build_profile(self, pad)
         self.profile.pack(fill="x")
-        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x", pady=(p(10), p(12)))
+        self.btn_sync = self._action(pad, "设备同步  ·  未启用", lambda: self._devices().show(),
+                                     symbol="cloud", fg=MUTED, pixels=31, padx=6)
+        self.btn_sync.pack(fill="x", pady=(p(2), 0))
+        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x", pady=(p(13), p(9)))
         heading = tk.Frame(pad, bg=CARD)
         heading.pack(fill="x", pady=(0, p(9)))
         self.btn_devices = self._action(heading, "我的设备", lambda: self._devices().show(),
@@ -1492,10 +1482,6 @@ class PureViewGUI:
         center = getattr(self, "_device_center", None)
         names = center.state.items if center else {}
         signed_in = bool(center and center.state.mode == "account_graph")
-        if signed_in and self.config.device_id in names:
-            self.lbl_account_access.grid()
-        else:
-            self.lbl_account_access.grid_remove()
         remote = [did for did in names if did != self.config.device_id]
         # Prefer the first available sync snapshot, unless the user already
         # chose a tab or paged through their local history while it loaded.
@@ -2164,7 +2150,7 @@ class PureViewGUI:
 
     def _tray_unavailable(self) -> None:
         if not self._exiting:
-            self.lbl_tray.configure(text="托盘不可用，点 × 最小化")
+            self._log_from_thread("托盘不可用，可从「关于与帮助」退出程序。")
             self._show_window()
 
     def _on_close(self) -> None:

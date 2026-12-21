@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import native_viewer as viewer
 import quality_preferences as quality
+from udp_proto import pack_video_chunks
 
 PRIMARY = {"width": 3840, "height": 2160}
 SECONDARY = {"width": 1920, "height": 1080}
@@ -197,3 +198,52 @@ class PreferenceTests(unittest.TestCase):
         v._profile_gen = v._direct_generation = 1
         v._startup_profile(3)
         self.assertEqual(v.send_ctrl_reliable.call_count, 2)
+
+    def test_missing_restart_metadata_retries_only_for_capable_peer(self):
+        for supports, responds, count in ((False, False, 0), (True, False, 2), (True, True, 1)):
+            with self.subTest(supports=supports, responds=responds):
+                v = self.make()
+                v.authenticated = True
+                v._await_profile = False
+                v.monitors = [PRIMARY]
+                def metadata(gen):
+                    data = dict(stream_gen=gen, quality_restore=supports, direct_quality=True,
+                                video_config=quality.OFFICE, runtime=dict(hot_bitrate=True))
+                    return viewer.MAGIC + bytes([viewer.S_VIDEO_CONFIG]) + json.dumps(data).encode(), v.target
+                # Video survives a lost init packet, including 8-bit generation wrap.
+                key = pack_video_chunks(b"frame", 1, True, viewer.CODEC_HEVC, 0, 0)[0]
+                v.sock.recvfrom.side_effect = [metadata(255), (key, v.target), TimeoutError(),
+                                              metadata(0) if responds else TimeoutError(),
+                                              TimeoutError(), TimeoutError(), OSError()]
+                with patch.object(viewer, "time") as clock:
+                    clock.monotonic.side_effect = [0., 0., .02, .25, .35, .50, 1.20, 3.]
+                    clock.perf_counter.return_value = 1.
+                    v._receive_packets()
+                self.assertEqual([call.args[0] for call in v.send_ctrl_reliable.call_args_list],
+                                 [{"type": "get_video_config"}] * count)
+                self.assertEqual(v._office_available(), responds)
+                self.assertFalse(v._profile_path.exists())
+
+    def test_late_restart_notifications_and_metadata_cannot_undo_hot_edit(self):
+        def packet(kind, **data):
+            return viewer.MAGIC + bytes([kind]) + json.dumps(data).encode()
+
+        initial = packet(viewer.S_VIDEO_CONFIG, stream_gen=3, video_revision=7,
+                         quality_restore=True, direct_quality=True,
+                         video_config=quality.OFFICE, runtime=dict(hot_bitrate=True))
+        hot = packet(viewer.S_CTRL_JSON, type="config_updated", stream_gen=3, video_revision=9,
+                     video_config=dict(bitrate_mbps=37), hot_bitrate=True)
+        stale = packet(viewer.S_CTRL_JSON, type="config_updated", stream_gen=3, video_revision=8,
+                       video_config=dict(bitrate_mbps=24), hot_bitrate=True)
+        previous = packet(viewer.S_CTRL_JSON, type="config_updated", stream_gen=2, video_revision=6,
+                          video_config=dict(bitrate_mbps=10), hot_bitrate=False)
+        for first in ([initial, hot], [hot, initial]):
+            v = self.make()
+            v.authenticated = True
+            v._await_profile = False
+            replies = [*first, stale, initial, previous]
+            v.sock.recvfrom.side_effect = [(data, v.target) for data in replies] + [OSError()]
+            v._receive_packets()
+            self.assertTrue(v._hot_bitrate)
+            self.assertEqual(v.video_config["bitrate_mbps"], 37)
+            v.send_ctrl_reliable.assert_not_called()

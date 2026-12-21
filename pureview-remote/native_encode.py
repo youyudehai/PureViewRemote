@@ -37,9 +37,18 @@ def compatible(cfg: VideoConfig, enc_name: str, native_only: bool) -> bool:
 
 def command(helper: Path, cfg: VideoConfig, monitor: MonitorInfo,
             dimensions: tuple[int, int], *, white_nits: float) -> list[str]:
+    # The desktop Office profile streams the original monitor. Mobile tiers
+    # specify an explicit output size and retain their short recovery GOP.
+    office = (cfg.codec == "hevc" and cfg.preset == "hq" and not cfg.width and not cfg.height
+              and dimensions[0] * dimensions[1] >= 3200 * 1800)
+    # Reduce periodic full-screen refreshes without changing the saved
+    # configuration or delaying an explicit recovery IDR.
+    seconds = 2 if office and cfg.gop_seconds == 1 else cfg.gop_seconds
     args = [str(helper), "--device", monitor.device, "--width", str(dimensions[0]),
             "--height", str(dimensions[1]), "--fps", str(cfg.fps), "--mbps", str(cfg.bitrate_mbps),
-            "--codec", cfg.codec, "--preset", cfg.preset, "--gop", str(cfg.fps * cfg.gop_seconds)]
+            "--codec", cfg.codec, "--preset", cfg.preset, "--gop", str(cfg.fps * seconds)]
+    if office:
+        args.append("--office")
     if cfg.hdr_mode == "sdr":
         # Milli-nits avoid locale-sensitive decimal parsing in the C++ helper.
         if not 40 <= white_nits <= 10_000:

@@ -28,7 +28,7 @@ class WindowTests(unittest.TestCase):
         gui.show_pin = True
         gui.lbl_pin = Mock()
         gui.btn_eye = Mock()
-        gui.lbl_tray = Mock()
+        gui._log_from_thread = Mock()
         gui.client_tunnel = None
 
     def test_close_hides_and_masks_but_preserves_host_and_client(self):
@@ -51,6 +51,7 @@ class WindowTests(unittest.TestCase):
         gui.root.withdraw.assert_not_called()
         gui._tray_unavailable()
         gui.root.deiconify.assert_called_once()
+        self.assertIn("关于与帮助", gui._log_from_thread.call_args.args[0])
 
     def test_explicit_exit_stops_service_once_before_destroy(self):
         gui = self.gui
