@@ -16,7 +16,8 @@ class DirectQuality:
         self._drops, self._repaired = drops, repaired
         self._nacks = 0
         self._last_repair = None
-        self._rtt = deque(maxlen=48)
+        self._rtt: deque[float] = deque(maxlen=100)
+        self._floor = 0.
         self._pong_at = self._changed = self._sent = float("-inf")
         self._peak = 50
         self._retry_peak = now
@@ -34,9 +35,14 @@ class DirectQuality:
             self._last_repair = fid
 
     def pong(self, now: float, rtt: float, mbps: int):
-        self._rtt.append((now, rtt))
+        self._rtt.append(rtt)
+        self._floor = min(self._rtt)
         self._pong_at = now
         self.confirmed = mbps
+
+    def watching(self, now: float, wheel: float) -> bool:
+        # Probe only with the existing small ping. Never send a test payload.
+        return self.target > self.base or now < self._hold_to or 0 <= now - wheel < .30
 
     def _send(self, now: float, rate: int) -> int:
         if rate != self.target:
@@ -49,7 +55,10 @@ class DirectQuality:
                drops: int, repaired: int) -> int | None:
         """Return a target to lease or None. Never rely on a previous path's RTT."""
         elapsed = now - self._start
-        if elapsed < .16:
+        # Keep the load estimate over a useful frame window. During a
+        # bitrate trial act on queue growth without waiting for that window.
+        rising = self.target > self.base and self._rtt and self._rtt[-1] > self._floor + 12
+        if elapsed < (.06 if rising else .16):
             return None
         traffic = self._bytes * 8 / elapsed / 1e6
         frames, nacks = self._frames, self._nacks
@@ -64,9 +73,9 @@ class DirectQuality:
             self.target = self.base
             return None
 
-        floor = min(ms for _, ms in self._rtt)
-        rtt = self._rtt[-1][1]
-        pressure = loss or stalled or rtt > min(125, floor + max(16, floor * .35))
+        floor, rtt = self._floor, self._rtt[-1]
+        margin = 12 if self.target > self.base else 16
+        pressure = loss or stalled or rtt > min(125, floor + max(margin, floor * .35))
         if pressure or minor_loss or not smooth or rtt > min(90, floor + 8):
             self._stable_since = now
         if pressure:

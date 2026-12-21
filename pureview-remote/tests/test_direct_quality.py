@@ -103,6 +103,18 @@ class DirectQualityTests(unittest.TestCase):
         self.step(load=.9, rtt=None)
         self.assertFalse(self.sent)
 
+    def test_fast_probe_is_temporary_and_can_brake_between_load_samples(self):
+        self.assertFalse(self.q.watching(self.now, 0))
+        self.assertTrue(self.q.watching(self.now, self.now))
+        for _ in range(5):
+            self.step(load=.9)
+        self.assertGreater(self.q.target, 30)
+        self.assertTrue(self.q.watching(self.now, 0))
+        self.now += .08
+        self.q.pong(self.now, 26, self.q.target)
+        self.assertLess(self.q.sample(self.now, wheel=0, smooth=True, stalled=False, drops=0, repaired=0), 30)
+        self.assertFalse(self.q.watching(self.now + 2, 0))
+
 
 class DirectViewerTests(unittest.TestCase):
     def setUp(self):

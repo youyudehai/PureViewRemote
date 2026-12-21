@@ -364,7 +364,7 @@ class NativeRemoteViewer(ViewerPath):
         self.codec_label = "H.264"
         self.rtt_ms = 0
         # A rolling diagnostics window, separate from the live RTT and relay guard.
-        self._rtt_samples: deque[tuple[float, float]] = deque(maxlen=64)
+        self._rtt_samples: deque[tuple[float, float]] = deque(maxlen=128)
         self._decode_samples: deque[tuple[float, float]] = deque(maxlen=1600)
         self.server_fps = 0.0
         self.cur_mbps = 0.0
@@ -1106,7 +1106,8 @@ class NativeRemoteViewer(ViewerPath):
             if self.authenticated and now >= next_video_check:
                 next_video_check = now + 0.010
                 self._path_tick(now)
-                if (now - last_ping_send) >= 0.35:
+                watching = self._direct is not None and self._direct.watching(now, self._wheel_time)
+                if (now - last_ping_send) >= (.10 if watching else .35):
                     ts_us = int(time.perf_counter() * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                     self._send(MAGIC + bytes([C_PING]) + struct.pack(">Q", ts_us))
                     last_ping_send = now
