@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from cloud_sync import LocalProfile, Snapshot, SyncService
 from config import AppConfig
 from tests import destroy_tk_root
+from version_info import MICROSOFT_CLIENT_ID
 
 FIRST, OTHER = "12345678", "87654321"
 
@@ -71,6 +72,8 @@ class DeviceCenterTests(unittest.TestCase):
         self.assertFalse(dc.service.local.path.exists())
         g.btn_devices.invoke()
         self.drain()
+        dc._mode("account_folder")
+        self.drain()
         self.assertEqual(dc.location.get(), str(self.folder))
         dc.label.set("书房")
         with patch("device_center.new_key", side_effect=AssertionError("account must not create a secret")):
@@ -114,6 +117,8 @@ class DeviceCenterTests(unittest.TestCase):
         g.btn_devices.invoke()
         self.drain()
         dc._mode("account_graph")
+        dc._toggle_client()
+        dc.app_id.set("")
         dc.submit.invoke()
         self.assertIn("ID", dc.error)
         dc._mode("shared")
@@ -221,6 +226,7 @@ class DeviceCenterTests(unittest.TestCase):
         self.drain()
         self.roots.side_effect = slow
         self.gui.btn_devices.invoke()
+        dc._mode("account_folder")
         self.assertTrue(started.wait(1))
         probe = Mock()
         self.gui.root.after(0, probe)
@@ -235,6 +241,45 @@ class DeviceCenterTests(unittest.TestCase):
         self.assertTrue(dc.error)
         self.assertNotIn("sensitive", dc.error)
         self.assertIsNone(dc.window)
+
+    def test_builtin_login_and_explicit_transfer_do_not_mix_profiles(self):
+        g, dc = self.gui, self.center
+        g.btn_devices.invoke()
+        self.drain()
+        self.assertEqual(dc.mode, "account_graph")
+        self.roots.assert_not_called()
+        self.assertFalse(dc.advanced)
+        self.assertEqual(dc.app_id.get(), MICROSOFT_CLIENT_ID)
+        with patch.object(dc.service, "setup_account") as setup:
+            dc.submit.invoke()
+            self.drain()
+            setup.assert_called_once_with("account_graph", MICROSOFT_CLIENT_ID, dc.label.get())
+        dc._toggle_client()
+        dc.app_id.set("14850145-45a2-4ef6-a294-964288c1d362")
+        dc._mode("graph")
+        dc.submit.invoke()
+        self.assertIn("ID", dc.error)
+        dc._mode("account_graph")
+        dc._toggle_client()
+        self.assertEqual(dc.app_id.get(), MICROSOFT_CLIENT_ID)
+        dc._mode("account_folder")
+        self.drain()
+        dc.submit.invoke()
+        self.drain()
+        self.assertEqual(dc.state.mode, "account_folder")
+        preview = Mock(account="test@example.test", source=dc.state, additions=dc.state.items)
+        with patch.object(dc.service, "preview_folder_transfer", return_value=preview), \
+                patch.object(dc.service, "transfer_folder") as transfer, \
+                patch("device_center.messagebox.askyesno", side_effect=[False, True]) as confirm:
+            for approved in (False, True):
+                next(b for b in dc.controls if b._text == "迁移到微软登录").invoke()
+                self.drain()
+                self.assertIn(preview.account, confirm.call_args.args[1])
+                self.assertEqual(confirm.call_args.kwargs["default"], "no")
+                if approved:
+                    transfer.assert_called_once_with(preview)
+                else:
+                    transfer.assert_not_called()
 
     def test_help_and_header_fit_under_constrained_width(self):
         g = self.gui

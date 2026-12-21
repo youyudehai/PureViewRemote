@@ -238,7 +238,7 @@ public final class MainActivity extends Activity {
         if (!recent.all().isEmpty())
             add(body, button("已配对电脑   ·   " + recent.all().size(), PANEL, MINT, this::history), 10);
         add(body, button("登录微软账号", PANEL, WHITE, directory::signIn), 10);
-        add(body, label("微软账号用于同步设备。未注册应用时，可在「我的设备」选择 OneDrive 文件。", 13, FADED, false), 8);
+        add(body, label("使用与电脑相同的微软账号同步设备。更改同步目录或选择 OneDrive 文件，请打开「我的设备」。", 13, FADED, false), 8);
         add(body, label("本机仅保存最近 32 台电脑的地址、设备码和证书指纹。连接密码和授权码不保存。跨网串流会使用手机流量。", 13, FADED, false), 8);
         add(body, button("内置组网与开源许可", BG, BLUE, this::license), 14);
     }

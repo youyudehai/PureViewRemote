@@ -1,8 +1,10 @@
-# PureView Remote 安卓控制端 · v2.1
+# PureView Remote 安卓控制端 · v2.2
 
-[下载签名 APK · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.exe) · [安卓 v2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.1)
+[下载签名 APK · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.exe) · [安卓 v2.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2)
 
-**请同时更新安卓 APK 和被控电脑的 EXE 到 v2.1。** 手机可以输入设备码和授权码或连接密码发起跨网连接，无需扫码、登录微软账号或另装 VPN。v2.0 的加密 UDP 视频、智能调码、手动 HDR 校色和局部放大均保留。
+**请同时更新安卓 APK 和被控电脑的 EXE 到 v2.2。** 首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
+
+输入设备码和授权码或连接密码即可发起跨网连接，无需扫码、登录微软账号或另装 VPN。加密 UDP 视频、智能调码、手动 HDR 校色和局部放大均保留。
 
 适用于 Android 8.0 及以上的 ARM64 手机。手机只作控制端。只控制自己的电脑或已获授权的设备。若电脑启动时反复出现系统提示，可在电脑的[节点设置中检查权限](../pureview-remote/README.md#启动权限与系统提示)。
 
@@ -90,14 +92,18 @@
 
 ## 我的设备
 
-**本项目尚未在 Microsoft Entra 注册应用，发行版没有预填应用程序（客户端）ID。** 首页「登录微软账号」提供登录配置和微软官方网页认证入口。没有公开客户端 ID 时，先用「选择 OneDrive 文件 · 免注册」读取设备列表，或直接输入设备码连接，无需等待配置。
+**v2.2 的安卓和 Windows 内置同一个公开客户端 ID** `ab64d775-7820-4051-ab0b-bf7dfb721a63`。首次登录默认使用应用专属目录。已在未登录状态下检查两端的 [Microsoft Entra 回调地址](../pureview-remote/ONEDRIVE.md#client-id)。真实个人账号登录与跨设备同步尚待联测。暂时无法登录时，可[免注册选择文件](#无需注册应用)或直接用设备码连接。
 
-在电脑启用「我的设备 → 账号同步」，核对目录并确认列表中有本机。按电脑使用的同步方式选择手机入口。
+先在 Windows 的「我的设备」核对当前同步方式，再按下表选择手机入口。**同一账号可以有不同设备列表。** 原本能看到设备，升级后请先保留旧配置。
 
-| Windows 来源 | 安卓「我的设备」入口 |
+| Windows 电脑的来源 | 手机如何选择 |
 | --- | --- |
-| 本机 OneDrive 目录 | 选择 OneDrive 文件，或登录微软账号后选「Windows OneDrive 目录」 |
-| 登录微软账号 | 登录同一微软个人账号、使用相同的客户端 ID，选「应用专属目录」 |
+| 登录微软账号，使用内置应用 | 手机首次使用时，首页点「登录微软账号」，登录同一微软个人账号。 |
+| 本机 OneDrive 目录 | 在「高级登录设置」选「Windows OneDrive 目录」再登录，或用系统选择器直接选择文件。 |
+| 旧版自建应用登录 | 保留原应用 ID。新手机在「高级登录设置」输入原 ID，选「应用专属目录」，登录同一账号。 |
+| 电脑已执行「迁移到微软登录」 | 在高级登录设置点「使用内置应用和专属目录」，登录迁移时的账号。若要直接选取电脑配对信息，在各台电脑重新点「同步手机配对」。 |
+
+迁移只补充目标列表中缺少的设备名称和设备码，保留目标已有名称和移除标记。原 Windows 目录和手机原先选取的文件仍指向旧列表。切到新目录后请核对设备码。[迁移范围和步骤](../pureview-remote/ONEDRIVE.md#迁移到微软登录)
 
 手机不需要同步密钥。**列表可见不代表电脑在线，也不代表已经授权远控。** 设备行右侧的按钮取决于有没有可用的配对信息。
 
@@ -112,20 +118,19 @@
 
 ### 无需注册应用
 
-在「我的设备 → 选择 OneDrive 文件 · 免注册」打开已登录的 OneDrive，进入账号根目录下的 `PureView Remote - Account`，多选全部 `.pvlist` 列表和已有的 `.pvlink` 配对文件。只有列表文件也可以使用。刷新时重读这些文件。新增电脑后请重新选择完整文件集，以免遗漏重命名或删除记录。
+在「我的设备 → 选择 OneDrive 文件 · 免注册」打开已登录的 OneDrive，进入账号根目录下的 `PureView Remote - Account`，多选全部 `.pvlist` 列表和已有的 `.pvlink` 配对文件。只有列表文件也可以使用。如果当前已在应用内登录微软账号，先退出登录才能看到文件入口。刷新时重读这些文件。新增电脑后请点「重新选择文件」并选择完整文件集，以免遗漏重命名或删除记录。
 
 系统文件选择器是否能显示 OneDrive、支持长期只读授权，取决于手机和文件提供方。若不支持，请先将这些文件下载到同一手机目录再选择。下载的副本不会随云端自动更新，需要重新下载。取消关联只释放本应用申请的文件读取权限。
 
 ### 应用内微软登录
 
-**仅支持个人微软账号。** PureView 通过系统浏览器打开微软官方授权页面，使用带 PKCE 的 OAuth 2.0 授权码流程。账号、密码和验证码只在微软官方页面输入，PureView 的客户端 ID 输入框仅用于填写应用的公开标识。
+1. **首次使用内置应用**，在首页或「我的设备」点 **登录微软账号**，会直接打开系统浏览器，无需填写应用 ID。
+2. **使用原 Windows 目录或自建应用**，请改从「我的设备 → 高级登录设置」进入。已登录时入口名为「切换账号或高级登录设置」。核对原应用 ID，按电脑来源选择「应用专属目录」或「Windows OneDrive 目录」。如需恢复默认设置，可点「使用内置应用和专属目录」。确认后点「继续前往微软」或「用其他账号登录」。
+3. 在系统浏览器的微软官方页面登录与电脑相同的**个人微软账号**，核对授权页面中的应用、账号和权限。完成认证后返回 PureView，打开「我的设备」查看或刷新列表。账号、密码和验证码只在微软官方页面输入。请勿发送登录回调、验证码、访问令牌或客户端密钥。
 
-1. 在手机登录页点「打开 Microsoft Entra 应用注册」，或参考 [Windows 注册指南](../pureview-remote/ONEDRIVE.md#client-id)，创建支持个人微软账号的应用。两端共用一个应用时保留桌面平台和 `http://localhost`。
-2. 在该应用的「身份验证 → 添加平台」添加 Android，包名为 `io.pureview.remote`。官方 APK 使用的签名哈希为 `oJj4iZCCNcDnuKcRyXqj9Uh+n88=`。此值是公开的证书摘要。手机登录页可以「复制签名哈希」和「复制回调地址」。门户据此生成以 `msauth://io.pureview.remote/` 开头的重定向 URI。
-3. 在 Microsoft Graph 中选择所需的**委托权限**。Windows 默认根目录方式需要 `Files.Read`，该权限允许读取整个网盘，本应用仅访问指定账号目录。希望限制文件权限时，可使用上面的文件选择器。应用专属目录方式需要 `Files.ReadWrite.AppFolder`，Windows 可读写应用目录，手机只读取设备文件。登录还会请求 `offline_access` 以便刷新登录。
-4. 手机首页点 **登录微软账号**，也可以从「我的设备」进入。填写自己创建或信任的公开客户端 ID，选择与 Windows 对应的目录。点 **前往微软输入账号和密码**，也可点 **选择浏览器中的账号**。手机会在系统浏览器中打开微软授权页面，微软可能提供通行密钥等验证方式。
-5. 核对授权页面上的应用名称、账号和权限，完成认证后返回应用。不要在聊天或应用的普通输入框中粘贴客户端密钥、验证码、授权回调或令牌。打开设备列表时会刷新，也可手动刷新。
-6. 切换账号时用「重新登录或切换账号」，确认替换本机登录。新账号成功授权并读取目录后才会替换旧账号。退出时可选「退出并保留公开配置」保留客户端 ID 和目录选项，或「退出并清除登录配置」。两者都会清理本应用的登录凭据，浏览器中的微软登录状态可能保留。若要撤销授权，请到微软账号管理页面操作。
+替换已有账号时，先在高级登录设置勾选确认。新账号成功授权且能读取目录后才会替换旧账号。点「退出登录」可选「退出并保留公开配置」或「退出并清除登录配置」。前者保留公开客户端 ID 和目录选项，两者都会清理本应用的登录凭据。系统浏览器中的微软登录状态可能保留。如需撤销应用授权，请到微软账号管理页面操作。
+
+**授权范围。** 手机采用带 PKCE 的 OAuth 2.0 授权码流程，请求 `offline_access` 以便刷新会话。应用专属目录需要 Microsoft Graph 的 `Files.ReadWrite.AppFolder`，Windows 在这个目录中写入列表，手机只读取设备文件。手机登录后读取 Windows OneDrive 目录需要 `Files.Read`，这项权限允许读取整个网盘，PureView 只访问指定目录。只希望授权个别文件时请用[系统文件选择器](#无需注册应用)。
 
 手机只读账号列表，不上传手机信息，也不支持电脑的密钥同步模式。停用云端配对时可在 OneDrive 中删除相应的 `pvm1-设备码.pvlink`，本机保存的配对记录需另行移除。若远控凭据可能泄露，请在被控电脑更改密码或撤销授权。
 
@@ -146,6 +151,8 @@ bash build-mesh.sh
 gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-输出位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，请用自己的 Android 发布证书通过 zipalign 与 apksigner 对齐、签名和验证。自签版本必须在 Entra 登记自己的签名哈希，并在编译时用 `-PandroidLoginSignature=...` 指定对应 Base64 值。自建版本可通过 `-PmicrosoftClientId=应用程序客户端ID` 预填已注册的公开 ID。留空时由使用者在应用中填写。请保管好签名私钥，不要上传到仓库。Windows 工作流只自动发布 EXE，APK 需另行签名。仓库的[安卓发布流程](../.github/workflows/android-release.yml)会校验已签名 APK 的证书、摘要、包名和版本，再追加到同一版本的 Windows Release。
+输出位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，请用自己的 Android 发布证书通过 zipalign 与 apksigner 对齐、签名和验证。请保管好签名私钥，不要上传到仓库。Windows 工作流只自动发布 EXE，APK 需另行签名。仓库的[安卓发布流程](../.github/workflows/android-release.yml)会校验已签名 APK 的证书、摘要、包名和版本，再追加到同一版本的 Windows Release。
+
+自签版本如需微软登录，请在自己维护的 Entra 应用中登记 Android 包名 `io.pureview.remote` 和签名哈希。编译时用 `-PandroidLoginSignature=...` 指定自己的 Base64 签名哈希，用 `-PmicrosoftClientId=应用程序客户端ID` 覆盖发行版的公开 ID。传入空值 `-PmicrosoftClientId=` 可改为手动配置。两端要使用同一个应用专属目录时，请为该 ID 同时配置 Windows 平台。[维护者设置与回调验证](../pureview-remote/ONEDRIVE.md#client-id)
 
 [EasyTier v2.6.4 许可和修改说明](app/src/main/assets/easytier.txt) · [固定上游版本和重建脚本](build-mesh.sh) · [AppAuth](https://github.com/openid/AppAuth-Android) · [OkHttp](https://github.com/square/okhttp) · [Bouncy Castle](https://www.bouncycastle.org/) · [ZXing Android Embedded](https://github.com/journeyapps/zxing-android-embedded)

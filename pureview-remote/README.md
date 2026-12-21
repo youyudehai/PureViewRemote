@@ -1,14 +1,15 @@
-# PureView Remote · Windows v2.1
+# PureView Remote · Windows v2.2
 
-[下载 Windows x64 EXE · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.1/PureViewRemote.apk) · [Windows v2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.1)
+[下载 Windows x64 EXE · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2/PureViewRemote.apk) · [Windows v2.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
-v2.1 支持[安卓手机输入设备码直接发起连接](#从安卓手机连接)。电脑配对窗口新增四组安全码，便于首次手动配对时核对电脑身份。仍可扫码连接，保留 v2.0 的加密 UDP 视频、手动 HDR 转换与[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
+v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账号使用应用专属目录。已有设置继续沿用原方式。使用[安卓设备码连接](#从安卓手机连接)、扫码和连接密码均无需登录微软账号。保留加密 UDP 视频、手动 HDR 转换与[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
 
 ## 升级前检查
 
 - **请在被控电脑旁升级。** 从托盘退出两端程序，替换 EXE 后原配置会保留。先验证能重新连接，再离开被控电脑。
+- **更新前先在「我的设备」查看同步来源。** 原来使用 Windows OneDrive 文件夹或自定义应用 ID 的电脑，升级后继续使用原配置。请勿为了配对手机而清除现有同步设置。[确认电脑和手机选择同一份列表](ONEDRIVE.md#升级与目录选择)
 - v1.2、v1.3 主动开启的 16 位随机码仍可免确认直连，界面显示「随机码直连」。取消勾选可恢复逐次确认，也可点「设置连接密码」切换模式。v1.1 及更早版本的默认直连会恢复为逐次确认。
 - 单文件版通常将数据保存在 `%APPDATA%\PureViewRemote`。若目录不可写，依次检查 EXE 同级的 `PureViewRemote_Data` 和 `%USERPROFILE%\PureViewRemote`。源码版使用本目录。可选的设备列表同步状态另存于 `%LOCALAPPDATA%\PureViewRemote\onedrive.bin`，请勿复制到别的电脑或上传。
 - 若配置或密钥曾外泄，先退出程序，将数据目录中的 `config.json`、`certs` 和 `controller.key` 移到安全的离线位置。在其他被控电脑上撤销该控制端的长期授权。重新打开后使用新设备码、授权码、组网密钥和证书配对，重新设置独立密码。不要恢复旧凭据或上传配置、证书、密钥和日志。
@@ -31,7 +32,7 @@ v2.1 支持[安卓手机输入设备码直接发起连接](#从安卓手机连�
 
 **免扫码连接无需登录微软账号。** 请安装同一版本的 Windows EXE 和安卓 APK。电脑开启被控服务和 EasyTier，保留至少一个默认节点，并使用默认虚拟地址 `10.126.126.1`。
 
-1. 在电脑点 **扫码 → 手机流量 · 内置组网**。二维码旁显示设备码、HTTPS 端口和四组安全码。若电脑没有显示安全码，请检查已从系统托盘退出旧版并启动 v2.1。
+1. 在电脑点 **扫码 → 手机流量 · 内置组网**。二维码旁显示设备码、HTTPS 端口和四组安全码。若电脑没有显示安全码，请检查已从系统托盘退出旧版并启动 v2.2。
 2. 手机在 **配对码连接** 中输入 8 位设备码。端口默认 8443，若电脑上显示其他数字，请点「端口设置」修改。选择电脑当前的 **授权码** 或预设的 **连接密码**，输入后点「连接电脑」。
 3. 手机首次手动连接时会显示四组安全码。请与电脑逐组核对，全部一致才点 **安全码一致，继续连接**。不一致或无法核实请取消。安全码来自 TLS 公钥指纹，仅用于核对，无需输入。
 4. 授权码连接按电脑端提示批准。使用[连接密码与无人值守](#连接密码与无人值守)可免电脑端现场批准，首次手动配对仍需在手机上核对身份。离开前请关闭手机 Wi-Fi，使用流量完成一次连接测试。
@@ -66,14 +67,19 @@ v2.1 支持[安卓手机输入设备码直接发起连接](#从安卓手机连�
 
 ### 我的设备
 
-首次设置默认选中「账号同步」，需要主动启用。可选「本机 OneDrive 目录」自动识别路径，或「登录微软账号」使用公开客户端 ID。已启用的电脑沿用原方式。请先核对目录再切换。密钥模式仍可单独使用。主页自动显示其他同步设备，本机和已移除设备不会显示，列表不代表在线状态。未开启同步时仍可输入设备码连接。
+**第一次设置账号同步时**，打开「我的设备 → 账号同步 → 登录微软账号」，填写本机名称，点 **登录微软账号并同步**。在系统浏览器的微软页面登录个人账号并核对授权范围。安卓手机使用同一账号并选择「应用专属目录」。主页显示其他同步设备，本机和已移除设备不会显示，列表不代表实时在线状态。
 
-| 方式 | 第一次使用 | 新电脑加入 |
+两端内置公开客户端 ID `ab64d775-7820-4051-ab0b-bf7dfb721a63`。已在未登录状态下检查两端的 [Microsoft Entra 回调地址](ONEDRIVE.md#client-id)。真实个人账号登录与跨设备同步尚待联测。如暂时无法登录，可使用以下本机目录或密钥方式，也可以继续直接输入设备码。
+
+| 入口 | 适合的情况 | 如何让另一台设备看到同一份列表 |
 | --- | --- | --- |
-| 账号同步 | 核对已登录的 Windows OneDrive 路径，填写本机名称，点「启用账号同步」。无需注册应用。 | 在新电脑登录同一 OneDrive 账号，选相同方式并启用。自动添加本机和读取列表，无需同步密钥。 |
-| 密钥同步 | 选取已有的共享文件夹或同步目录，创建列表并备份密钥。 | 选择同一份目录，用密钥加入。无需微软账号或 OneDrive 客户端。 |
+| 登录微软账号 | 新用户默认选项，无需 Windows OneDrive 客户端或手抄同步密钥 | 登录同一微软个人账号，使用同一应用 ID。已用自建应用登录时保留原 ID，新电脑可在「高级设置」中指定。 |
+| 本机 OneDrive 目录 | 已在使用 Windows 同步目录，或想免注册、免应用内登录 | 核对 Windows OneDrive 路径，填本机名称，点「启用账号同步」。另一台电脑也选本机目录。手机可在「高级登录设置」选「Windows OneDrive 目录」登录，或[用系统文件选择器](../android/README.md#无需注册应用)。 |
+| 密钥同步 | 两台电脑共用其他共享或同步目录，无需微软账号 | 首台电脑创建列表并备份密钥，第二台电脑选同一份目录并输入密钥。安卓不支持此模式。 |
 
-**本项目尚未在 Microsoft Entra 注册应用，发行版没有预填客户端 ID。** 使用已登录的 Windows OneDrive 目录可免注册，安卓端在「我的设备」点[选择 OneDrive 文件](../android/README.md#无需注册应用)。若自行注册并配置了公开客户端 ID，两端均可在系统浏览器通过微软官方页面登录个人账号。应用专属目录要求同一应用 ID，请为该应用配置桌面和 Android 平台。[安卓登录配置](../android/README.md#应用内微软登录)
+**已启用同步的电脑请保留原入口。** Windows OneDrive 根目录下的 `PureView Remote - Account` 与应用专属目录分别存储文件。切换入口后看到空列表时，请先核对来源、账号和应用 ID。[查看升级说明](ONEDRIVE.md#升级与目录选择) · [安卓登录与目录选择](../android/README.md#应用内微软登录)
+
+想迁移原 Windows 文件夹中的设备列表时，请在已启用「本机 OneDrive 目录」的电脑打开 **我的设备 → 迁移到微软登录**。登录后核对目标账号再确认。程序向内置应用专属目录补充缺少的设备码和名称，保留目标中已有的名称和移除标记，旧文件不会删除。每台旧电脑都要单独切换。迁移不包含配对信息、连接密码和授权记录。[迁移步骤与核对方法](ONEDRIVE.md#迁移到微软登录)
 
 电脑上可选择「同步手机配对」，将本机的服务地址、端口、设备码和公钥指纹作为配对文件同步。只有设备列表且设备码为 8 位数字时，手机仍可选「使用设备码」，按首次手动连接流程核对安全码。请妥善保护同步目录。
 
@@ -81,7 +87,7 @@ v2.1 支持[安卓手机输入设备码直接发起连接](#从安卓手机连�
 
 **在外使用新电脑前**，先让被控电脑启用账号同步，确认 OneDrive 完成上传，再[开启无人值守](#连接密码与无人值守)。新电脑首次连接时核对设备码，选择「连接密码 · 无人值守」并输入预设密码。列表不显示实时在线状态，授予同步权限不会授予远控权限。
 
-从 v1.6 升级会保留原加密列表。可在已解锁该列表的电脑上主动转为账号同步。[同步设置、迁移与隐私说明](ONEDRIVE.md) · [应用内登录所需的客户端 ID](ONEDRIVE.md#client-id)
+从 v1.6 升级会保留原加密列表。可在已解锁该列表的电脑上主动转为账号同步。[同步设置、迁移与隐私说明](ONEDRIVE.md) · [维护者的 Entra 配置与验证](ONEDRIVE.md#client-id)
 
 ### 最近连接
 
@@ -190,7 +196,7 @@ P95 表示近 10 秒内至少 95% 的样本不超过这个值。各阶段独立�
 
 ### 确认动态调码率是否可用
 
-1. 两端都更新至 v2.1。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。先断开其他观看端，再仅用 Windows 原生控制端或安卓 v2.1 控制端连接。用手机时，请确认详情里视频通道为 UDP。
+1. 两端都更新至 v2.2。被控端所选显示器需由兼容的 NVIDIA 显卡驱动，采集方式为自动或 DDAGrab。Windows HDR 可以保持开启，校色按需开启。先断开其他观看端，再仅用 Windows 原生控制端或安卓 v2.2 控制端连接。用手机时，请确认详情里视频通道为 UDP。
 2. 被控端为 4K 屏幕时，Windows 控制端建议先选 **被控端原画、HEVC、4:2:0、60 FPS**。按 F8 核对「色彩锐度 → 4:2:0 游戏推荐」，鼠标光标选单光标，避免把鼠标合成进视频。安卓端保持「直接触控」，触控板需要把鼠标合成进画面，会影响原生编码。也可改用 H.264。需要校色时按上面的 [HDR 转换说明](#hdr-画面发白或过曝) 操作。
 3. 应用后，安卓端点 **详情** 查看是否显示「原生 NVENC」。Windows 控制端按 **F8 → 展开详情**。看到 **动态调码率（无需重启编码器）· 支持**，表示当前使用 D3D11 采集、显卡转色和原生 NVENC 编码。只改码率且驱动确认成功时，编码器可持续运行。改变分辨率、帧率、编码格式等仍可能短暂停帧。
 
@@ -222,7 +228,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
 ```
 
-安装构建依赖并完成上述组件自检后，可单独检查 v2.1 的手机安全码、配对窗口、安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
+安装构建依赖并完成上述组件自检后，可单独检查 v2.2 的手机安全码、配对窗口、安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_mobile_pairing tests.test_mobile_cloud tests.test_mobile_video tests.test_mobile_bridge tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality

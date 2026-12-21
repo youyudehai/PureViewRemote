@@ -4,8 +4,10 @@ plugins {
 
 // Public certificate hash used by the Microsoft Android platform registration.
 def callbackHash = providers.gradleProperty('androidLoginSignature').getOrElse('oJj4iZCCNcDnuKcRyXqj9Uh+n88=')
-// A publisher may supply its own *public* Entra application ID at build time.
-def microsoftId = providers.gradleProperty('microsoftClientId').getOrElse('').trim()
+// PureView Remote's public Entra application ID. Independent builds can override
+// it, or pass -PmicrosoftClientId= to require manual configuration.
+def microsoftId = providers.gradleProperty('microsoftClientId')
+        .getOrElse('ab64d775-7820-4051-ab0b-bf7dfb721a63').trim()
 if (microsoftId && !(microsoftId ==~ /(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/)) {
     throw new GradleException('microsoftClientId must be a public application UUID')
 }
@@ -19,8 +21,8 @@ android {
         applicationId 'io.pureview.remote'
         minSdk 26
         targetSdk 35
-        versionCode 20100
-        versionName '2.1'
+        versionCode 20200
+        versionName '2.2'
         buildConfigField 'String', 'MICROSOFT_CLIENT_ID', '"' + microsoftId + '"'
         manifestPlaceholders = [appAuthRedirectScheme: 'msauth', redirectPath: '/' + callbackHash]
         resValue 'string', 'login_signature', callbackHash

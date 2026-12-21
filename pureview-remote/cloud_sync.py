@@ -15,6 +15,7 @@ from access_keys import _dpapi
 import cloud_directory as directory
 from cloud_errors import UserSyncError
 from onedrive_folder import FolderStore, KeyFolderStore, discover_roots
+from version_info import MICROSOFT_CLIENT_ID
 
 ACCOUNT_MODES = ("account_folder", "account_graph")
 LEGACY_MODES = ("folder", "graph")
@@ -48,6 +49,22 @@ class Snapshot:
     @property
     def legacy(self):
         return self.mode in LEGACY_MODES
+
+
+@dataclass(frozen=True, repr=False)
+class FolderTransfer:
+    """Held in memory only while the user confirms the destination in Tk."""
+    source: Snapshot
+    account: str
+    identity: str
+    destination: dict
+    login: object
+    store: object
+
+    @property
+    def additions(self):
+        # A tombstone counts as present. Never restore a deleted device on import.
+        return {did: label for did, label in self.source.items.items() if did not in self.destination}
 
 
 class LocalProfile:
@@ -285,6 +302,46 @@ class SyncService:
         # A re-login must not replace an existing friendly name with the Windows hostname.
         existing = records.get(self.did, {}).get("label")
         self._apply(blobs, records, self.did, existing if mode in ACCOUNT_MODES and existing else label)
+
+    def preview_folder_transfer(self):
+        """Authenticate into a separate session. No device info leaves this PC yet."""
+        if self.state.mode != "account_folder":
+            raise UserSyncError("只能从本机 OneDrive 账号目录迁移。")
+        with self.local.lock():
+            self._check_current()
+            self._refresh(False, None, None)
+            source = self.state
+        # Release the local lock while the user is in the browser.
+        store, login = self._open(dict(mode="account_graph", location=MICROSOFT_CLIENT_ID,
+                                       cache="", identity=""), interactive=True)
+        records = directory.account_merge(store.read_all())
+        if not login.username or not login.username.isprintable() or not login.home_id:
+            raise UserSyncError("无法确认目标微软账号，已保留原目录。请重新登录。")
+        return FolderTransfer(source, login.username, login.home_id, records, login, store)
+
+    def transfer_folder(self, preview: FolderTransfer):
+        """Commit only the reviewed transfer. No pairing records or credentials are copied."""
+        changed = "账号或设备列表已变化，未迁移。请刷新后再次确认。"
+        with self.local.lock():
+            self._check_current()
+            if self.state.mode != "account_folder" or self.state.account != preview.source.account:
+                raise UserSyncError(changed)
+            self._refresh(False, None, None)
+            if self.state.items != preview.source.items:
+                raise UserSyncError(changed)
+            store, login = preview.store, preview.login
+            blobs = store.read_all()
+            records = directory.account_merge(blobs)
+            if (records != preview.destination or login.home_id != preview.identity
+                    or login.username != preview.account):
+                raise UserSyncError(changed)
+            data = dict(mode="account_graph", location=MICROSOFT_CLIENT_ID, writer=uuid.uuid4().hex)
+            self._publish(data, store, blobs, records, preview.additions)
+            try:
+                self._save(data, login)
+            except UserSyncError:
+                raise UserSyncError("应用目录已更新，本机仍使用原目录。请检查本机存储后重新迁移。") from None
+            self._store, self._login = store, login
 
     def migrate_account(self):
         """Explicit, one-way v1.6 upgrade on the original provider. Leave encrypted files untouched."""

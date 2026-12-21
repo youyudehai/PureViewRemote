@@ -16,7 +16,7 @@ from cloud_errors import UserSyncError
 from cloud_sync import ACCOUNT_MODES, KEY_MODES, Snapshot, SyncService, retry_delay
 from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface, icon
 from pairing import format_device_id
-from version_info import PRODUCT_NAME, VERSION
+from version_info import MICROSOFT_CLIENT_ID, PRODUCT_NAME, VERSION
 
 _HELP = "https://github.com/youyudehai/PureViewRemote/blob/main/pureview-remote/ONEDRIVE.md"
 _RELEASES = "https://github.com/youyudehai/PureViewRemote/releases/latest"
@@ -46,10 +46,12 @@ class DeviceCenter:
         self.error = self.progress = ""
         self.failures = self.page = 0
         self.roots = None
-        self.mode, self.create = "account_folder", True
+        self.mode, self.create = "account_graph", True
         self.location = tk.StringVar(self.root)
         self.shared_dir = tk.StringVar(self.root)
-        self.app_id = tk.StringVar(self.root)
+        self.app_id = tk.StringVar(self.root, value=MICROSOFT_CLIENT_ID)
+        self.legacy_id = tk.StringVar(self.root)
+        self.advanced = False
         self.label = tk.StringVar(self.root, value=(os.environ.get("COMPUTERNAME") or "我的电脑")[:32])
         self.secret = tk.StringVar(self.root)
         self.search = tk.StringVar(self.root)
@@ -75,6 +77,7 @@ class DeviceCenter:
         self.busy, self.progress, self.error = True, progress, ""
         self._status()
         result = queue.SimpleQueue()
+        origin = self.window
         threading.Thread(target=_perform, args=(result, operation), name="Directory-" + job, daemon=True).start()
 
         def finish():
@@ -92,13 +95,20 @@ class DeviceCenter:
             if previous.items != self.state.items:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
+            if job == "preview_transfer" and not error:
+                if origin and origin is self.window and self._confirm_transfer(value):
+                    self._run("transfer", partial(self.service.transfer_folder, value), "正在合并设备列表…")
+                    return
+                self.progress = "未迁移，仍使用本机 OneDrive 目录。"
+            if job == "transfer" and not error:
+                self.progress = "已切换到应用专属目录。需要配对文件时，请在对应电脑上点「同步手机配对」。"
             if job == "mobile" and not error:
                 self.progress = ("手机配对文件已写入，请等待 Windows OneDrive 上传完成。"
                                  if self.state.mode == "account_folder" else "手机配对信息已同步到 OneDrive 应用文件夹。")
             if job == "roots":
                 self.roots = value or []
                 self.location.set(self.roots[0] if self.roots else "")
-            if job in ("setup", "unlink", "switch", "migrate") and (self.state.mode or not error):
+            if job in ("setup", "unlink", "switch", "migrate", "transfer") and (self.state.mode or not error):
                 self.secret.set("")
                 self.search.set("")
                 self.page = 0
@@ -106,8 +116,8 @@ class DeviceCenter:
                 if not self.state.mode:
                     self.shared_dir.set("")
                     self.location.set("")
-                    self.app_id.set("")
-                    self.mode = "shared" if job == "switch" and previous.uses_account else "account_folder"
+                    self._reset_client()
+                    self.mode = "shared" if job == "switch" and previous.uses_account else "account_graph"
                     self.create = True
             if job == "refresh" and self.window and self.state.mode and previous == self.state:
                 self._status()
@@ -117,7 +127,7 @@ class DeviceCenter:
                 self.refresh()
             elif self.state.mode:
                 delay = retry_delay(self.failures, error)
-                if job == "mobile" and not delay:
+                if job in ("mobile", "preview_transfer", "transfer") and not delay:
                     delay = 180  # Only refresh the directory. Never retry a manual publication.
                 self.failures = self.failures + 1 if error else 0
                 if delay:
@@ -166,6 +176,18 @@ class DeviceCenter:
     def _discover(self):
         self._run("roots", self.service.roots, "正在查找此电脑上的 OneDrive 文件夹…")
 
+    def _confirm_transfer(self, preview):
+        window = self.window
+        approved = messagebox.askyesno(
+            "确认目标微软账号",
+            f"原目录  {preview.source.account}\n目标账号  {preview.account}\n\n"
+            f"将当前列表中的 {len(preview.additions)} 台电脑的设备码和名称补充到应用专属目录，"
+            "保留目标中已有的名称和删除记录。请确认这是你自己的账号。\n\n"
+            "不会上传连接密码、授权或手机配对文件。原目录保留，本机此后使用新目录。继续吗？",
+            parent=window, default="no",
+        )
+        return approved and self.window is window and not self.busy and not self.stopped
+
     def _status(self):
         active = bool(self.state.mode)
         source = ("账号同步" if self.state.uses_account else "密钥同步" if active else "设备同步")
@@ -198,6 +220,7 @@ class DeviceCenter:
             self.window.destroy()
             self.window = None
         self.secret.set("")
+        self._reset_client()
         self.search.set("")
         self.page = 0
 
@@ -299,6 +322,19 @@ class DeviceCenter:
                          fg=BLUE if active else SECONDARY, bold=active).pack(
                              side="left", fill="x", expand=True, padx=self.p(3), pady=self.p(3))
 
+    def _reset_client(self):
+        self.app_id.set(MICROSOFT_CLIENT_ID)
+        self.legacy_id.set("")
+        self.advanced = False
+
+    def _toggle_client(self):
+        if self.advanced:
+            self._reset_client()
+        else:
+            self.advanced = True
+        self.error = ""
+        self._render()
+
     def _mode(self, value):
         if self.mode != value:
             self.secret.set("")
@@ -326,7 +362,7 @@ class DeviceCenter:
         shared = self.mode == "shared"
         first = self._panel()
         self.app._section(first, "cloud", "选择同步方式")
-        self._tabs(first, ((self.mode if account else "account_folder", "账号同步  ·  免密钥"),
+        self._tabs(first, ((self.mode if account else "account_graph", "账号同步  ·  免密钥"),
                            ("shared", "密钥同步  ·  免登录")), self.mode, self._mode)
         if account:
             sources = tk.Frame(first, bg=CARD)
@@ -369,28 +405,26 @@ class DeviceCenter:
                          wraplength=p(507)).pack(anchor="w", pady=p(6))
             self.caption(first, "两端须能读写同一份目录。无需 OneDrive，密钥仅用于加密和解密。", justify="left",
                          wraplength=p(507)).pack(anchor="w")
+        elif account:
+            self.caption(row, "个人微软账号  ·  应用专属目录", fg=INK, bold=True, size=10).pack(side="left")
+            self._button(row, "恢复默认配置" if self.advanced else "高级设置", self._toggle_client,
+                         pixels=28, fg=BLUE, fill=CARD).pack(side="right")
+            if self.advanced:
+                self.caption(first, "自定义公开客户端 ID  ·  请勿填写密码或密钥").pack(anchor="w", pady=p(5))
+                self._input(first, self.app_id)
+                self._button(first, "恢复 v1.6 应用内列表", lambda: self._mode("graph"), fg=BLUE,
+                             pixels=26, fill=CARD).pack(anchor="w", pady=(p(4), 0))
+            else:
+                self.caption(first, "在浏览器中完成微软验证。手机登录同一账号后选择「应用专属目录」。",
+                             wraplength=p(480), justify="left").pack(anchor="w", pady=(p(4), 0))
         else:
-            self.caption(row, "公开客户端 ID  ·  仅限个人微软账号" if account else "恢复 v1.6 应用内列表",
-                         fg=INK, bold=True, size=10).pack(side="left")
-            if account:
-                self.action(row, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
-                            pixels=26, fg=BLUE, fill=CARD).pack(side="right")
-            else:
-                self._button(row, "返回 OneDrive 文件夹", lambda: self._mode("account_folder"),
-                             fg=BLUE, pixels=28, fill=CARD).pack(side="right")
-                self.caption(first, "应用程序（客户端）ID  ·  两端须使用同一注册应用", justify="left",
-                             wraplength=p(480)).pack(anchor="w", pady=(p(4), p(5)))
-            self._input(first, self.app_id)
-            links = tk.Frame(first, bg=CARD)
-            links.pack(fill="x", pady=(p(4), 0))
-            if account:
-                self.caption(links, "各端填写同一应用 ID，请勿输入客户端密钥。",
-                             justify="left", wraplength=p(300)).pack(side="left")
-                self._button(links, "恢复 v1.6 应用内列表", lambda: self._mode("graph"), fg=BLUE,
-                             pixels=26, fill=CARD).pack(side="right")
-            else:
-                self.action(links, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
-                            pixels=26, fg=BLUE, fill=CARD).pack(side="left")
+            self.caption(row, "恢复 v1.6 应用内列表", fg=INK, bold=True, size=10).pack(side="left")
+            self._button(row, "返回微软登录", lambda: self._mode("account_graph"),
+                         fg=BLUE, pixels=28, fill=CARD).pack(side="right")
+            self.caption(first, "请填写原应用程序（客户端）ID", justify="left").pack(anchor="w", pady=p(5))
+            self._input(first, self.legacy_id)
+            self.action(first, "如何注册", lambda: webbrowser.open(_HELP + "#client-id"),
+                        pixels=26, fg=BLUE, fill=CARD).pack(anchor="w")
 
         second = self._panel()
         self.app._section(second, "screen" if account else "shield", "添加这台电脑" if account else "加密设备列表")
@@ -424,7 +458,7 @@ class DeviceCenter:
             dest = self.shared_dir.get()
             missing, progress = "请选择双方都能读写的目录。", "正在检查共享目录…"
         else:
-            dest = self.app_id.get().strip()
+            dest = (self.app_id if self.mode == "account_graph" else self.legacy_id).get().strip()
             missing, progress = "请先填写公开的应用程序（客户端）ID。", "请在系统浏览器中登录个人 Microsoft 账号…"
         if not dest:
             self.error = missing
@@ -467,6 +501,10 @@ class DeviceCenter:
         self._button(actions, "断开同步", self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
         self._button(actions, "切换同步方式", lambda: self._unlink(switch=True),
                      fill=CARD, fg=BLUE).pack(side="right")
+        if state.mode == "account_folder":
+            self._button(top, "迁移到微软登录", lambda: self._run(
+                "preview_transfer", self.service.preview_folder_transfer, "请在浏览器中选择目标个人微软账号…"
+            ), symbol="cloud", fg=BLUE, fill=SOFT).pack(anchor="w", pady=(p(8), 0))
         if state.legacy:
             self._button(actions, "转为账号同步", self._migrate, fg=BLUE).pack(side="left", padx=p(7))
         if self.did not in state.items:

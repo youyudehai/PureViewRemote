@@ -61,11 +61,41 @@ final class AccountPanel {
         else render(null, "");
     }
 
-    /** Home shortcut. An expired or slow existing session must not block the sign-in page. */
+    /** Only the bundled app-folder profile can skip the settings screen. A custom ID,
+     * broader Windows directory scope, or account replacement needs explicit review. */
+    static boolean directLogin(String saved, boolean appFolder, String bundled, boolean signedIn) {
+        return !signedIn && MicrosoftLogin.validClientId(bundled)
+                && MicrosoftLogin.preferredClientId(saved, bundled).equalsIgnoreCase(bundled)
+                && MicrosoftLogin.preferredAppFolder(saved, appFolder);
+    }
+
     void signIn() {
+        String bundled = BuildConfig.MICROSOFT_CLIENT_ID;
+        if (!busy && directLogin(login.clientId(), login.appFolder(), bundled, login.enabled())) {
+            authorize(bundled, true, MicrosoftLogin.Prompt.CHOOSE);
+            return;
+        }
         ensurePanel();
         if (busy) progress();
         else configure();
+    }
+
+    private void authorize(String id, boolean appFolder, MicrosoftLogin.Prompt prompt) {
+        try {
+            Intent browser = login.browser(id, appFolder, prompt);
+            ui.startActivityForResult(browser, LOGIN);
+            progress();
+        } catch (RuntimeException error) {
+            login.cancelPending();
+            ensurePanel();
+            render(null, "无法打开授权页面，请检查系统浏览器。");
+        }
+    }
+
+    private void signInOptions() {
+        ui.add(body, ui.button("登录微软账号", PRIMARY, WHITE, this::signIn), 10);
+        paragraph("使用与电脑相同的个人微软账号。默认同步 OneDrive 应用专属目录，手机只读取设备文件。", FADED);
+        action("高级登录设置", this::configure);
     }
 
     private void paragraph(String text, int color) {
@@ -107,15 +137,14 @@ final class AccountPanel {
             if (!online) {
                 action("重新选择文件", this::pick);
                 paragraph("刷新会重读所选文件。新增电脑后，请重新选择全部列表和配对文件。", FADED);
-                action("登录微软账号", this::configure);
+                signInOptions();
             } else {
-                action("重新登录或切换账号", this::configure);
+                action("切换账号或高级登录设置", this::configure);
                 paragraph("退出只会清除本应用的登录信息，浏览器中的微软账号仍可保持登录。", FADED);
             }
             return;
         }
-        action("登录微软账号", this::configure);
-        paragraph("用与电脑相同的个人微软账号登录。登录和选择文件都无需同步密钥。", FADED);
+        signInOptions();
         fileOption();
     }
 
@@ -158,19 +187,19 @@ final class AccountPanel {
     }
 
     private void configure() {
-        panel.setTitle("登录个人微软账号");
+        panel.setTitle("高级登录设置");
         body.removeAllViews();
         String saved = login.clientId();
         String preferred = MicrosoftLogin.preferredClientId(saved, BuildConfig.MICROSOFT_CLIENT_ID);
         boolean online = login.enabled();
-        paragraph("使用与电脑相同的个人微软账号。请在系统浏览器的微软页面输入账号和密码，按提示完成验证。微软也可能提供通行密钥等登录方式。", FADED);
+        paragraph("请在系统浏览器的微软页面完成登录。更改应用或目录后需重新授权。", FADED);
         if (preferred.isEmpty()) {
             paragraph("此版本尚未配置登录。首次使用需在 Microsoft Entra 注册支持个人账号的应用，添加 Android 平台并填写下方公开 ID。无需客户端密钥。", WARN);
             if (!online) fileOption();
             registration();
         } else {
             paragraph(MicrosoftLogin.validClientId(saved) ? "已填入上次使用的公开客户端 ID 和目录。"
-                    : "已填入此版本的公开客户端 ID。请确认与电脑端的同步方式一致。", MINT);
+                    : "已填入内置客户端 ID。使用应用专属目录时，电脑端应登录同一应用。", MINT);
         }
         paragraph("应用程序（客户端）ID", WHITE);
         EditText id = ui.field("请粘贴公开客户端 ID", false, 64);
@@ -180,15 +209,21 @@ final class AccountPanel {
         RadioGroup directory = new RadioGroup(ui);
         RadioButton normal = option("Windows OneDrive 目录");
         RadioButton app = option("应用专属目录");
-        directory.addView(normal);
         directory.addView(app);
+        directory.addView(normal);
         ui.add(body, directory, 12);
         TextView hint = ui.label("", 14, FADED, false);
         directory.setOnCheckedChangeListener((group, selected) -> hint.setText(app.isChecked()
                 ? "适合 Windows 应用内登录，需要相同的应用 ID。微软要求授予应用文件夹读写权限，手机只读取设备文件。"
                 : "适合 Windows 自动识别的同步目录。微软的 Files.Read 授权可读取整个网盘，本应用仅访问 PureView Remote - Account。若只想授权指定文件，请用免注册方式。"));
-        (MicrosoftLogin.validClientId(saved) && login.appFolder() ? app : normal).setChecked(true);
+        (MicrosoftLogin.preferredAppFolder(saved, login.appFolder()) ? app : normal).setChecked(true);
         ui.add(body, hint, 6);
+        if (MicrosoftLogin.validClientId(BuildConfig.MICROSOFT_CLIENT_ID)) {
+            action("使用内置应用和专属目录", () -> {
+                id.setText(BuildConfig.MICROSOFT_CLIENT_ID);
+                app.setChecked(true);
+            });
+        }
         CheckBox confirm = new CheckBox(ui);
         if (online) {
             confirm.setText("确认在新账号授权并成功读取目录后替换本机登录。取消或失败将保留原账号。");
@@ -206,18 +241,11 @@ final class AccountPanel {
                 Toast.makeText(ui, "请先确认替换本机登录。", Toast.LENGTH_SHORT).show();
                 return;
             }
-            try {
-                Intent browser = login.browser(clientId, app.isChecked(), prompt);
-                ui.startActivityForResult(browser, LOGIN);
-                progress();
-            } catch (RuntimeException error) {
-                login.cancelPending();
-                render(null, "无法打开授权页面，请检查系统浏览器。");
-            }
+            authorize(clientId, app.isChecked(), prompt);
         };
-        ui.add(body, ui.button(online ? "用其他账号登录" : "前往微软输入账号和密码",
-                PRIMARY, WHITE, () -> start.accept(MicrosoftLogin.Prompt.SIGN_IN)), 14);
-        action("选择浏览器中的账号", () -> start.accept(MicrosoftLogin.Prompt.CHOOSE));
+        ui.add(body, ui.button("继续前往微软", PRIMARY, WHITE,
+                () -> start.accept(MicrosoftLogin.Prompt.CHOOSE)), 14);
+        action("用其他账号登录", () -> start.accept(MicrosoftLogin.Prompt.SIGN_IN));
         if (!preferred.isEmpty()) {
             if (!online) fileOption();
             registration();
@@ -335,7 +363,7 @@ final class AccountPanel {
 
     private void readOnline(MicrosoftLogin.Session session, boolean signingIn) {
         if (disposed) return;
-        if (session == null) { render(null, "微软登录未完成，请核对客户端 ID、回调地址和授权。"); return; }
+        if (session == null) { render(null, "微软登录未完成，请检查网络和授权，或核对高级登录设置。"); return; }
         try {
             login.access(session, token -> {
                 if (disposed) return;

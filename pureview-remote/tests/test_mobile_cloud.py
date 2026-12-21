@@ -204,6 +204,13 @@ class AccountEntryTests(unittest.TestCase):
             self.assertTrue(self.button(name).winfo_ismapped())
         self.button("登录微软账号").invoke()
         self.assertEqual(dc.mode, "account_graph")
+        self.assertFalse(dc.advanced)
+        dc.submit.invoke()
+        self.assertEqual(dc._run.call_args.args[1].args[:2],
+                         ("account_graph", "ab64d775-7820-4051-ab0b-bf7dfb721a63"))
+        dc._run.reset_mock()
+        self.button("高级设置").invoke()
+        dc.app_id.set("")
         dc.submit.invoke()
         self.assertIn("客户端", dc.error)
         dc._run.assert_not_called()

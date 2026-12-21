@@ -135,6 +135,8 @@ class MicrosoftLoginTests(unittest.TestCase):
     def test_no_wildcard_callback_or_invalid_public_application(self):
         with self.assertRaises(UserSyncError):
             auth.MicrosoftLogin("invalid").sign_in()
+        with self.assertRaises(UserSyncError):
+            auth.MicrosoftLogin("00000000-0000-0000-0000-000000000000").sign_in()
         self.container.return_value = True
         with self.assertRaises(UserSyncError):
             auth.MicrosoftLogin(APP).sign_in()

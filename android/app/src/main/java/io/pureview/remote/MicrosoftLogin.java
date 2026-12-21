@@ -14,12 +14,14 @@ import net.openid.appauth.AuthorizationResponse;
 import net.openid.appauth.AuthorizationService;
 import net.openid.appauth.AuthorizationServiceConfiguration;
 import net.openid.appauth.ResponseTypeValues;
+import net.openid.appauth.TokenResponse;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Set;
 import java.util.function.Consumer;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -58,8 +60,28 @@ final class MicrosoftLogin {
         return validClientId(bundled) ? bundled : "";
     }
 
+    /** New logins default to the app folder. Never reinterpret an existing profile on upgrade. */
+    static boolean preferredAppFolder(String savedId, boolean savedAppFolder) {
+        return !validClientId(savedId) || savedAppFolder;
+    }
+
     static String scope(boolean appFolder) {
         return "https://graph.microsoft.com/" + (appFolder ? "Files.ReadWrite.AppFolder" : "Files.Read");
+    }
+
+    static boolean matchesGrant(String id, boolean appFolder, String authorizedId, String tokenId,
+                                Set<String> requested, Set<String> granted) {
+        if (!validClientId(id) || !id.equals(authorizedId) || !id.equals(tokenId)) return false;
+        String expected = scope(appFolder);
+        if (requested == null || requested.size() != 2 || !requested.contains(expected)
+                || !requested.contains("offline_access")) return false;
+        // OAuth can omit scope for an unchanged grant. Graph may return short names.
+        if (granted == null) return true;
+        String shortName = expected.substring(expected.lastIndexOf('/') + 1);
+        for (String value : granted) {
+            if (expected.equalsIgnoreCase(value) || shortName.equalsIgnoreCase(value)) return true;
+        }
+        return false;
     }
 
     boolean enabled() { return prefs.contains("state"); }
@@ -121,11 +143,23 @@ final class MicrosoftLogin {
             this.id = id;
             this.appFolder = appFolder;
         }
+
+        boolean matchesProfile() {
+            AuthorizationResponse auth = state.getLastAuthorizationResponse();
+            TokenResponse token = state.getLastTokenResponse();
+            return auth != null && token != null && matchesGrant(id, appFolder,
+                    auth.request.clientId, token.request.clientId,
+                    auth.request.getScopeSet(), token.scope == null ? null : token.getScopeSet());
+        }
     }
 
     void access(Session session, Consumer<String> result) {
+        if (!session.matchesProfile()) {
+            result.accept(null);
+            return;
+        }
         session.state.performActionWithFreshTokens(service(), (access, identity, error) ->
-                result.accept(error == null ? access : null));
+                result.accept(error == null && session.matchesProfile() ? access : null));
     }
 
     private static SecretKey key(boolean create) throws Exception {
@@ -163,6 +197,7 @@ final class MicrosoftLogin {
 
     // All Android Keystore and storage operations run on the directory worker.
     void save(Session session) throws Exception {
+        if (!session.matchesProfile()) throw new IOException();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
         cipher.updateAAD(metadata(session.id, session.appFolder));
@@ -174,8 +209,10 @@ final class MicrosoftLogin {
     }
 
     Session load() throws Exception {
+        // The bundled defaults are only for starting a new interactive login.
         String id = clientId();
         boolean app = appFolder();
+        if (!validClientId(id)) throw new IOException();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(false),
                 new GCMParameterSpec(128, Base64.getDecoder().decode(prefs.getString("iv", ""))));

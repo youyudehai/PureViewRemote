@@ -52,7 +52,10 @@ class MicrosoftLogin:
 
     def _client(self, state: str):
         try:
-            client_id = str(UUID(self._client_id.strip()))
+            public_id = UUID(self._client_id.strip())
+            if public_id.int == 0:
+                raise ValueError
+            client_id = str(public_id)
         except (ValueError, AttributeError, TypeError):
             raise UserSyncError(_APP_SETTINGS) from None
         # MSAL's browser helper can log the authorization URL even at INFO.

@@ -148,6 +148,96 @@ class SyncModeTests(unittest.TestCase):
             self.assertNotIn(secret, data)
         self.discovery.assert_not_called()
 
+    def _transfer_fixture(self):
+        self.enterContext(patch("cloud_sync.MICROSOFT_CLIENT_ID", APP_ID))
+        self.a.setup_account("account_folder", str(self.root), "家里")
+        self.b.setup_account("account_folder", str(self.root), "办公室")
+        self.a.refresh()
+        (self.account / "pvm1-12345678.pvlink").write_bytes(b"private-mobile-fixture")
+
+    def test_transfer_preview_reads_only_and_commit_switches_without_credentials(self):
+        self._transfer_fixture()
+        before, profile = self._files(self.account), self.a.local.read()
+        preview = self.a.preview_folder_transfer()
+        self.sessions[-1].sign_in.assert_called_once()
+        self.assertEqual(preview.account, "example@example.test")
+        self.assertEqual(preview.additions, {HOME: "家里", OFFICE: "办公室"})
+        self.assertNotIn(preview.account, repr(preview))
+        self.assertFalse(self.graph[True])
+        self.assertEqual(self.a.local.read(), profile)
+        self.a.transfer_folder(preview)
+        self.assertEqual(self._files(self.account), before)
+        fresh = self._client(HOME)
+        fresh.load()
+        fresh.refresh()
+        self._assert_account(fresh, "account_graph")
+        self.assertEqual(fresh.state.items, preview.additions)
+        self.assertNotEqual(fresh.local.read()["writer"], profile["writer"])
+        self.assertEqual(fresh.local.read()["location"], APP_ID)
+        self.assertEqual(len(self.graph[True]), 1)
+        payload = next(iter(self.graph[True].values()))
+        for marker in (b"private-", b"test-personal-account", b"example@example.test"):
+            self.assertNotIn(marker, payload)
+        self.b.refresh()
+        self._assert_account(self.b, "account_folder")
+
+    def test_transfer_preserves_target_names_and_deletions(self):
+        self._transfer_fixture()
+        old = self._client(HOME, "prior")
+        old.setup_account("account_graph", APP_ID, "保留新名称")
+        desk = self._client(OFFICE, "prior")
+        desk.setup_account("account_graph", APP_ID, "删除前")
+        desk.refresh(target=OFFICE, label=None)
+        before = self.graph[True].copy()
+        preview = self.a.preview_folder_transfer()
+        self.assertFalse(preview.additions)
+        self.a.transfer_folder(preview)
+        self.assertEqual(self.a.state.items, {HOME: "保留新名称"})
+        self.assertEqual(before, self.graph[True])
+
+    def test_transfer_rechecks_source_and_destination_before_upload(self):
+        self._transfer_fixture()
+        preview = self.a.preview_folder_transfer()
+        self.b.refresh(target=OFFICE, label="改名")
+        with self.assertRaises(UserSyncError):
+            self.a.transfer_folder(preview)
+        self.assertFalse(self.graph[True])
+        preview = self.a.preview_folder_transfer()
+        self._client(TABLET).setup_account("account_graph", APP_ID, "第三台")
+        now = self.graph[True].copy()
+        with self.assertRaises(UserSyncError):
+            self.a.transfer_folder(preview)
+        self.assertEqual(self.graph[True], now)
+        self._assert_account(self.a, "account_folder")
+
+    def test_transfer_rejects_unidentified_or_changed_account_and_preserves_failed_profile(self):
+        self._transfer_fixture()
+        original = self.a.local.read()
+        with patch.object(self.a, "_open", return_value=(Mock(read_all=lambda: {}), Mock(username=""))):
+            with self.assertRaises(UserSyncError):
+                self.a.preview_folder_transfer()
+        preview = self.a.preview_folder_transfer()
+        preview.login.home_id = "wrong"
+        with self.assertRaises(UserSyncError):
+            self.a.transfer_folder(preview)
+        preview = self.a.preview_folder_transfer()
+        preview.store.put = Mock(side_effect=UserSyncError("offline"))
+        with self.assertRaises(UserSyncError):
+            self.a.transfer_folder(preview)
+        self.assertEqual(self.a.local.read(), original)
+        self.assertFalse(self.graph[True])
+        preview = self.a.preview_folder_transfer()
+        with patch.object(self.a.local, "write", side_effect=UserSyncError("disk")):
+            with self.assertRaisesRegex(UserSyncError, "仍使用原目录"):
+                self.a.transfer_folder(preview)
+        self.assertEqual(self.a.local.read(), original)
+        self.a.refresh()
+        self._assert_account(self.a, "account_folder")
+        preview = self.a.preview_folder_transfer()
+        self.assertFalse(preview.additions)
+        self.a.transfer_folder(preview)
+        self._assert_account(self.a, "account_graph")
+
     def test_shared_directory_requires_only_key_and_folder_even_after_restart(self):
         folder = self.temp / "共享目录"
         folder.mkdir()

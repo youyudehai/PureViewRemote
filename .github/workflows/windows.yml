@@ -341,6 +341,19 @@ jobs:
           [配对和微软登录说明](https://github.com/youyudehai/PureViewRemote/blob/v2.1/android/README.md)
           NOTES
           fi
+          if [[ "$TAG" == "v2.2" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### Windows 与安卓共用微软登录
+
+          - 首次使用时，在电脑「我的设备 → 账号同步」点「登录微软账号并同步」，再在安卓首页点「登录微软账号」。两端使用同一微软个人账号，默认访问 OneDrive 应用专属目录，无需手填客户端 ID 或同步密钥。
+          - 已用 Windows OneDrive 目录的电脑可继续使用原方式，或点「我的设备 → 迁移到微软登录」。确认目标账号后才补充缺失的设备码和名称，保留原文件、目标名称和删除记录。每台旧电脑都要单独切换。配对文件需重新点「同步手机配对」。
+          - 远控仍需授权码或连接密码。保留设备码、扫码、免注册选文件、自定义客户端 ID 与 Windows 密钥同步。
+          - 微软已在未登录状态下按预期返回两个回调地址。尚未使用真实个人账号验证登录和跨设备同步。Windows EXE 未签名，请核对 SHA-256。
+
+          [同步与迁移指南](https://github.com/youyudehai/PureViewRemote/blob/v2.2/pureview-remote/ONEDRIVE.md)
+          NOTES
+          fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
             --draft --title "PureViewRemote $TAG" --notes-file notes.md
           all=$(releases)
