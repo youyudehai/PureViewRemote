@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.View;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -22,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 import static io.pureview.remote.MainActivity.*;
@@ -39,6 +41,7 @@ final class AccountPanel {
     private LinearLayout body;
     private boolean busy, disposed, checkingRedirect;
     private String nextRedirect;
+    private Connection connection;
 
     AccountPanel(MainActivity ui) {
         this.ui = ui;
@@ -188,7 +191,7 @@ final class AccountPanel {
 
     private void signInOptions() {
         ui.add(body, ui.button("登录微软账号", PRIMARY, WHITE, this::signIn), 10);
-        paragraph("使用与电脑相同的个人微软账号。默认同步 OneDrive 应用专属目录，手机只读取设备文件。", FADED);
+        paragraph("使用与电脑相同的个人微软账号。默认读取 OneDrive 应用专属目录，选择同账号连接时也会写入临时请求。", FADED);
         action("高级登录设置", this::configure);
     }
 
@@ -201,6 +204,16 @@ final class AccountPanel {
     }
 
     private void render(List<DeviceList.Device> devices, String message) {
+        render(devices, message, "");
+    }
+
+    // Only a successful Graph read of this exact app-folder session supplies a version.
+    private boolean current(String version) {
+        return !version.isEmpty() && login.enabled() && login.appFolder() && !login.waiting()
+                && version.equals(login.sessionVersion());
+    }
+
+    private void render(List<DeviceList.Device> devices, String message, String version) {
         checkingRedirect = false;
         nextRedirect = null;
         busy = false;
@@ -217,11 +230,21 @@ final class AccountPanel {
         if (devices != null) {
             if (devices.isEmpty()) paragraph("列表为空。请在电脑端启用账号同步并核对目录。", FADED);
             else {
-                paragraph("列表不代表设备在线。选择电脑后仍需验证远控权限。", FADED);
+                boolean account = current(version);
+                paragraph(account ? "请先在电脑端「我的设备」开启同账号免输码。手动连接可使用授权码或连接密码。"
+                        : "列表不代表设备在线。选择电脑后仍需验证远控权限。", FADED);
                 for (DeviceList.Device device : devices) {
                     Destination choice = destination(device.id, ui.known(device.id), device.pairing);
-                    String line = device.label + "\n" + device.id + "   ·   " + choice.label;
-                    action(line, () -> select(device));
+                    if (account && choice != Destination.CONFLICT) {
+                        paragraph(device.label + "   ·   " + device.id, WHITE);
+                        LinearLayout row = ui.stack(false);
+                        ui.share(row, ui.button("同账号连接", PRIMARY, WHITE,
+                                () -> connect(device, version)));
+                        ui.share(row, ui.button("手动连接", SURFACE, WHITE, () -> select(device)));
+                        ui.add(body, row, 6);
+                    } else {
+                        action(device.label + "\n" + device.id + "   ·   " + choice.label, () -> select(device));
+                    }
                 }
             }
         }
@@ -277,6 +300,104 @@ final class AccountPanel {
         }
     }
 
+    private void connect(DeviceList.Device device, String version) {
+        if (busy || !open()) return;
+        if (!current(version)) {
+            render(null, "登录状态已更改，请刷新设备列表。");
+            return;
+        }
+        connection = new Connection(device, version);
+        connection.start();
+    }
+
+    /** A request belongs to a single visible panel and a single encrypted login.
+     * Dismissing it must also invalidate late OAuth and Graph callbacks. */
+    private final class Connection implements View.OnAttachStateChangeListener {
+        private static final String SIGN_IN = "登录状态已更改或过期，请重新登录并刷新设备列表。";
+        private final DeviceList.Device device;
+        private final Pairing known;
+        private final LinearLayout owner = body;
+        private final Runnable deadline = () -> finish(null, AccountAccess.TIMEOUT);
+        private volatile String version;
+        private volatile boolean cancelled;
+        private Future<?> task;
+
+        Connection(DeviceList.Device device, String version) {
+            this.device = device;
+            this.known = ui.known(device.id);
+            this.version = version;
+        }
+
+        private boolean active() { return !cancelled && current(version); }
+
+        void start() {
+            progress("正在请求连接 " + device.label + "…\n请保持此窗口打开，最多等待 45 秒。");
+            owner.addOnAttachStateChangeListener(this);
+            main.postDelayed(deadline, AccountAccess.TIMEOUT_MS);
+            task = worker.submit(() -> {
+                try {
+                    MicrosoftLogin.Session session = login.load();
+                    main.post(() -> authorizeRequest(session));
+                } catch (Exception invalid) {
+                    main.post(() -> finish(null, SIGN_IN));
+                }
+            });
+        }
+
+        private void authorizeRequest(MicrosoftLogin.Session session) {
+            if (!active() || !session.appFolder) { finish(null, SIGN_IN); return; }
+            try {
+                login.access(session, token -> {
+                    if (!active() || token == null) { finish(null, SIGN_IN); return; }
+                    task = worker.submit(() -> request(session, token));
+                });
+            } catch (RuntimeException invalid) {
+                finish(null, SIGN_IN);
+            }
+        }
+
+        private void request(MicrosoftLogin.Session session, String token) {
+            try {
+                if (!active()) { main.post(() -> finish(null, SIGN_IN)); return; }
+                login.save(session); // AppAuth may have rotated the refresh token.
+                version = login.sessionVersion();
+                AccountMailbox box = new AccountMailbox(token, device.id);
+                AccountAccess.Grant grant = AccountAccess.request(box, device.id, known, device.pairing, this::active);
+                main.post(() -> finish(grant, ""));
+            } catch (AccountAccess.Failure safe) {
+                main.post(() -> finish(null, safe.getMessage()));
+            } catch (Exception unavailable) {
+                main.post(() -> finish(null, "无法完成同账号连接，请检查 OneDrive 和电脑设置后重试。"));
+            }
+        }
+
+        private void finish(AccountAccess.Grant grant, String message) {
+            if (cancelled) return;
+            cancel();
+            if (!open() || owner != body || ui.isFinishing() || ui.isDestroyed()) return;
+            if (!current(version)) render(null, SIGN_IN);
+            else if (grant == null) render(null, message);
+            else {
+                panel.dismiss();
+                ui.fromAccount(grant.pc, grant.seed, grant.meshSecret);
+            }
+        }
+
+        void cancel() {
+            cancelled = true;
+            owner.removeOnAttachStateChangeListener(this);
+            main.removeCallbacks(deadline);
+            if (task != null) task.cancel(true);
+            if (connection == this) {
+                connection = null;
+                busy = false;
+            }
+        }
+
+        @Override public void onViewAttachedToWindow(View view) {}
+        @Override public void onViewDetachedFromWindow(View view) { cancel(); }
+    }
+
     private void pick() {
         try { ui.startActivityForResult(LocalDirectory.picker(), PICK); }
         catch (RuntimeException invalid) { render(null, "无法打开系统文件选择器。"); }
@@ -310,7 +431,7 @@ final class AccountPanel {
         ui.add(body, directory, 12);
         TextView hint = ui.label("", 14, FADED, false);
         directory.setOnCheckedChangeListener((group, selected) -> hint.setText(app.isChecked()
-                ? "适合 Windows 应用内登录，需要相同的应用 ID。微软要求授予应用文件夹读写权限，手机只读取设备文件。"
+                ? "适合 Windows 应用内登录，需要相同的应用 ID。手机读取设备文件，选择同账号连接时会写入临时请求。"
                 : "适合 Windows 自动识别的同步目录。微软的 Files.Read 授权可读取整个网盘，本应用仅访问 PureView Remote - Account。若只想授权指定文件，请用免注册方式。"));
         (MicrosoftLogin.preferredAppFolder(saved, login.appFolder()) ? app : normal).setChecked(true);
         ui.add(body, hint, 6);
@@ -456,6 +577,8 @@ final class AccountPanel {
     private void readOnline(MicrosoftLogin.Session session, boolean signingIn) {
         if (disposed) return;
         if (session == null) { render(null, "微软登录未完成，请检查网络和授权，或核对高级登录设置。"); return; }
+        String beforeAccess = login.sessionVersion();
+        Runnable changed = () -> render(null, "登录状态已更改，请刷新设备列表。");
         try {
             login.access(session, token -> {
                 if (disposed) return;
@@ -463,7 +586,9 @@ final class AccountPanel {
                 background(() -> {
                     // Refresh-token rotation belongs to the current account. A replacement
                     // account must also prove it can read the selected directory first.
+                    if (!beforeAccess.equals(login.sessionVersion())) return changed;
                     if (!signingIn) login.save(session);
+                    String beforeRead = login.sessionVersion();
                     List<DeviceList.Device> list;
                     try {
                         list = DeviceList.merge(GraphDirectory.read(token, session.appFolder));
@@ -471,8 +596,13 @@ final class AccountPanel {
                         String reason = safe.getMessage();
                         return (Runnable) () -> render(null, reason == null ? "无法读取设备目录。" : reason);
                     }
+                    if (!beforeRead.equals(login.sessionVersion())) return changed;
                     if (signingIn) login.save(session);
-                    return (Runnable) () -> render(list, "");
+                    String version = signingIn ? login.sessionVersion() : beforeRead;
+                    return (Runnable) () -> {
+                        if (!version.equals(login.sessionVersion())) changed.run();
+                        else render(list, "", session.appFolder ? version : "");
+                    };
                 }, Runnable::run, "无法安全保存登录状态，请检查手机的安全存储。");
             });
         } catch (RuntimeException error) { render(null, "无法读取登录状态，请重新登录。"); }
@@ -480,6 +610,7 @@ final class AccountPanel {
 
     void close() {
         disposed = true;
+        if (connection != null) connection.cancel();
         nextRedirect = null;
         main.removeCallbacks(timeout);
         worker.shutdownNow();

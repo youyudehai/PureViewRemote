@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import requests
+from urllib3 import HTTPHeaderDict
 
 from cloud_errors import UserSyncError
 from onedrive_graph import GraphStore
@@ -219,29 +220,78 @@ class GraphStoreTests(unittest.TestCase):
             self.store.read_all()
         self.assertTrue(error.exception.retryable)
 
+    def test_personal_and_legacy_download_urls_strip_authorization_and_preserve_signed_query(self):
+        for host in ("my.microsoftpersonalcontent.com", "onedrive.live.com", "storage.live.com",
+                     "files.live.com", "b.files.1drv.com", "a.files.live.com", "b.storage.live.com",
+                     "c.onedrive.live.com", "d.sharepoint.com", "MY.MICROSOFTPERSONALCONTENT.COM:443",
+                     "b.files.1drv.com:443"):
+            with self.subTest(host=host):
+                url = f"https://{host}/personal/demo/_layouts/15/download.aspx?UniqueId={{test}}&sig=a%2Bb%3D"
+                reply = response(status=302, headers={"Location": url})
+                reply.raw = Mock(headers=HTTPHeaderDict({"location": url}))
+                self.request.reset_mock()
+                self.request.side_effect = [root(), page(record(name=ACCOUNT)), reply, response(b"abc")]
+                self.assertEqual(GraphStore(lambda: TOKEN, account=True).read_all(), {ACCOUNT: b"abc"})
+                self.assertEqual(self.request.call_count, 4)
+                self.assertEqual(self.call(2)[:2], ("GET", DRIVE + "/items/A1!101/content"))
+                method, target, options = self.call(3)
+                self.assertEqual((method, target, options["data"]), ("GET", url, None))
+                self.assertEqual(options["headers"], {"Accept-Encoding": "identity"})
+
     def test_cdn_url_and_listing_continuation_are_strictly_restricted(self):
         for url in ("http://b.files.1drv.com/data", "https://files.1drv.com.evil.test/",
-                    "https://foo@b.files.1drv.com/data", "https://b.files.1drv.com:443/",
+                    "https://foo@b.files.1drv.com/data", "https://b.files.1drv.com:444/",
+                    "https://1drv.com/", "https://sharepoint.com/", "https://other.microsoftpersonalcontent.com/",
+                    "https://my.microsoftpersonalcontent.com.bad.test/", "https://x.my.microsoftpersonalcontent.com/",
+                    "https://a.files.live.com:/", "https://storage.live.com:0443/",
+                    "https://files.live.com:443@abc.files.live.com/", "https://.files.1drv.com/",
+                    "https://x..files.1drv.com/", "https://-b.1drv.com/", "https://x-.1drv.com/",
+                    "https://%61.files.1drv.com/", "https://tést.1drv.com/", "https://" + "a"*64 + ".1drv.com/",
+                    CDN + " ", CDN + "#", CDN + "#secret", CDN + "%", CDN + "\n", CDN + "a" * 16384,
                     "https://127.0.0.1/", "//bad.test", "https://[wrong", "https://bad.test\\@x.1drv.com/"):
             with self.subTest(url=url):
+                self.request.reset_mock()
                 self.request.side_effect = [root(), page(record()), response(status=302, headers={"Location": url})]
-                with self.assertRaisesRegex(UserSyncError, "链接"):
+                with self.assertRaisesRegex(UserSyncError, "OD-D") as err:
                     self.store.read_all()
-        for url in (CDN, DRIVE + "/items/Other/children?$skip=1", DRIVE + "/root", CHILDREN + "#secret"):
+                self.assertNotIn("mock-signature", str(err.exception))
+                self.assertEqual(self.request.call_count, 3)
+        for url in (CDN, DRIVE + "/items/Other/children?$skip=1", DRIVE + "/root",
+                    CHILDREN + "?$skip=1#secret", CHILDREN + "?$skip=1\n", CHILDREN + "?$skip=1\\"):
             self.request.side_effect = [root(), page(more=url)]
-            with self.assertRaisesRegex(UserSyncError, "链接"):
+            with self.assertRaisesRegex(UserSyncError, "OD-P"):
                 self.store.read_all()
         next_url = CHILDREN + "?$skiptoken=loop"
         self.request.side_effect = [root(), page(more=next_url), page(more=next_url)]
-        with self.assertRaises(UserSyncError):
+        with self.assertRaisesRegex(UserSyncError, "OD-P"):
             self.store.read_all()
+
+    def test_missing_or_multiple_locations_are_never_followed(self):
+        duplicate = response(status=302, headers={"Location": CDN})
+        headers = HTTPHeaderDict({"Location": CDN})
+        headers.add("location", CDN)
+        duplicate.raw = Mock(headers=headers)
+        for bad in (response(status=302), duplicate):
+            self.request.reset_mock()
+            self.request.side_effect = [root(), page(record()), bad]
+            with self.assertRaisesRegex(UserSyncError, "OD-D"):
+                self.store.read_all()
+            self.assertEqual(self.request.call_count, 3)
+
+    def test_metadata_and_non_302_download_redirects_rejected(self):
+        for prefix, status in (([], 302), ([root()], 302), ([root(), page(record())], 307)):
+            self.request.reset_mock()
+            self.request.side_effect = prefix + [response(status=status, headers={"Location": CDN})]
+            with self.assertRaisesRegex(UserSyncError, "OD-G"):
+                self.store.read_all()
+            self.assertEqual(self.request.call_count, len(prefix) + 1)
 
     def test_no_redirect_chain_or_write_redirect(self):
         hop = response(status=302, headers={"Location": CDN})
         self.request.side_effect = [root(), page(record()), hop, hop, root(), page(), hop]
-        with self.assertRaisesRegex(UserSyncError, "链接"):
+        with self.assertRaisesRegex(UserSyncError, "OD-R"):
             self.store.read_all()
-        with self.assertRaisesRegex(UserSyncError, "链接"):
+        with self.assertRaisesRegex(UserSyncError, "OD-G"):
             self.store.put(NAME, b"abc")
         self.assertEqual(self.request.call_count, 7)
 

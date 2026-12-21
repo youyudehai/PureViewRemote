@@ -345,7 +345,8 @@ class PureViewGUI:
             self.root, ico_path, on_show=self._show_window, on_toggle=self._toggle_host,
             on_exit=self._quit, is_running=lambda: self.host.running,
             is_unattended=lambda: self.config.password_active or self.config.unattended_active
-            or bool(self.config.trusted_devices), on_unavailable=self._tray_unavailable,
+            or bool(self.config.trusted_devices) or bool(self._devices().state.access_epoch),
+            on_unavailable=self._tray_unavailable,
         )
         if not self.tray.start():
             self.lbl_tray.configure(text="托盘不可用，点 × 最小化")
@@ -1334,6 +1335,8 @@ class PureViewGUI:
         entry = center._recent(did)
         kind = "密码" if entry["method"] == "password" else "授权码"
         hint = "本机已存" + kind if entry.get("protected_credential") else "连接时验证"
+        if center.state.mode == "account_graph":
+            hint = "优先同账号连接"
         self._action(row, "连接", lambda: center._connect(did), symbol="arrow", fill="#283b70",
                      fg=ACCENT, pixels=29, padx=9).pack(side="right", padx=p(8))
         pc = icon(row, "screen", size=18)
@@ -1347,7 +1350,13 @@ class PureViewGUI:
 
         def fill(_):
             if did in center.state.items and did != self.config.device_id:
-                self._on_recent_select(center._recent(did))
+                if center.state.mode == "account_graph":
+                    if not self.client_tunnel and not center.connecting:
+                        self._change_login_method()
+                        self.var_target_id.set(format_device_id(did))
+                        self._account_status("点击连接可自动验证同一微软账号。")
+                else:
+                    self._on_recent_select(center._recent(did))
 
         for target in (row, pc, labels, title, details):
             target.configure(cursor="hand2")
@@ -1424,7 +1433,22 @@ class PureViewGUI:
 
         self.root.after(60, finish)
 
+    def _account_status(self, text):
+        self.lbl_client_status.configure(text=text, fg=themed(self.root, WARN))
+
+    def _prepare_account(self, did):
+        self._pending_history = None
+        self._change_login_method()
+        self.var_target_id.set(format_device_id(did))
+        self._account_status("正在验证同一微软账号，等待被控电脑响应…")
+        self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
+
     def _on_connect_click(self) -> None:
+        center = getattr(self, "_device_center", None)
+        if center and center.connecting:
+            center.connecting[1].set()
+            self._account_status("正在取消同账号连接…")
+            return
         if self.client_tunnel is not None:
             self._disconnect_client()
             return
@@ -1447,6 +1471,10 @@ class PureViewGUI:
                 "设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root
             )
             return
+        if (not code and center and center.state.mode == "account_graph"
+                and not is_direct_addr and did in center.state.items):
+            center._connect(did)
+            return
         if use_password and not _strong_password(code):
             messagebox.showwarning(
                 "连接密码", "请输入在被控端设置的连接密码，或改选「授权码」。", parent=self.root
@@ -1462,15 +1490,24 @@ class PureViewGUI:
         self._pending_history = (
             None if is_direct_addr else (did, method, code if self.var_remember.get() else "")
         )
+        self._start_tunnel(did, code, use_password)
+
+    def _start_tunnel(self, did, code, use_password, *, account=None):
+        extra = {}
+        if account:
+            self._pending_history = None
+            extra = dict(account_seed=account.seed, account_mesh=account.mesh)
+            self.var_target_id.set(format_device_id(did))
         client = EasyTierClientTunnel(
+            **extra,
             device_id=did,
             auth_code=code,
             password_mode=use_password,
             resolution_mode=getattr(self, "resolution_mode", "remote"),
             peers=self.config.easytier.active_peers,
             dual_stack=self.config.easytier.dual_stack,
-            remote_ip=self.config.easytier.target_ip,
-            remote_port=self.config.port,
+            remote_ip="10.126.126.1" if account else self.config.easytier.target_ip,
+            remote_port=account.port if account else self.config.port,
             use_tls=self.config.use_tls,
             enable_kcp=self.config.easytier.enable_kcp,
             on_status=lambda state, msg: self._client_status_from_thread(state, msg, client),

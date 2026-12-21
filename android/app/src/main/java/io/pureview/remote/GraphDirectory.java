@@ -2,7 +2,6 @@ package io.pureview.remote;
 
 import java.io.IOException;
 import java.net.Proxy;
-import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
@@ -12,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -22,14 +22,17 @@ import org.json.JSONObject;
 
 /** Read-only Microsoft Graph access. Never cache bearer tokens or preauthenticated URLs. */
 public final class GraphDirectory {
-    private static final String DRIVE = "https://graph.microsoft.com/v1.0/me/drive/";
-    private static final String ITEMS = DRIVE + "items/";
+    static final String DRIVE = "https://graph.microsoft.com/v1.0/me/drive/";
+    static final String ITEMS = DRIVE + "items/";
     // Get the folder itself by path. A closing colon belongs only before a suffix like /children.
     private static final String ACCOUNT = "root:/PureView%20Remote%20-%20Account";
     private static final String INVALID = "OneDrive 返回的设备目录格式无效。";
     private static final String CONFLICT = "OneDrive 设备目录有冲突副本，请在电脑上检查后重试。";
     private static final String CHANGED = "OneDrive 设备目录正在变化，请稍后刷新。";
-    private static final String UNSAFE = "无法验证 OneDrive 返回的链接，已停止读取。";
+    private static final String PAGE = "无法验证 OneDrive 的分页链接，请刷新重试。（OD-P）";
+    private static final String GRAPH = "OneDrive 接口返回了意外的跳转，已停止读取。（OD-G）";
+    private static final String DOWNLOAD = "无法验证 OneDrive 的下载链接，已停止读取。（OD-D）";
+    private static final String REDIRECT = "OneDrive 下载地址要求再次跳转，已停止读取。（OD-R）";
     private static final String LOGIN = "微软登录已失效，请重新登录。";
     private static final int MAX_PAGE = 512 * 1024;
     private static final int MAX_LIST = 65536;
@@ -39,20 +42,23 @@ public final class GraphDirectory {
 
     /** Call on a worker thread. The account folder and app folder are distinct namespaces. */
     public static Map<String, byte[]> read(String accessToken, boolean appFolder) throws IOException {
-        OkHttpClient client = new OkHttpClient.Builder()
+        return read(accessToken, appFolder, client());
+    }
+
+    static OkHttpClient client() {
+        return new OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
                 .connectTimeout(5, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS)
                 .callTimeout(18, TimeUnit.SECONDS).build();
-        return read(accessToken, appFolder, client);
     }
 
     // Keep diagnostics independent of Graph response bodies, signed URLs and transport exceptions.
-    private static final class SyncError extends IOException {
+    static final class SyncError extends IOException {
         SyncError(String message) { super(message); }
     }
 
-    private static final class Entry {
+    static final class Entry {
         final String id;
         final int size;
         final String tag;
@@ -74,7 +80,7 @@ public final class GraphDirectory {
         }
     }
 
-    private static String itemId(JSONObject item) throws SyncError {
+    static String itemId(JSONObject item) throws SyncError {
         Object id = item.opt("id");
         if (!(id instanceof String) || !((String) id).matches("[a-zA-Z0-9!_-]{1,256}")) {
             throw new SyncError(INVALID);
@@ -94,10 +100,7 @@ public final class GraphDirectory {
             Map<String, Entry> files = inventory(client, token, itemId(root));
             Map<String, byte[]> result = new LinkedHashMap<>();
             for (Map.Entry<String, Entry> file : files.entrySet()) {
-                Entry meta = file.getValue();
-                byte[] data = fetch(client, token, ITEMS + meta.id + "/content", meta);
-                if (data.length != meta.size) throw new SyncError(CHANGED);
-                result.put(file.getKey(), data);
+                result.put(file.getKey(), download(client, token, file.getValue()));
             }
             return result;
         } catch (SyncError safe) {
@@ -117,7 +120,7 @@ public final class GraphDirectory {
         Map<String, Entry> records = new LinkedHashMap<>();
         int links = 0, lists = 0;
         while (true) {
-            if (visited.size() >= 8 || !visited.add(page)) throw new SyncError(INVALID);
+            if (visited.size() >= 8 || !visited.add(page)) throw new SyncError(PAGE);
             JSONObject data = json(client, token, page);
             JSONArray rows = data.optJSONArray("value");
             if (rows == null) throw new SyncError(INVALID);
@@ -148,7 +151,7 @@ public final class GraphDirectory {
             Object next = data.opt("@odata.nextLink");
             if (!(next instanceof String) || !safeUrl((String) next)
                     || !((String) next).replace("%21", "!").startsWith(children)) {
-                throw new SyncError(UNSAFE);
+                throw new SyncError(PAGE);
             }
             page = (String) next;
         }
@@ -164,33 +167,51 @@ public final class GraphDirectory {
         for (int i = 0; i < url.length(); i++) {
             char c = url.charAt(i);
             if (c < 33 || c > 126 || c == '\\' || c == '#') return false;
+            if (c == '%' && (i + 2 >= url.length() || Character.digit(url.charAt(i + 1), 16) < 0
+                    || Character.digit(url.charAt(i + 2), 16) < 0)) return false;
         }
         return true;
     }
 
-    private static boolean downloadUrl(String url) {
-        if (!safeUrl(url)) return false;
-        try {
-            URI uri = URI.create(url);
-            String host = uri.getHost();
-            if (!"https".equals(uri.getScheme()) || host == null || !host.equals(uri.getRawAuthority())) {
-                return false;
-            }
-            host = host.toLowerCase(Locale.ROOT);
-            return host.endsWith(".1drv.com") || host.endsWith(".files.live.com")
-                    || host.endsWith(".storage.live.com") || host.endsWith(".onedrive.live.com")
-                    || host.endsWith(".sharepoint.com");
-        } catch (IllegalArgumentException invalid) {
-            return false;
+    private static HttpUrl downloadUrl(String url) throws SyncError {
+        // Some signed OneDrive URLs contain literal braces in the query. Validate
+        // and send the same OkHttp URL without decoding or rebuilding the query.
+        if (!safeUrl(url) || !url.regionMatches(true, 0, "https://", 0, 8)) throw new SyncError(DOWNLOAD);
+        int end = 8;
+        while (end < url.length() && url.charAt(end) != '/' && url.charAt(end) != '?') end++;
+        String authority = url.substring(8, end);
+        String host = authority.endsWith(":443") ? authority.substring(0, authority.length() - 4) : authority;
+        if (host.isEmpty() || host.length() > 253) throw new SyncError(DOWNLOAD);
+        for (String label : host.split("\\.", -1)) {
+            if (!label.matches("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")) throw new SyncError(DOWNLOAD);
         }
+        host = host.toLowerCase(Locale.ROOT);
+        if (!(host.equals("my.microsoftpersonalcontent.com") || host.endsWith(".1drv.com")
+                || host.equals("files.live.com") || host.endsWith(".files.live.com")
+                || host.equals("storage.live.com") || host.endsWith(".storage.live.com")
+                || host.equals("onedrive.live.com") || host.endsWith(".onedrive.live.com")
+                || host.endsWith(".sharepoint.com"))) throw new SyncError(DOWNLOAD);
+        HttpUrl parsed = HttpUrl.parse(url);
+        if (parsed == null || !parsed.isHttps() || parsed.port() != 443 || !host.equals(parsed.host())
+                || !parsed.username().isEmpty() || !parsed.password().isEmpty() || parsed.fragment() != null) {
+            throw new SyncError(DOWNLOAD);
+        }
+        return parsed;
+    }
+
+    static byte[] download(Call.Factory client, String token, Entry file) throws IOException {
+        byte[] data = fetch(client, token, ITEMS + file.id + "/content", file);
+        if (data.length != file.size) throw new SyncError(CHANGED);
+        return data;
     }
 
     private static byte[] fetch(Call.Factory client, String token, String url, Entry file) throws IOException {
-        if (!url.startsWith(DRIVE)) throw new SyncError(UNSAFE);
+        if (!url.startsWith(DRIVE)) throw new SyncError(GRAPH);
+        HttpUrl current = HttpUrl.get(url);
         int limit = file == null ? MAX_PAGE : file.size;
         for (int hop = 0; hop < 2; hop++) {
             if (Thread.currentThread().isInterrupted()) throw new SyncError("已取消读取 OneDrive。");
-            Request.Builder request = new Request.Builder().url(url).header("Accept-Encoding", "identity");
+            Request.Builder request = new Request.Builder().url(current).header("Accept-Encoding", "identity");
             if (hop == 0) {
                 request.header("Authorization", "Bearer " + token);
                 if (file != null && file.tag.startsWith("\"")) request.header("If-Match", file.tag);
@@ -198,8 +219,8 @@ public final class GraphDirectory {
             try (Response response = client.newCall(request.build()).execute()) {
                 int status = response.code();
                 if (status == 302 && hop == 0 && file != null) {
-                    url = response.header("Location");
-                    if (response.headers("Location").size() != 1 || !downloadUrl(url)) throw new SyncError(UNSAFE);
+                    if (response.headers("Location").size() != 1) throw new SyncError(DOWNLOAD);
+                    current = downloadUrl(response.header("Location"));
                     continue; // Build a fresh CDN request with no Graph authorization or version headers.
                 }
                 if (status == 401 || status == 403) {
@@ -210,7 +231,8 @@ public final class GraphDirectory {
                 }
                 if (status == 404 || status == 409 || status == 412) throw new SyncError(CHANGED);
                 if (status == 429 || status >= 500) throw new SyncError("OneDrive 繁忙，请稍后刷新。");
-                if (status != 200) throw new SyncError(status >= 300 && status < 400 ? UNSAFE : INVALID);
+                if (status >= 300 && status < 400) throw new SyncError(hop == 0 ? GRAPH : REDIRECT);
+                if (status != 200) throw new SyncError(INVALID);
                 ResponseBody body = response.body();
                 if (body == null || !"identity".equalsIgnoreCase(response.header("Content-Encoding", "identity"))
                         || body.contentLength() > limit || body.source().request(limit + 1L)) {
@@ -219,6 +241,6 @@ public final class GraphDirectory {
                 return body.source().readByteArray();
             }
         }
-        throw new SyncError(UNSAFE);
+        throw new SyncError(REDIRECT);
     }
 }

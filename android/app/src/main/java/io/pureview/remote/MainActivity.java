@@ -54,6 +54,7 @@ public final class MainActivity extends Activity {
     private FrameLayout root;
     private EditText secret;
     private ControlScreen control;
+    private boolean resumed;
     private AccountPanel directory;
     private TextView status;
     private AlertDialog dialog;
@@ -367,6 +368,28 @@ public final class MainActivity extends Activity {
         home("");
     }
 
+    /** Only called for a freshly verified, host-issued grant. Do not put the
+     * credentials in the manual form, preferences or pairing history. */
+    void fromAccount(Pairing pc, String seed, String meshSecret) {
+        if (control != null || isFinishing() || isDestroyed()) return;
+        if (!resumed) {
+            notice("已停止后台连接，请在「我的设备」重新选择电脑。");
+            return;
+        }
+        String grant = seed != null && seed.length() == 64 && meshSecret != null && meshSecret.length() == 24
+                ? seed + meshSecret : null;
+        if (!AuthProof.validAccount(pc, grant)) {
+            notice("本次账号授权无效，请刷新设备列表后重试。");
+            return;
+        }
+        Pairing previous = known(pc.deviceId);
+        if (previous != null && !previous.pin.equals(pc.pin)) {
+            notice("电脑证书与已配对记录不一致，已停止账号连接。请先核实电脑身份。");
+            return;
+        }
+        openControl(pc, null, "account", grant);
+    }
+
     private void saveRecent() {
         preferences.edit().putString(RECENT, recent.encode()).remove(LAST).apply();
     }
@@ -435,12 +458,16 @@ public final class MainActivity extends Activity {
             secret.requestFocus();
             secret.setError(secret.getHint()); return;
         }
+        openControl(pc, firstContact, method, value);
+    }
+
+    private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value) {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         control = new ControlScreen(this, pc, firstContact);
         refreshScreenProtection();
         secret.setText("");
         root.removeAllViews();
-        control.open(root, method, value);
+        control.open(root, authMode, value);
     }
 
     boolean active(ControlScreen page) { return page == control; }
@@ -502,7 +529,13 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
     @Override protected void onPause() {
+        resumed = false;
         if (control != null) control.releaseInput();
         super.onPause();
     }

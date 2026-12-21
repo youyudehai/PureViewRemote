@@ -82,13 +82,25 @@ public final class MeshLink implements AutoCloseable {
     }
 
     private ProcessBuilder command(String mode, String secret, int port) throws GeneralSecurityException {
-        String pin;
-        if ("password".equals(mode)) {
-            pin = AuthProof.meshPin(deviceId, secret);
-        } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
-            pin = secret.trim();
+        String id = deviceId;
+        if (id.startsWith("PV")) id = id.substring(2);
+        String meshSecret;
+        if ("account".equals(mode)) {
+            if (!AuthProof.validAccount(target, secret)) {
+                throw new IllegalArgumentException("本次账号授权无效，请刷新设备列表后重试。");
+            }
+            // The host already derived this value. The signing seed stays in the app.
+            meshSecret = secret.substring(64);
         } else {
-            throw new IllegalArgumentException("请输入授权码或连接密码。");
+            String pin;
+            if ("password".equals(mode)) {
+                pin = AuthProof.meshPin(deviceId, secret);
+            } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
+                pin = secret.trim();
+            } else {
+                throw new IllegalArgumentException("请输入授权码或连接密码。");
+            }
+            meshSecret = digest("pureview-et-sec-v2:" + id + ":" + pin, 12);
         }
         ProcessBuilder builder = new ProcessBuilder(executable.getAbsolutePath(),
                 "--no-tun", "--use-smoltcp", "--no-listener", "--private-mode=true",
@@ -104,10 +116,8 @@ public final class MeshLink implements AutoCloseable {
         env.put("PUREVIEW_PARENT_PIPE", "1");
         // Match pairing.py without putting passwords, mesh secrets or routing
         // parameters in the command line, a file or application diagnostics.
-        String id = deviceId;
-        if (id.startsWith("PV")) id = id.substring(2);
         env.put("ET_NETWORK_NAME", "pv2-" + digest("pureview-et-net-v2:" + id, 7));
-        env.put("ET_NETWORK_SECRET", digest("pureview-et-sec-v2:" + id + ":" + pin, 12));
+        env.put("ET_NETWORK_SECRET", meshSecret);
         env.put("ET_PEERS", PEERS);
         env.put("ET_STUN_SERVERS", STUN);
         env.put("ET_IPV4", "10.126.126." + (2 + new SecureRandom().nextInt(253)) + "/24");

@@ -95,6 +95,8 @@ final class MicrosoftLogin {
     boolean enabled() { return prefs.contains("state"); }
     boolean appFolder() { return prefs.getBoolean("app", false); }
     String clientId() { return prefs.getString("id", ""); }
+    // Fresh on every encrypted save, including account switches under the same client ID.
+    String sessionVersion() { return prefs.getString("iv", ""); }
 
     private AuthorizationService service() {
         if (service == null) service = new AuthorizationService(activity);

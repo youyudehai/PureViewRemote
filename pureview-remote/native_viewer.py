@@ -250,15 +250,21 @@ class NativeRemoteViewer(ViewerPath):
         device_id: str = "",
         password: str | None = None,
         controller_key: access_keys.Ed25519PrivateKey | None = None,
+        account_key: access_keys.Ed25519PrivateKey | None = None,
         resolution_mode: str = "remote",
     ) -> None:
         self.host = host
         self.udp_port = int(udp_port)
         self._password_mode = password is not None
+        self._account_mode = account_key is not None
+        if self._account_mode and (self.host != "127.0.0.1" or not re.fullmatch("[A-Z0-9]{4,32}", device_id)
+                                   or pin or self._password_mode or controller_key is not None):
+            raise ValueError("同账号连接的目标或凭据无效。")
         self.pin = "" if self._password_mode else str(pin)
         self._password = password
         self._expected_device_id = device_id
         self._controller_key = controller_key if self.pin else None
+        self._account_key = account_key
         self.client_name = client_name or socket.gethostname()
         self.link_label = link_label
         self._link_target = link_label.partition("·")[0] or self.host
@@ -963,7 +969,10 @@ class NativeRemoteViewer(ViewerPath):
         auth = {"client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True}
         if self._relay_options and self._session_pipe is not None and self.host == "127.0.0.1":
             auth["path_v"] = 1
-        if self._password_mode:
+        requires_proof = self._password_mode or self._account_mode
+        if self._account_mode:
+            auth.update(proof_mode="account", public_key=access_keys.public_key_hex(self._account_key))
+        elif self._password_mode:
             auth["proof_mode"] = "password"
         else:
             auth["pin"] = self.pin
@@ -1043,7 +1052,7 @@ class NativeRemoteViewer(ViewerPath):
             self._bytes_recv_win += len(data)
             ptype = data[2]
 
-            if (self._password_mode and not self.authenticated
+            if (requires_proof and not self.authenticated
                     and ptype not in (S_AUTH_PENDING, S_AUTH_OK, S_AUTH_FAIL)):
                 continue
             if ptype in (S_VIDEO_CHUNK, S_VIDEO_FEC):
@@ -1108,8 +1117,8 @@ class NativeRemoteViewer(ViewerPath):
                 except Exception:
                     pass
             elif ptype == S_AUTH_OK:
-                if self._password_mode and signed_challenge is None:
-                    self.auth_error = "对方未完成密码验证，请确认双方都已升级。"
+                if requires_proof and signed_challenge is None:
+                    self.auth_error = "对方未完成身份验证，请确认双方都已升级。"
                     return
                 try:
                     st = json.loads(body.decode("utf-8"))
@@ -1155,8 +1164,12 @@ class NativeRemoteViewer(ViewerPath):
                         return
                     if signed_challenge is None:
                         try:
-                            key = (access_keys.password_key(self._password, device_id)
-                                   if mode == "password" else self._controller_key)
+                            if mode == "account":
+                                key, self._account_key = self._account_key, None
+                            elif mode == "password":
+                                key = access_keys.password_key(self._password, device_id)
+                            else:
+                                key = self._controller_key
                             signature = access_keys.sign_challenge(key, mode, device_id, nonce)
                         except (ValueError, TypeError):
                             self.auth_error = "无法完成身份验证，请检查连接凭据。"
@@ -1171,8 +1184,8 @@ class NativeRemoteViewer(ViewerPath):
                     # prepare the response. Start the timer at actual send.
                     next_auth_send = time.monotonic() + (2.0 if approval_pending else 0.45)
                     continue
-                if self._password_mode and signed_challenge is None:
-                    self.auth_error = "对方未提供密码验证，请确认双方都已升级。"
+                if requires_proof and signed_challenge is None:
+                    self.auth_error = "对方未提供身份验证，请确认双方都已升级。"
                     return
                 if not approval_pending:
                     # Allow the host's 35-second prompt once, even if UDP replies are duplicated.
@@ -2273,7 +2286,7 @@ class NativeRemoteViewer(ViewerPath):
                     pass
 
 
-def _read_viewer_auth(handle: int) -> tuple[str, bool, str]:
+def _read_viewer_auth(handle: int) -> tuple[str | access_keys.Ed25519PrivateKey, bool, str]:
     """Read one bounded message from the launcher's anonymous pipe, including in --windowed."""
     if os.name == "nt":
         import msvcrt
@@ -2283,6 +2296,14 @@ def _read_viewer_auth(handle: int) -> tuple[str, bool, str]:
     if len(data) > 2048:
         raise ValueError("连接凭据过长")
     auth = json.loads(data)
+    if isinstance(auth, dict) and "account_seed" in auth:
+        if (set(auth) != {"account_seed", "device_id"}
+                or not isinstance(auth["device_id"], str) or not re.fullmatch("[A-Z0-9]{4,32}", auth["device_id"])
+                or not isinstance(auth["account_seed"], str) or not re.fullmatch("[0-9a-f]{64}", auth["account_seed"])):
+            raise ValueError("无效的同账号连接凭据")
+        # Keep the seed out of all PIN/password handling, including DPAPI.
+        key = access_keys.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(auth["account_seed"]))
+        return key, False, auth["device_id"]
     if (not isinstance(auth, dict) or not isinstance(auth.get("auth_code"), str)
             or not isinstance(auth.get("password_mode"), bool)
             or not isinstance(auth.get("device_id"), str)
@@ -2330,6 +2351,12 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError, OverflowError, RecursionError):
             log.error("无法读取连接凭据。")
             return 2
+    account_key = None
+    if isinstance(code, access_keys.Ed25519PrivateKey):
+        if args.host != "127.0.0.1" or args.session_pipe is None:
+            log.error("同账号连接需要通过内置组网。")
+            return 2
+        account_key, code = code, ""
     viewer = NativeRemoteViewer(
         host=args.host,
         udp_port=args.port,
@@ -2337,12 +2364,13 @@ def main(argv: list[str] | None = None) -> int:
         password=code if password_mode else None,
         device_id=device_id,
         controller_key=access_keys.load_controller_key() if code and not password_mode else None,
+        account_key=account_key,
         client_name=args.name,
         link_label=args.label,
         is_relay=args.relay,
         resolution_mode=args.resolution_mode,
     )
-    del code
+    del code, account_key
     if args.route_channel:
         from route_channel import open_reader
         viewer._read_route = open_reader(args.route_channel)

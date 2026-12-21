@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -50,11 +51,15 @@ def _client_ip(target: str, previous: str = "") -> str:
 
 
 def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str,
-                   session_handle: int | None = None) -> subprocess.Popen:
+                   session_handle: int | None = None, *, account_seed: str | None = None) -> subprocess.Popen:
     """Pass credentials and the optional lifecycle pipe via explicit inherited handles."""
-    payload = json.dumps({
-        "auth_code": auth_code, "password_mode": password_mode, "device_id": device_id,
-    }, ensure_ascii=False).encode("utf-8")
+    if account_seed is not None:
+        if auth_code or password_mode:
+            raise ValueError("账号连接不能混用其他凭据")
+        credentials = {"account_seed": account_seed, "device_id": device_id}
+    else:
+        credentials = {"auth_code": auth_code, "password_mode": password_mode, "device_id": device_id}
+    payload = json.dumps(credentials, ensure_ascii=False).encode("utf-8")
     # Keep the entire message below the default pipe capacity, even before spawn.
     if len(payload) > 2048:
         raise ValueError("连接凭据过长")
@@ -176,9 +181,21 @@ class EasyTierClientTunnel:
         password_mode: bool = False,
         dual_stack: bool = True,
         resolution_mode: str = "remote",
+        *,
+        account_seed: str | None = None,
+        account_mesh: str | None = None,
     ) -> None:
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
+        self._account_mode = account_seed is not None or account_mesh is not None
+        if self._account_mode:
+            if (not isinstance(account_seed, str) or not re.fullmatch("[0-9a-f]{64}", account_seed)
+                    or not isinstance(account_mesh, str) or not re.fullmatch("[0-9a-f]{24}", account_mesh)
+                    or device_id != self.device_id or not re.fullmatch("[A-Z0-9]{4,32}", self.device_id)
+                    or type(remote_port) is not int or not 1 <= remote_port <= 65534
+                    or auth_code != "" or password_mode):
+                raise ValueError("同账号连接凭据无效，请从同步设备重新连接。")
+        self._account_seed, self._account_mesh = account_seed, account_mesh
         self.password_mode = password_mode
         self.dual_stack = dual_stack
         self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
@@ -265,6 +282,7 @@ class EasyTierClientTunnel:
         finally:
             self.cancel()
             with self._viewer_lock:
+                self._account_seed = self._account_mesh = None
                 viewer, self._viewer_proc = self._viewer_proc, None
                 pipe, self._session_pipe = self._session_pipe, None
             if pipe is not None:
@@ -302,6 +320,8 @@ class EasyTierClientTunnel:
             return False
 
     def _start_viewer(self) -> None:
+        if self._account_mode and (not self._account_seed or self.is_direct_lan or self.connect_host != "127.0.0.1"):
+            raise ValueError("同账号连接需要通过内置组网。")
         base_label = format_device_id(self.device_id) if self.device_id else self.connect_host
         if self.is_direct_lan:
             mode_tag = "局域网直连"
@@ -333,7 +353,9 @@ class EasyTierClientTunnel:
         parent, child = Pipe()
         try:
             with child:
-                viewer = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id, child.fileno())
+                viewer = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id,
+                                        child.fileno(), account_seed=self._account_seed)
+                self._account_seed = None
         except Exception:
             parent.close()
             raise
@@ -377,7 +399,7 @@ class EasyTierClientTunnel:
 
     def open_browser_window(self) -> bool:
         """Optional fallback: open the web client in default browser."""
-        if self.password_mode or not self.local_tcp_port:
+        if self.password_mode or self._account_mode or not self.local_tcp_port:
             return False
         scheme = "https" if self.use_tls else "http"
         host_fmt = f"[{self.connect_host}]" if ":" in self.connect_host else self.connect_host
@@ -418,6 +440,14 @@ class EasyTierClientTunnel:
         return measurements(rows, self._node_aliases)
 
     def _run(self, auto_open_window: bool) -> None:
+        if self._account_mode:
+            # LAN broadcast replies don't authenticate a device. Even on the
+            # same subnet use the host's private mesh for this one-time grant.
+            if not self._account_seed or not self._account_mesh:
+                self._emit("error", "同账号连接已过期，请从同步设备重新连接。")
+                return
+            self._join_mesh(auto_open_window)
+            return
         # Path 0: Direct IP / Domain input (e.g. 192.168.1.5)
         direct = _parse_direct_address(self.raw_target, self.remote_port)
         if direct is not None:
@@ -462,12 +492,20 @@ class EasyTierClientTunnel:
         if self._stop_evt.is_set():
             return
 
-        # Cross-network session over an authenticated EasyTier mesh.
+        self._join_mesh(auto_open_window)
+
+    def _join_mesh(self, auto_open_window: bool) -> None:
         core, _ = find_easytier_binaries()
         if core is None:
             self._emit("error", "未找到内置 EasyTier 核心文件")
             return
 
+        if self._account_mode:
+            # The mesh name depends only on the device ID. The host supplied
+            # its already-derived mesh secret separately from the signing seed.
+            name, _ = derive_easytier_credentials(self.device_id, "")
+            self._connect_mesh(core, name, self._account_mesh, auto_open_window)
+            return
         if self.password_mode:
             try:
                 mesh_pin = access_keys.password_pin(access_keys.password_key(self.auth_code, self.device_id))
@@ -539,7 +577,7 @@ class EasyTierClientTunnel:
             *private_args,
             "--default-protocol", "tcp" if tcp_retry else "udp",
             "--stun-servers", *DEFAULT_CHINA_STUN_SERVERS,
-            "--network-name", name, "--network-secret", secret,
+            "--network-name", name,
             "--rpc-portal", f"127.0.0.1:{self.rpc_port}",
             "--hostname", f"PV-Client-{socket.gethostname()[:16]}",
             "--port-forward", f"udp://127.0.0.1:{self.local_udp_port}/{self.remote_ip}:{self.remote_udp_port}",
@@ -550,8 +588,14 @@ class EasyTierClientTunnel:
             cmd.append("--disable-ipv6")
         for peer in peers:
             cmd += ["--peers", peer]
+        options = mesh_process_options(core)
+        if self._account_mode:
+            env = {k: v for k, v in options.get("env", os.environ).items() if not k.upper().startswith("ET_")}
+            options["env"] = dict(env, ET_NETWORK_SECRET=secret)
+        else:
+            cmd += ["--network-secret", secret]
         self._proc = subprocess.Popen(
-            cmd, **mesh_process_options(core), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cmd, **options, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
@@ -622,6 +666,8 @@ class EasyTierClientTunnel:
             return
         if saw_host:
             reason = f"组网已发现对端，但 UDP {self.remote_udp_port} 未响应。请检查被控服务和两端端口设置。"
+        elif saw_node and self._account_mode:
+            reason = "节点已连接，未找到被控电脑。请确认对方已开启同账号连接，并检查两端节点设置。"
         elif saw_node:
             method = "连接密码" if self.password_mode else "授权码"
             reason = f"节点已连接，未找到被控电脑。请核对设备码、{method}、被控服务和两端节点设置。"

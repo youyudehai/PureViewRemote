@@ -299,6 +299,12 @@ class PureViewUdpServer:
     def client_count(self) -> int:
         return len(self.clients)
 
+    def _drop_client(self, addr: tuple[str, int]) -> UdpClient | None:
+        client = self.clients.pop(addr, None)
+        if client and client.grant:
+            self.parent._release_account(client.grant)
+        return client
+
     async def start(self) -> int:
         loop = asyncio.get_running_loop()
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -336,7 +342,8 @@ class PureViewUdpServer:
         self._cursor_task = None
         self._pacer.stop()
         self._repair_cache.clear()
-        self.clients.clear()
+        for addr in list(self.clients):
+            self._drop_client(addr)
         self._challenges.clear()
         self._pending_auth.clear()
         self._denied_until.clear()
@@ -387,7 +394,7 @@ class PureViewUdpServer:
                 self._denied_until = {addr: until for addr, until in self._denied_until.items() if now < until}
                 stale = [addr for addr, c in self.clients.items() if (now - c.last_seen) > 12.0]
                 for addr in stale:
-                    c = self.clients.pop(addr, None)
+                    c = self._drop_client(addr)
                     if c:
                         log.info("Native UDP client timed out: %s (%s)", c.client_name, addr)
                         self.parent.input_ctrl.release_all()
@@ -517,7 +524,7 @@ class PureViewUdpServer:
                     or client.addr[0] != "127.0.0.1"
                     or self.clients.get(addr, client) is not client):
                 continue
-            if (path.access_state != self._access_state() or
+            if (path.access_state != self._access_state() or self.parent._account_revoked(grant) or
                     (grant.policy == "trusted" and not self.parent.config.is_trusted(grant.public_key))):
                 client.path = None
                 continue
@@ -564,6 +571,9 @@ class PureViewUdpServer:
         client = self.clients.get(addr)
         if client is None:
             return
+        if client.grant and self.parent._account_revoked(client.grant):
+            self._revoke_account(client)
+            return
         client.last_seen = time.monotonic()
 
         if ptype == C_PING and len(body) >= 8:
@@ -609,7 +619,7 @@ class PureViewUdpServer:
                 client.last_nack_time = client.last_seen
                 self._pacer.enqueue_retransmit(addr, retx)
         elif ptype == C_DISCONNECT:
-            self.clients.pop(addr, None)
+            self._drop_client(addr)
             self.parent.input_ctrl.release_all()
             if self.parent.on_event:
                 self.parent.on_event(f"原生远控窗口已退出：{client.client_name}")
@@ -624,6 +634,15 @@ class PureViewUdpServer:
             if len(client.seen_req_ids) > 128:
                 client.seen_req_ids = set(list(client.seen_req_ids)[-64:])
             asyncio.create_task(self._handle_ctrl_json(client, body[4:]))
+
+    def _revoke_account(self, client: UdpClient) -> None:
+        self._drop_client(client.addr)
+        self.clear_video_queue()
+        self.parent.input_ctrl.release_all()
+        self._send_json(client.addr, S_AUTH_FAIL, {"reason": "被控端已关闭本次账号授权"})
+        if self.parent.on_event:
+            self.parent.on_event("已断开同账号远控连接")
+        asyncio.create_task(self.parent._maybe_stop_pipelines_if_idle())
 
     def _reject_auth(self, addr: tuple[str, int]) -> None:
         self.parent._record_auth_fail(addr[0])
@@ -643,7 +662,8 @@ class PureViewUdpServer:
         elif not self.parent._auth_still_valid(msg, grant):
             self._reject_auth(addr)
         elif pending:
-            self._send_json(addr, S_AUTH_PENDING, {"message": "正在等待被控电脑确认连接"})
+            status = "正在启动远程画面" if grant.policy == "account" else "正在等待被控电脑确认连接"
+            self._send_json(addr, S_AUTH_PENDING, {"message": status})
         elif client and time.monotonic() < client.auth_retry_until:
             # The original AUTH_OK may have been lost. Re-send it only to the
             # existing endpoint; an AUTH replay cannot keep a session alive.
@@ -694,6 +714,7 @@ class PureViewUdpServer:
             self._reject_auth(addr)
             return
         if len(self._pending_auth) >= _MAX_PENDING:
+            self.parent._release_account(grant)
             self._send_json(addr, S_AUTH_FAIL, {"reason": "等待确认的连接过多，请稍后重试"})
             return
 
@@ -734,16 +755,24 @@ class PureViewUdpServer:
         finally:
             if self._pending_auth.get(addr) is grant:
                 self._pending_auth.pop(addr)
+            if not client:
+                self.parent._release_account(grant)
             # Pipeline startup needs a registered client. Undo that reservation
             # on revocation, cancellation or failure without dropping a reconnect.
             if client and not client.auth_retry_until and self.clients.get(addr) is client:
-                self.clients.pop(addr)
+                self._drop_client(addr)
                 self.parent.input_ctrl.release_all()
                 await self.parent._maybe_stop_pipelines_if_idle()
 
+        if grant.policy == "account":
+            self.parent._watch_account(grant, lambda: self.clients.get(client.addr) is client,
+                                       lambda: self._revoke_account(client))
+            if self.clients.get(addr) is not client:
+                return
         log.info("Native UDP client authenticated: %s (%s)", client_name, addr)
         if self.parent.on_event:
-            self.parent.on_event(f"原生远控窗口已接入：{client_name}")
+            source = "同账号设备" if grant.policy == "account" else "原生远控窗口"
+            self.parent.on_event(f"{source}已接入：{client_name}")
 
         self._send_auth_state(addr)
         if not self.parent.video.config.draw_mouse:
@@ -756,7 +785,8 @@ class PureViewUdpServer:
             msg = json.loads(raw.decode("utf-8"))
         except Exception:
             return
-        if not isinstance(msg, dict) or self.clients.get(client.addr) is not client:
+        if (not isinstance(msg, dict) or self.clients.get(client.addr) is not client
+                or client.grant and self.parent._account_revoked(client.grant)):
             return
         mtype = msg.get("type")
         if mtype == "request_keyframe":

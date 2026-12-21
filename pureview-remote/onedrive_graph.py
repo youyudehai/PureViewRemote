@@ -28,7 +28,14 @@ _CONFLICT = "OneDrive 存在设备目录冲突副本或文件名异常。请先�
 _CHANGED = "OneDrive 文件正在变化，请稍后重新同步。"
 _TOO_MANY = "OneDrive 中的设备目录文件超过 64 个，已停止同步。"
 _OVERSIZE = "OneDrive 中的设备目录文件超过 64 KiB，已停止同步。"
-_UNSAFE = "OneDrive 返回了无法验证的链接，已停止同步。"
+_PAGE_LINK = "无法验证 OneDrive 分页链接，已停止同步。[OD-P]"
+_GRAPH_LINK = "OneDrive 返回了意外的跳转链接，已停止同步。[OD-G]"
+_DOWNLOAD_LINK = "无法验证 OneDrive 下载链接，已停止同步。[OD-D]"
+_EXTRA_LINK = "OneDrive 下载链接发生二次跳转，已停止同步。[OD-R]"
+_DOWNLOAD_HOSTS = {"my.microsoftpersonalcontent.com", "onedrive.live.com", "storage.live.com", "files.live.com"}
+_DOWNLOAD_SUFFIXES = (".1drv.com", ".files.live.com", ".storage.live.com",
+                      ".onedrive.live.com", ".sharepoint.com")
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _LOGIN = "OneDrive 登录已失效，请重新登录个人 Microsoft 账户。"
 
 
@@ -54,26 +61,35 @@ def _failure(status, headers):
     if status in (408, 423, 429) or 500 <= status < 600:
         delay = _retry_after(headers.get("Retry-After", ""), 60 if status == 429 else 0)
         raise UserSyncError("OneDrive 暂时繁忙，请稍后重试。", retryable=True, retry_after=delay)
-    raise UserSyncError(_UNSAFE if 300 <= status < 400 else _INVALID)
+    raise UserSyncError(_INVALID)
+
+
+def _safe_url(url: str) -> bool:
+    # Signed query parameters may contain literal braces. Do not parse or
+    # reconstruct them, but reject fragments, backslashes and non-printable data.
+    return (isinstance(url, str) and 0 < len(url) <= 16384
+            and not re.search(r"[^!-~]|[#\\]|%(?![0-9a-fA-F]{2})", url))
 
 
 def _download_host(url: str) -> bool:
     """Only the one preauthenticated redirect from /content is allowed."""
-    if not isinstance(url, str) or len(url) > 16384 or re.search(r"[\\\x00-\x20\x7f]", url):
+    if not _safe_url(url):
         return False
     try:
         link = urlsplit(url)
     except ValueError:
         return False
-    return (link.scheme == "https" and not link.fragment
-            and re.fullmatch(r"[A-Za-z0-9.-]+", link.netloc) is not None
-            and link.netloc.lower().endswith((".1drv.com", ".files.live.com", ".storage.live.com",
-                                              ".onedrive.live.com", ".sharepoint.com")))
+    # Validate the entire authority, not just hostname. Only the exact
+    # optional default port is permitted, never user info or encoded labels.
+    host = link.netloc.lower().removesuffix(":443")
+    return (link.scheme == "https" and len(host) <= 253
+            and (host in _DOWNLOAD_HOSTS or host.endswith(_DOWNLOAD_SUFFIXES))
+            and all(_DNS_LABEL.fullmatch(label) for label in host.split(".")))
 
 
 def _fetch(session, token, url, *, data=None, match=None, content=False) -> bytes:
     if not url.startswith(_DRIVE + "/"):
-        raise UserSyncError(_UNSAFE)
+        raise UserSyncError(_GRAPH_LINK)
     headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity"}
     if data is not None:
         headers["Content-Type"] = "application/octet-stream"
@@ -87,10 +103,19 @@ def _fetch(session, token, url, *, data=None, match=None, content=False) -> byte
             with session.request("PUT" if data is not None else "GET", url, data=data,
                                  headers=headers, timeout=(5, 12), stream=True,
                                  allow_redirects=False) as response:
-                if response.status_code == 302 and content and not attempt:
+                if 300 <= response.status_code < 400:
+                    if attempt:
+                        raise UserSyncError(_EXTRA_LINK)
+                    if (response.status_code != 302 or not content or data is not None
+                            or not url.startswith(_ITEMS) or not url.endswith("/content")):
+                        raise UserSyncError(_GRAPH_LINK)
+                    # Requests folds repeated headers into one comma-separated
+                    # value, so check the underlying urllib3 headers as well.
+                    if response.raw is not None and len(response.raw.headers.getlist("Location")) != 1:
+                        raise UserSyncError(_DOWNLOAD_LINK)
                     url = response.headers.get("Location")
                     if not _download_host(url):
-                        raise UserSyncError(_UNSAFE)
+                        raise UserSyncError(_DOWNLOAD_LINK)
                     headers = {"Accept-Encoding": "identity"}  # No bearer token on the CDN.
                     continue
                 if response.status_code not in ((200, 201) if data is not None else (200,)):
@@ -170,7 +195,7 @@ def _inventory(session, token, folder, namespace):
     files, ids, visited = {}, set(), set()
     while url:
         if url in visited or len(visited) >= 8:
-            raise UserSyncError(_INVALID)
+            raise UserSyncError(_PAGE_LINK)
         visited.add(url)
         page = _json(_fetch(session, token, url))
         if not isinstance(page.get("value"), list):
@@ -195,10 +220,8 @@ def _inventory(session, token, folder, namespace):
             files[name] = record
             ids.add(record.item_id)
         url = page.get("@odata.nextLink")
-        if url is not None and (not isinstance(url, str) or len(url) > 16384
-                                or not url.replace("%21", "!").startswith(children + "?")
-                                or re.search(r"[#\\\x00-\x20\x7f]", url)):
-            raise UserSyncError(_UNSAFE)
+        if url is not None and (not _safe_url(url) or not url.replace("%21", "!").startswith(children + "?")):
+            raise UserSyncError(_PAGE_LINK)
     return files
 
 

@@ -71,6 +71,12 @@ public final class GraphDirectoryTest {
             assertTrue(replies.isEmpty());
             return failure;
         }
+
+        void failsWith(String diagnostic) {
+            String message = failed().getMessage();
+            assertTrue(message, message.contains(diagnostic));
+            assertFalse(message.contains("https://"));
+        }
     }
 
     private static JSONObject item(String id, String name, int size) throws Exception {
@@ -122,26 +128,62 @@ public final class GraphDirectoryTest {
                 CHILDREN.replace("graph.microsoft.com", "other.example") + "x",
                 CHILDREN + "x#fragment", CHILDREN + "a\\b", CHILDREN + "a\nb",
                 CHILDREN.replace("/children?", "/../children?") + "x"}) {
-            new Script().ok(ROOT).ok(page(page)).failed();
+            new Script().ok(ROOT).ok(page(page)).failsWith("OD-P");
         }
         String next = page(CHILDREN + "$skiptoken=repeat");
-        new Script().ok(ROOT).ok(next).ok(next).failed();
+        new Script().ok(ROOT).ok(next).ok(next).failsWith("OD-P");
         Script pages = new Script().ok(ROOT);
         for (int i = 0; i < 8; i++) pages.ok(page(CHILDREN + "page=" + i));
-        pages.failed();
+        pages.failsWith("OD-P");
+    }
+
+    @Test public void acceptsPersonalDownloadsWithDefaultPortAndSignedQuery() throws Exception {
+        String query = "UniqueId={01234567-89AB-CDEF-0123-456789ABCDEF}&authkey=do-not-echo%2B%3D&v=1&v=2";
+        for (String host : new String[]{"my.microsoftpersonalcontent.com", "onedrive.live.com",
+                "storage.live.com", "files.live.com", "cache.onedrive.live.com", "cdn.storage.live.com",
+                "web.files.live.com", "cdn.files.1drv.com", "test-my.sharepoint.com"}) {
+            for (String port : new String[]{"", ":443"}) {
+                String location = "https://" + host.toUpperCase(Locale.ROOT) + port + "/download?" + query;
+                Script script = listing(item("doc", LIST, 2)).redirect(location).ok("{}");
+                Map<String, byte[]> result = GraphDirectory.read(TOKEN, true, script.client);
+                assertArrayEquals("{}".getBytes(StandardCharsets.UTF_8), result.get(LIST));
+                assertEquals(4, script.sent.size());
+                Request download = script.sent.get(3);
+                assertTrue(download.url().isHttps());
+                assertEquals(host, download.url().host());
+                assertEquals(443, download.url().port());
+                assertEquals(query, download.url().encodedQuery());
+                assertNull(download.header("Authorization"));
+                assertNull(download.header("If-Match"));
+                assertTrue(script.replies.isEmpty());
+            }
+        }
     }
 
     @Test public void rejectsInvalidRedirectsAndSecondHop() throws Exception {
         JSONObject one = item("doc", LIST, 2);
         for (String url : new String[]{null, "/relative", "http://abc.1drv.com/file", "https://1drv.com/file",
-                "https://abc.1drv.com.attacker.example/file", "https://abc.1drv.com:443/file",
+                "https://abc.1drv.com.attacker.example/file", "https://abc.1drv.com:444/file",
+                "https://abc.1drv.com:/file", "https://abc.1drv.com:0443/file",
+                "https://abc.1drv.com:443:443/file", "https://@abc.1drv.com/file",
+                "https://prefix.my.microsoftpersonalcontent.com/file", "https://microsoftpersonalcontent.com/file",
+                "https://untrusted.live.com/file", "https://bad..files.live.com/file",
+                "https://-bad.1drv.com/file", "https://bad-.1drv.com/file", "https://bad_name.1drv.com/file",
+                "https://" + "a".repeat(64) + ".1drv.com/file", "https://%61bc.1drv.com/file",
+                "https://files.live.com./file", "https://files.live.com/file?x=has space",
+                "https://files.live.com/file?x=%", "https://files.live.com/file?x=%2g",
                 "https://user@abc.1drv.com/file", "https://abc.1drv.com/file#fragment",
                 "https://evil.test\\@abc.1drv.com/file", "https://graph.microsoft.com/v1.0/me"}) {
-            listing(one).redirect(url).failed();
+            listing(one).redirect(url).failsWith("OD-D");
         }
-        new Script().redirect(CDN).failed();
-        new Script().ok(ROOT).redirect(CDN).failed();
-        listing(one).redirect(CDN).redirect(CDN).failed();
+        Script duplicate = listing(one).redirect(CDN);
+        duplicate.replies.getLast().addHeader("Location", CDN);
+        duplicate.failsWith("OD-D");
+        new Script().redirect(CDN).failsWith("OD-G");
+        new Script().ok(ROOT).redirect(CDN).failsWith("OD-G");
+        listing(one).response(307, "").failsWith("OD-G");
+        listing(one).redirect(CDN).redirect(CDN).failsWith("OD-R");
+        listing(one).redirect(CDN).response(307, "").failsWith("OD-R");
         listing(one).redirect(CDN).response(403, TOKEN).failed();
     }
 

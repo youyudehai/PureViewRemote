@@ -1,8 +1,8 @@
-# PureView Remote · Windows v2.2.1
+# PureView Remote · Windows v2.3
 
-[下载 Windows x64 EXE · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.apk) · [Windows v2.2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2.1)
+[下载 Windows x64 EXE · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.apk) · [Windows v2.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3)
 
-v2.2.1 更新了[安卓登录和截图](../android/README.md#登录返回与截图)，电脑端仅同步版本号。Windows v2.2 可继续使用。
+**同账号免输码** 需要两端升级到 v2.3 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端从「同步设备」连接，手机从「我的设备」选择「同账号连接」。[设置和撤销](ONEDRIVE.md#同账号免输码)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
@@ -20,7 +20,7 @@ v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账�
 
 1. 在两台 Windows x64 电脑上分别打开 `PureViewRemote.exe`。EXE 包含 EasyTier、FFmpeg、SDL2 和 Python 运行环境，无需单独安装。硬件加速需要兼容的显卡和驱动。
 2. 两端默认都会启动被控服务。仅用来控制其他电脑的一端可以点击「暂停服务」。请通过私密渠道传递凭据。
-3. 在控制端右侧输入设备码，或在主页的「同步设备」「最近连接」中选择电脑。用授权码或连接密码验证。[安卓控制端](../android/README.md) 自带跨网组网，浏览器扫码限可信局域网。
+3. 在控制端右侧输入设备码，或在主页的「同步设备」「最近连接」中选择电脑。按设置使用同账号自动验证、授权码或连接密码。[安卓控制端](../android/README.md) 自带跨网组网，浏览器扫码限可信局域网。
 4. **仅在可信局域网或加密的 EasyTier 通道内使用。** Windows 控制端的原生 UDP 直连本身不提供 TLS，请勿将控制端口直接映射到公网。
 
 | 快捷键 | 功能 |

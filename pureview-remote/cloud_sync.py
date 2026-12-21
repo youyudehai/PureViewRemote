@@ -41,6 +41,7 @@ class Snapshot:
     items: dict[str, str] = field(default_factory=dict)
     checked: float = 0
     recovery: bool = False
+    access_epoch: str = field(default="", repr=False)
 
     @property
     def uses_account(self):
@@ -168,9 +169,14 @@ class SyncService:
     def roots():
         return [str(path) for path in discover_roots()]
 
-    @staticmethod
-    def _snapshot(data):
-        return Snapshot(data["mode"], data["account"], directory.devices(data["records"]), data["checked"])
+    def _snapshot(self, data):
+        items = directory.devices(data["records"])
+        epoch = ""
+        if data["mode"] == "account_graph" and self.did in items and data.get("access_host") == self.did:
+            epoch = data.get("access_epoch", "")
+            if not epoch or uuid.UUID(epoch).hex != epoch or not data.get("access_folder") or not data.get("access_file"):
+                raise UserSyncError(_LOCAL_ERROR)
+        return Snapshot(data["mode"], data["account"], items, data["checked"], access_epoch=epoch)
 
     def load(self):
         self.state = Snapshot()
@@ -250,6 +256,9 @@ class SyncService:
     def _save(self, data, login):
         if login:
             data.update(cache=login.serialize(), identity=login.home_id, account=login.username)
+        if "access_host" in data and self.did not in directory.devices(data["records"]):
+            for key in ("access_host", "access_folder", "access_epoch", "access_file"):
+                data.pop(key, None)
         state = self._snapshot(data)
         # Avoid rewriting a profile for a timestamp alone.
         if self._data is None or dict(data, checked=self._data["checked"]) != self._data:
@@ -441,3 +450,46 @@ class SyncService:
             store.put(name, payload)
             blobs[name] = payload
         data.update(records=records, sources=sorted(blobs), checked=time.time())
+
+    def toggle_account_access(self, enable, check_host):
+        """Local consent lives only in the Windows user's encrypted profile."""
+        from account_access import parse
+        from account_mailbox import Mailbox
+
+        with self.local.lock():
+            self._check_current()
+            if self.state.mode != "account_graph" or bool(self.state.access_epoch) == enable:
+                raise UserSyncError(_CHANGED)
+            if enable:
+                check_host()
+                self._refresh(False, None, None)
+                if self.did not in self.state.items:
+                    raise UserSyncError("请先将本机加入同步设备。")
+                folder = self._store._folder
+                box = Mailbox(self._login.token, self.did, folder)
+                box.verify_root()
+                text, tag = box.read()
+                if tag:
+                    parse(text)  # Never replace unrelated files.
+                epoch = uuid.uuid4().hex
+                box.write("open|" + epoch, tag)
+                check_host()
+                self._save(dict(self._data, access_host=self.did, access_epoch=epoch,
+                                access_folder=folder, access_file=box.file_id), self._login)
+                return
+            # Local revocation must work offline, even if cloud cleanup fails.
+            old = self._data
+            data = dict(old)
+            for key in ("access_host", "access_folder", "access_epoch", "access_file"):
+                data.pop(key, None)
+            self._save(data, None)
+        try:
+            _, login = self._open(old)
+            box = Mailbox(login.token, self.did, old["access_folder"])
+            box.file_id = old["access_file"]
+            box.verify_root()
+            text, tag = box.read()
+            if tag and parse(text)[1] == old["access_epoch"]:
+                box.delete(tag)
+        except Exception:
+            return "已在本机关闭。云端标记未清除，无法用于新连接。"

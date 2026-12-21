@@ -17,10 +17,23 @@ final class AuthProof implements AutoCloseable {
     private final String deviceId;
     private final String mode;
     private char[] secret;
+    private String publicKey;
     private boolean started;
 
+    /** Internal transfer between the verified account grant and one foreground session.
+     * Never accept a pasted token, a LAN target or an unpinned first-contact preview. */
+    static boolean validAccount(Pairing target, String value) {
+        return target != null && target.mesh && target.token.isEmpty()
+                && Pairing.MESH_SERVER.equals(target.host)
+                && value != null && value.matches("[0-9a-f]{88}");
+    }
+
     AuthProof(Pairing target, String mode, String value) {
-        if ("token".equals(mode)) {
+        if ("account".equals(mode)) {
+            if (!validAccount(target, value)) {
+                throw new IllegalArgumentException("本次账号授权无效，请刷新设备列表后重试。");
+            }
+        } else if ("token".equals(mode)) {
             if (target.token.isEmpty() || !target.token.equals(value)) {
                 throw new IllegalArgumentException("请重新扫描电脑端的配对二维码。");
             }
@@ -34,20 +47,38 @@ final class AuthProof implements AutoCloseable {
         }
         this.deviceId = target.deviceId;
         this.mode = mode;
-        this.secret = value.toCharArray();
+        // Only the signing seed is needed for WSS. Never retain the mesh secret here.
+        this.secret = new char[isAccount() ? 64 : value.length()];
+        value.getChars(0, secret.length, secret, 0);
     }
 
-    boolean requiresProof() { return mode.equals("password"); }
+    boolean isAccount() { return mode.equals("account"); }
+    boolean requiresProof() { return isAccount() || mode.equals("password"); }
 
     private JSONObject request() throws JSONException {
         return new JSONObject().put("type", "auth").put("mode", "webcodecs").put("mobile_video", 1)
                 .put("client_name", "PureView Android").put("audio", false);
     }
 
+    private JSONObject proofRequest() throws JSONException {
+        JSONObject result = request().put("proof_mode", mode);
+        if (isAccount()) result.put("public_key", publicKey);
+        return result;
+    }
+
     synchronized JSONObject initial() throws JSONException {
         if (started || secret == null) throw new IllegalStateException();
         started = true;
-        if (requiresProof()) return request().put("proof_mode", "password");
+        if (isAccount()) {
+            byte[] raw = accountSeed(secret);
+            try {
+                byte[] key = new Ed25519PrivateKeyParameters(raw, 0).generatePublicKey().getEncoded();
+                publicKey = hex(key, key.length);
+            } finally {
+                Arrays.fill(raw, (byte)0);
+            }
+        }
+        if (requiresProof()) return proofRequest();
         // An attended PIN or QR login uses the existing host approval policy.
         // There is no durable Android device identity to offer for long-term trust.
         try {
@@ -58,25 +89,36 @@ final class AuthProof implements AutoCloseable {
     }
 
     JSONObject respond(JSONObject challenge) throws GeneralSecurityException, JSONException {
-        char[] password;
+        char[] material;
         synchronized (this) {
             if (!started || secret == null || !requiresProof()) throw new IllegalStateException();
-            password = secret;
+            material = secret;
             secret = null;
         }
         try {
             Object nonce = challenge.opt("nonce");
             if (!"auth_challenge".equals(challenge.opt("type"))
-                    || !"password".equals(challenge.opt("proof_mode"))
+                    || !mode.equals(challenge.opt("proof_mode"))
                     || !deviceId.equals(challenge.opt("device_id"))
+                    || (isAccount() && (challenge.has("pin") || challenge.has("token") || challenge.has("signature")))
+                    || (isAccount() && challenge.has("public_key") && !publicKey.equals(challenge.opt("public_key")))
                     || !(nonce instanceof String) || !((String)nonce).matches("[0-9a-f]{64}")) {
                 throw new GeneralSecurityException("设备验证请求无效");
             }
-            String signature = sign(password, deviceId, (String)nonce);
-            return request().put("proof_mode", "password").put("nonce", nonce).put("signature", signature);
+            String signature = sign(material, (String)nonce);
+            return proofRequest().put("nonce", nonce).put("signature", signature);
         } finally {
-            Arrays.fill(password, '\0');
+            Arrays.fill(material, '\0');
         }
+    }
+
+    private static byte[] accountSeed(char[] checkedHex) {
+        byte[] raw = new byte[32];
+        for (int i = 0; i < raw.length; i++) {
+            raw[i] = (byte)((Character.digit(checkedHex[2 * i], 16) << 4)
+                    | Character.digit(checkedHex[2 * i + 1], 16));
+        }
+        return raw;
     }
 
     private static byte[] seed(char[] password, String id) throws GeneralSecurityException {
@@ -122,12 +164,12 @@ final class AuthProof implements AutoCloseable {
         }
     }
 
-    private static String sign(char[] password, String id, String nonce) throws GeneralSecurityException {
-        byte[] seed = seed(password, id);
+    private String sign(char[] material, String nonce) throws GeneralSecurityException {
+        byte[] seed = isAccount() ? accountSeed(material) : seed(material, deviceId);
         try {
             Ed25519Signer signer = new Ed25519Signer();
             signer.init(true, new Ed25519PrivateKeyParameters(seed, 0));
-            byte[] message = ("PureViewRemote/v1|password|" + id + "|" + nonce)
+            byte[] message = ("PureViewRemote/v1|" + mode + "|" + deviceId + "|" + nonce)
                     .getBytes(StandardCharsets.UTF_8);
             signer.update(message, 0, message.length);
             byte[] signature = signer.generateSignature();

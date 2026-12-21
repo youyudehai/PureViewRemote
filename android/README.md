@@ -1,8 +1,10 @@
-# PureView Remote 安卓控制端 · v2.2.1
+# PureView Remote 安卓控制端 · v2.3
 
-[下载签名 APK · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.2.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.2.1/PureViewRemote.exe) · [安卓 v2.2.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.2.1)
+[下载签名 APK · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.exe) · [安卓 v2.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3)
 
-**v2.2.1 修复安卓微软登录返回后误报「已取消」的问题。直接覆盖安装，已用 v2.2 的电脑无需更新。** 首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
+**v2.3 可以使用同一微软账号连接自己的电脑。** 在 Windows v2.3 的「我的设备」开启[同账号免输码](../pureview-remote/ONEDRIVE.md#同账号免输码)，手机覆盖安装后选择「我的设备 → 同账号连接」。请保持窗口打开等待自动验证。
+
+首次使用「登录微软账号」时，手机和 Windows 默认选择同一个[应用专属目录](#我的设备)。已有的自定义客户端 ID 和目录设置继续可用。若暂时无法登录，可用系统文件选择器读取原 Windows OneDrive 目录。
 
 输入设备码和授权码或连接密码即可发起跨网连接，无需扫码、登录微软账号或另装 VPN。加密 UDP 视频、智能调码、手动 HDR 校色和局部放大均保留。
 
@@ -31,7 +33,7 @@
 
 ### 再次连接与更换电脑
 
-验证成功后，手机在本机保留最近 32 台电脑的地址、设备码和完整公钥指纹。首页默认显示最近一台，点 **已配对电脑** 可以切换或移除记录。旧版保存的上一台电脑也可沿用。每次重连会自动核对指纹，仍需输入有效的授权码或连接密码。手机不会保存这两类凭据或扫码令牌。
+验证成功后，手机在本机保留最近 32 台电脑的地址、设备码和完整公钥指纹。首页默认显示最近一台，点 **已配对电脑** 可以切换或移除记录。旧版保存的上一台电脑也可沿用。通过已配对电脑手动重连会自动核对指纹，仍需输入有效的授权码或连接密码。手机不会保存这两类凭据或扫码令牌。
 
 - 上次通过局域网连接，现在需要使用流量时，点「使用配对码连接其他电脑」并输入同一设备码。已有指纹仍会核对，端口留空时使用上次配对的端口。
 - 若证书指纹发生变化，请先暂停连接，向机主核实。确认电脑已重置证书后，再从「已配对电脑」移除旧记录，在电脑旁重新配对。不要为了绕过指纹提示直接删除记录。
@@ -139,9 +141,9 @@
 
 替换已有账号时，先在高级登录设置勾选确认。新账号成功授权且能读取目录后才会替换旧账号。点「退出登录」可选「退出并保留公开配置」或「退出并清除登录配置」。前者保留公开客户端 ID 和目录选项，两者都会清理本应用的登录凭据。系统浏览器中的微软登录状态可能保留。如需撤销应用授权，请到微软账号管理页面操作。
 
-**授权范围。** 手机采用带 PKCE 的 OAuth 2.0 授权码流程，请求 `offline_access` 以便刷新会话。应用专属目录需要 Microsoft Graph 的 `Files.ReadWrite.AppFolder`，Windows 在这个目录中写入列表，手机只读取设备文件。手机登录后读取 Windows OneDrive 目录需要 `Files.Read`，这项权限允许读取整个网盘，PureView 只访问指定目录。只希望授权个别文件时请用[系统文件选择器](#无需注册应用)。
+**授权范围。** 手机采用带 PKCE 的 OAuth 2.0 授权码流程，请求 `offline_access` 以便刷新会话。应用专属目录需要 Microsoft Graph 的 `Files.ReadWrite.AppFolder`，Windows 在这个目录中写入列表，手机读取设备列表，点击「同账号连接」时会在应用专属目录写入一次性的公钥请求。手机登录后读取 Windows OneDrive 目录需要 `Files.Read`，这项权限允许读取整个网盘，PureView 只访问指定目录。只希望授权个别文件时请用[系统文件选择器](#无需注册应用)。
 
-手机只读账号列表，不上传手机信息，也不支持电脑的密钥同步模式。停用云端配对时可在 OneDrive 中删除相应的 `pvm1-设备码.pvlink`，本机保存的配对记录需另行移除。若远控凭据可能泄露，请在被控电脑更改密码或撤销授权。
+手机不将自身添加为被控设备，也不支持电脑的密钥同步模式。停用云端配对时可在 OneDrive 中删除相应的 `pvm1-设备码.pvlink`，本机保存的配对记录需另行移除。若远控凭据可能泄露，请在被控电脑更改密码或撤销授权。
 
 ## 连接范围与验证
 

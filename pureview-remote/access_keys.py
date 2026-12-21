@@ -1,4 +1,4 @@
-"""Signing keys for device approval and password-based unattended connections."""
+"""Challenge signatures for device approval, password and same-account access."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def _valid_id(value: str) -> bool:
 
 
 def _message(mode: str, device_id: str, nonce: str) -> bytes:
-    if (mode not in ("device", "password") or not _valid_id(device_id)
+    if (mode not in ("device", "password", "account") or not _valid_id(device_id)
             or not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{64}", nonce)):
         raise ValueError("Invalid authentication challenge")
     return f"PureViewRemote/v1|{mode}|{device_id}|{nonce}".encode("utf-8")

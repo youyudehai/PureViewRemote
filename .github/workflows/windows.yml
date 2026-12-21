@@ -79,7 +79,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge tests.test_account_controller tests.test_account_grant tests.test_account_mailbox tests.test_account_access tests.test_account_host
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -367,6 +367,19 @@ jobs:
           - 已在 Android 15 模拟环境复现旧问题并通过回归测试，未在真实设备上完成微软账号联测。Windows EXE 未签名，请核对校验值。
 
           [登录排查与截图说明](https://github.com/youyudehai/PureViewRemote/blob/v2.2.1/android/README.md#登录返回与截图)
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.3" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 同账号免输码
+
+          - 两端升级后，通过应用内微软登录使用同一私人账号和同一 OneDrive 应用专属目录。先断开远程会话，在被控电脑本机打开「我的设备 → 开启同账号免输码」，核对账号并确认一次。
+          - 在另一台 Windows 电脑从「同步设备」点「连接」，安卓从「我的设备」点「同账号连接」。无需再输入远控密码、授权码或现场确认。普通同步目录、共享密钥和手动导入的列表保留原验证方式。
+          - 开启后，该微软账号的其他登录设备也可控制本机。请启用两步验证，不要共享应用目录。可在被控端随时关闭并断开这类会话。每次使用一次性授权，连接准备阶段需等待 OneDrive 传递请求，画面仍走 EasyTier。
+          - 修复部分个人 OneDrive 下载链接校验失败，补充可安全反馈的错误代码。已通过离线和本地回环测试，尚未使用真实个人微软账号跨网验证。Windows EXE 未签名。
+
+          [使用步骤与隐私说明](https://github.com/youyudehai/PureViewRemote/blob/v2.3/pureview-remote/ONEDRIVE.md#同账号免输码)
           NOTES
           fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \

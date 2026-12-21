@@ -315,3 +315,45 @@ class DeviceCenterTests(unittest.TestCase):
                     self.assertIsNone(w._bg)
                     self.assertIsNone(w._img)
                     self.assertIsNone(w._font)
+
+    def test_account_connect_skips_credential_field_and_rejects_late_success(self):
+        from account_access import Connection
+        from cloud_sync import Snapshot
+        g, dc = self.gui, self.center
+        dc.started = True
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        dc.show()
+        g.root.update()
+        self.assertIn("开启同账号免输码", [b._text for b in dc.controls])
+        grant = Connection(OTHER, 9555, "a"*64, "b"*24)
+        with patch.object(self.module, "EasyTierClientTunnel") as start, \
+                patch("account_host.connect", return_value=grant), patch.object(g.config, "recall_device") as recall:
+            g.var_target_pin.set("old")
+            dc._connect(OTHER)
+            self.assertTrue(dc.busy)
+            g._on_connect_click()
+            self.drain()
+            start.assert_not_called()
+            dc._connect(OTHER)
+            self.drain()
+            start.assert_called_once()
+            start.return_value.start.assert_called_once_with(auto_open_window=True)
+            params = start.call_args.kwargs
+            self.assertEqual((params["account_seed"], params["account_mesh"]), (grant.seed, grant.mesh))
+            self.assertEqual((params["remote_port"], params["auth_code"]), (9555, ""))
+            self.assertEqual(g.var_target_pin.get(), "")
+            self.assertIsNone(g._pending_history)
+            recall.assert_not_called()
+
+    def test_account_connect_does_not_silently_downgrade_after_bad_metadata(self):
+        from cloud_errors import UserSyncError
+        from cloud_sync import Snapshot
+        g, dc = self.gui, self.center
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        with patch("account_host.connect", side_effect=UserSyncError("拒绝共享目录")), \
+                patch.object(g, "_on_recent_select") as previous:
+            dc._connect(OTHER)
+            self.drain()
+            self.assertIn("拒绝共享目录", g.lbl_client_status.cget("text"))
+            self.assertFalse(dc.connecting)
+            previous.assert_not_called()

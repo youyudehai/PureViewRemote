@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 import webbrowser
 
+import account_host
 from appearance import apply_theme, color
 from cloud_directory import new_key
 from cloud_errors import UserSyncError
@@ -40,6 +41,8 @@ class DeviceCenter:
         self.action, self.caption = app._action, app._caption
         self.did = app.config.device_id
         self.service = SyncService(self.did)
+        self.monitor = account_host.Monitor(app)
+        self.connecting = None
         self.state = Snapshot()
         self.window = self.timer = self.poll = None
         self.busy = self.stopped = self.started = False
@@ -63,6 +66,9 @@ class DeviceCenter:
 
     def stop(self):
         self.stopped = True
+        self.monitor.update()
+        if self.connecting:
+            self.connecting[1].set()
         for timer in (self.poll, self.timer):
             if timer:
                 self.root.after_cancel(timer)
@@ -92,9 +98,15 @@ class DeviceCenter:
             self.busy = False
             previous = self.state
             self.state = self.service.state
-            if previous.items != self.state.items:
+            self.monitor.update(self.service)
+            if previous.items != self.state.items or previous.mode != self.state.mode:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
+            if job == "access" and not error:
+                self.progress = value or ("同账号免输码已开启。其他设备可在同步列表中连接本机。"
+                                          if self.state.access_epoch else "同账号免输码已关闭。")
+            if job == "account_connect":
+                self._complete_connection(value, error)
             if job == "preview_transfer" and not error:
                 if origin and origin is self.window and self._confirm_transfer(value):
                     self._run("transfer", partial(self.service.transfer_folder, value), "正在合并设备列表…")
@@ -127,7 +139,7 @@ class DeviceCenter:
                 self.refresh()
             elif self.state.mode:
                 delay = retry_delay(self.failures, error)
-                if job in ("mobile", "preview_transfer", "transfer") and not delay:
+                if job in ("mobile", "preview_transfer", "transfer", "access", "account_connect") and not delay:
                     delay = 180  # Only refresh the directory. Never retry a manual publication.
                 self.failures = self.failures + 1 if error else 0
                 if delay:
@@ -199,7 +211,7 @@ class DeviceCenter:
         self.app.btn_devices.style(text=f"我的设备  {len(self.state.items)}" if active else "我的设备")
         if not self.window:
             return
-        note = self.progress or self.error
+        note = self.progress or self.error or self.monitor.warning
         if not note:
             if not active:
                 note = "默认只同步设备码和名称。连接密码、授权码和私钥保留在本机。"
@@ -447,7 +459,7 @@ class DeviceCenter:
                                    pixels=42, bold=True, size=10, symbol="arrow")
         self.submit.pack(fill="x", pady=(p(14), 0))
         if account:
-            self.caption(second, "无人值守需要在被控电脑上预先设置连接密码。", fg=BLUE,
+            self.caption(second, "微软登录后可在被控端开启同账号免输码，也可使用连接密码。", fg=BLUE,
                          wraplength=p(510), justify="left").pack(anchor="w", pady=(p(10), 0))
 
     def _submit(self):
@@ -498,6 +510,10 @@ class DeviceCenter:
                 self.action(actions, "设置连接密码", self._password, symbol="shield", fg=BLUE).pack(side="left")
         else:
             self._button(actions, "查看同步密钥", self._show_key, symbol="shield", fg=BLUE).pack(side="left")
+        if state.mode == "account_graph" and self.did in state.items:
+            self._button(actions, "关闭同账号免输码" if state.access_epoch else "开启同账号免输码",
+                         self._toggle_access, fg=_OK if state.access_epoch else BLUE,
+                         fill=SOFT, padx=9).pack(side="left", padx=p(4))
         self._button(actions, "断开同步", self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
         self._button(actions, "切换同步方式", lambda: self._unlink(switch=True),
                      fill=CARD, fg=BLUE).pack(side="right")
@@ -571,6 +587,8 @@ class DeviceCenter:
             self.caption(labels, name, size=11, bold=True, fg=INK, anchor="w").pack(fill="x")
             saved = self._recent(did).get("protected_credential")
             hint = "" if local else "   ·   本机已保存凭据" if saved else "   ·   连接时验证"
+            if not local and self.state.mode == "account_graph":
+                hint = "   ·   优先同账号连接"
             self.caption(labels, format_device_id(did) + hint, anchor="w").pack(fill="x", pady=(p(3), 0))
         if len(items) > 4:
             nav = tk.Frame(self.rows, bg=BG)
@@ -596,8 +614,38 @@ class DeviceCenter:
         if self.app.client_tunnel is not None:
             messagebox.showinfo("正在连接", "请先断开当前连接。", parent=self.window)
             return
+        if self.state.mode == "account_graph":
+            if self.connecting:
+                return
+            if self.busy:
+                self.app._account_status("正在刷新账号列表，请稍后点击连接。")
+                return
+            self.close()
+            cancel = threading.Event()
+            self.connecting = (did, cancel)
+            self.app._prepare_account(did)
+            self._run("account_connect", partial(account_host.connect, self.service, did, cancel),
+                      "正在通过微软账号验证目标电脑…")
+            return
         self.close()
         self.app._on_recent_select(self._recent(did), connect=True)
+
+    def _complete_connection(self, result, error):
+        did, cancel = self.connecting
+        self.connecting = None
+        self.app._reset_client()
+        if cancel.is_set():
+            self.app._account_status("已取消同账号连接。")
+        elif error:
+            self.app._account_status(str(error))
+        elif self.state.mode != "account_graph" or did not in self.state.items:
+            self.app._account_status("账号或设备列表已更改，请重试。")
+        elif result is None:
+            self.app._on_recent_select(self._recent(did), connect=True)
+            if self.app.client_tunnel is None:
+                self.app._account_status("请在对方「我的设备」开启同账号免输码，或输入远控凭据。")
+        elif result.did == did:
+            self.app._start_tunnel(did, "", False, account=result)
 
     def _rename(self, did):
         old = self.state.items.get(did)
@@ -608,7 +656,7 @@ class DeviceCenter:
 
     def _remove(self, did):
         if messagebox.askyesno("从列表移除", f"要从所有同步列表移除「{self.state.items[did]}」吗？\n"
-                              "此操作会保留远控权限和最近连接记录。", parent=self.window):
+                              "该设备的同账号免输码将停用，其他授权和最近记录保留。", parent=self.window):
             self._run("edit", partial(self.service.refresh, target=did, label=None), "正在移除设备…")
 
     def _password(self):
@@ -635,7 +683,8 @@ class DeviceCenter:
         warning = "" if self.state.uses_account else "若使用密钥，请先备份同步密钥。"
         extra = "之后可重新选择同步方式。两份列表独立保存。" if switch else ""
         if messagebox.askyesno(title, warning + "确认清除本机同步资料、登录缓存和离线列表吗？\n"
-                              "原目录文件和远程访问权限会保留。" + extra, parent=self.window):
+                              "本机同账号免输码将关闭，原目录文件和其他授权保留。" + extra, parent=self.window):
+            self.monitor.update()
             self._run("switch" if switch else "unlink", self.service.unlink, "正在清除本机同步资料…")
 
     def _show_key(self):
@@ -697,3 +746,35 @@ class DeviceCenter:
         self.action(body, "关闭", box.destroy, fill=CARD, fg=BLUE).pack(side="right")
         box.bind("<Escape>", lambda _: box.destroy())
         apply_theme(box, self.app._theme)
+
+    def _toggle_access(self):
+        if self.busy or self.state.mode != "account_graph" or self.did not in self.state.items:
+            return
+        initial = self.state
+        enable = not initial.access_epoch
+        title = "开启同账号免输码" if enable else "关闭同账号免输码"
+        prompt = (f"允许登录 {initial.account} 的 PureView 设备直接控制这台电脑？\n\n"
+                  "每次连接通过 OneDrive 应用专属目录自动验证，不再输入授权码，也不需要本机确认。"
+                  "请确保目录未共享，并为微软账号启用双重验证。\n\n"
+                  "服务运行时会定期检查请求。可随时在这里关闭。"
+                  if enable else "关闭后将立即撤销同账号授权，断开此类连接。其他连接方式不受影响。")
+        if not messagebox.askyesno(title, prompt, parent=self.window, default="no"):
+            return
+        if self.busy or self.state != initial:
+            return
+
+        def check():
+            from mobile_pairing import MobileRecord
+            host, cfg = self.app.host, self.app.config
+            if self.stopped or not host.running or not host.server or not cfg.easytier.no_tun:
+                raise UserSyncError("请先启动本机被控服务，使用默认免网卡组网。")
+            if host.server._has_any_client() or self.app._changing_access:
+                raise UserSyncError("请先断开所有远程连接，再在被控电脑本机开启。")
+            MobileRecord.from_host(cfg, running=host.server.easytier.get_status().running)
+            if cfg.port >= 65535:
+                raise UserSyncError("需要可用的相邻视频端口。")
+
+        if not enable:
+            self.monitor.update()
+        self._run("access", partial(self.service.toggle_account_access, enable, check),
+                  "正在开启同账号免输码…" if enable else "正在撤销同账号授权…")

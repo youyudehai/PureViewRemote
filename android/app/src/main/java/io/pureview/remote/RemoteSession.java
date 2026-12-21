@@ -240,7 +240,10 @@ public final class RemoteSession implements AutoCloseable {
     private void handle(WebSocket ws, JSONObject msg) throws JSONException, GeneralSecurityException {
         String type = msg.getString("type");
         if ("auth_fail".equals(type)) {
-            finish("连接未获授权，请检查凭据或在电脑端确认。");
+            AuthProof proof = auth;
+            finish(proof != null && proof.isAccount()
+                    ? "账号授权无效或已过期，请确认电脑已开启账号连接后从「我的设备」重试。"
+                    : "连接未获授权，请检查凭据或在电脑端确认。");
         } else if ("auth_challenge".equals(type)) {
             AuthProof proof;
             synchronized (this) {
@@ -257,7 +260,9 @@ public final class RemoteSession implements AutoCloseable {
                 phase = Phase.AUTH;
             }
         } else if ("auth_pending".equals(type)) {
-            if (phase != Phase.AUTH) throw new GeneralSecurityException();
+            synchronized (this) {
+                if (phase != Phase.AUTH || auth.isAccount()) throw new GeneralSecurityException();
+            }
             listener.onStatus("请在被控电脑上确认本次连接。");
         } else if ("auth_ok".equals(type)) {
             synchronized (this) {

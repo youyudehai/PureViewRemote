@@ -118,6 +118,7 @@ class ClientSession:
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     last_init: StreamInitInfo | None = field(default=None, repr=False)
     connected_at: float = field(default_factory=time.monotonic)
+    grant: AuthGrant | None = field(default=None, repr=False)
 
 
 class PureViewServer:
@@ -242,6 +243,15 @@ class PureViewServer:
                     or msg.get("pin", "") != "" or msg.get("token", "") != ""):
                 return None
             key = cfg.password_public_key
+        elif mode == "account":
+            # A network claim alone never confers trust. The local host must
+            # already have admitted this one-use key via its account broker.
+            key = msg.get("public_key")
+            grants = getattr(cfg, "account_grants", None)
+            # Both account controllers use the embedded no-TUN forwarder.
+            if (ip != "127.0.0.1" or any(field in msg for field in ("pin", "token", "password"))
+                    or not valid_public_key(key) or grants is None or grants.valid(key) is not True):
+                return None
         else:
             return None
         if not self._within_limit(self._issued_challenges, ip, 24, record=True):
@@ -269,7 +279,14 @@ class PureViewServer:
             key = challenge.public_key
             request_hash = challenge.request_hash
 
-        if challenge and challenge.mode == "password":
+        if challenge and challenge.mode == "account":
+            # Concurrent challenges may exist on different sockets. Consume
+            # atomically only after the signature and original request match.
+            grants = getattr(cfg, "account_grants", None)
+            if self._stopping or grants is None or grants.consume(key) is not True:
+                return None
+            policy = "account"
+        elif challenge and challenge.mode == "password":
             policy = "password"
         elif key and cfg.is_trusted(key):
             policy = "trusted"
@@ -278,12 +295,18 @@ class PureViewServer:
         else:
             policy = "approval"
         grant = AuthGrant(policy, cfg.device_id, key, request_hash, response_hash)
-        return grant if self._auth_still_valid(msg, grant) else None
+        if self._auth_still_valid(msg, grant):
+            return grant
+        self._release_account(grant)
+        return None
 
     def _auth_still_valid(self, msg: dict, grant: AuthGrant) -> bool:
         cfg = self.config
         if self._stopping or grant.device_id != cfg.device_id:
             return False
+        if grant.policy == "account":
+            grants = getattr(cfg, "account_grants", None)
+            return grants is not None and grants.active(grant.public_key) is True
         if grant.policy == "password":
             return cfg.password_active and cfg.password_public_key == grant.public_key
         if not cfg.verify_pin_or_token(pin=msg.get("pin", ""), token=msg.get("token", "")):
@@ -293,6 +316,24 @@ class PureViewServer:
         if grant.policy == "unattended":
             return cfg.unattended_active and not cfg.password_active
         return grant.policy == "approval"
+
+    def _release_account(self, grant: AuthGrant | None) -> None:
+        if grant and grant.policy == "account":
+            grants = getattr(self.config, "account_grants", None)
+            if grants is not None:
+                grants.release(grant.public_key)
+
+    def _account_revoked(self, grant: AuthGrant | None) -> bool:
+        return bool(grant and grant.policy == "account" and not self._auth_still_valid({}, grant))
+
+    def _watch_account(self, grant: AuthGrant, connected: Callable[[], bool], revoke: Callable[[], None]) -> None:
+        """Catch revocations even for an idle screen without any incoming input."""
+        if self._stopping or not connected():
+            return
+        if self._account_revoked(grant):
+            revoke()
+        else:
+            asyncio.get_running_loop().call_later(0.25, self._watch_account, grant, connected, revoke)
 
     async def _request_approval(self, name: str, ip: str, ws: ServerConnection | None = None,
                                 public_key: str = "") -> bool:
@@ -857,7 +898,8 @@ class PureViewServer:
         """Dedicated low-latency control/input/ACK WebSocket completely isolated from video traffic."""
         self._configure_low_latency_socket(ws)
         sess = self._sessions_by_id.get(sid)
-        if sess is None:
+        # Account-authenticated mobile clients have one pinned TLS socket.
+        if sess is None or (sess.grant and sess.grant.policy == "account"):
             await ws.close(4003, "Invalid session")
             return
         sess.ctrl_ws = ws
@@ -902,6 +944,9 @@ class PureViewServer:
 
         # Only this socket can answer its challenge, and only once.
         challenge = None
+        if auth and auth.get("proof_mode") == "account" and (
+                not self.config.use_tls or not ws.transport or ws.transport.get_extra_info("ssl_object") is None):
+            auth = None
         if auth and "proof_mode" in auth:
             challenge = self._issue_challenge(ip, auth)
             if challenge:
@@ -914,6 +959,19 @@ class PureViewServer:
             await ws.close(4003, "Invalid credentials")
             return
 
+        try:
+            await self._run_ws_session(ws, ip, auth, grant)
+        finally:
+            self._release_account(grant)
+
+    def _revoke_account_ws(self, sess: ClientSession) -> None:
+        self.clients.pop(sess.ws, None)
+        self._sessions_by_id.pop(sess.session_id, None)
+        self._close_mobile(sess)
+        self.input_ctrl.release_all()
+        asyncio.create_task(sess.ws.close(4003, "Account access revoked"))
+
+    async def _run_ws_session(self, ws: ServerConnection, ip: str, auth: dict, grant: AuthGrant) -> None:
         if len(self.clients) >= self.config.max_clients:
             await self._send_json(ws, {"type": "auth_fail", "reason": "已达最大并发连接数上限"})
             await ws.close(4008, "Max clients")
@@ -935,7 +993,13 @@ class PureViewServer:
                 return
 
         # Finish the slow probe before registering this socket for broadcasts.
-        state = await self._get_state_payload() if self._auth_still_valid(auth, grant) else None
+        state = None
+        if self._auth_still_valid(auth, grant):
+            # Keep browser pairing tokens and network settings out of mobile sessions.
+            if grant.policy == "account":
+                state = await asyncio.to_thread(self._build_viewer_state)
+            else:
+                state = await self._get_state_payload()
         if state is None or not self._auth_still_valid(auth, grant):
             await self._send_json(ws, {"type": "auth_fail", "reason": "授权已失效，请重新连接"})
             await ws.close(4003, "Authorization expired")
@@ -945,16 +1009,21 @@ class PureViewServer:
             return
         mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
         audio_en = bool(auth.get("audio", True))
-        sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en)
+        sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en, grant=grant)
         if self._can_offer_mobile(sess, auth):
             sess.mobile = MobileVideo(_UdpPacer())
         self.clients[ws] = sess
         self._sessions_by_id[sess.session_id] = sess
         log.info("Client connected from %s (%s, mode=%s, total=%d)", client_name, ip, mode, len(self.clients))
         if self.on_event:
-            self.on_event(f"远程设备已接入：{client_name}（当前在线 {len(self.clients)} 台）")
+            source = "同账号设备" if grant.policy == "account" else "远程设备"
+            self.on_event(f"{source}已接入：{client_name}（当前在线 {len(self.clients)} 台）")
 
         try:
+            if grant.policy == "account":
+                self._watch_account(grant, lambda: self.clients.get(ws) is sess, lambda: self._revoke_account_ws(sess))
+                if self.clients.get(ws) is not sess:
+                    return
             await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **state})
             if sess.mobile is not None:
                 path = sess.mobile
@@ -962,6 +1031,8 @@ class PureViewServer:
                     4, lambda: asyncio.create_task(self._fallback_mobile(sess, path)))
                 await self._send_json(ws, path.offer)
             await self._ensure_pipelines_started(single_cursor=sess.mobile is not None)
+            if self._account_revoked(grant):
+                return
 
             # Send current init info immediately if encoder was already running
             if self.video.init_info is not None:
@@ -969,6 +1040,8 @@ class PureViewServer:
             await self._send_json(ws, {"type": "audio_meta", "audio": self.audio.meta})
 
             async for msg in ws:
+                if self._account_revoked(grant):
+                    return
                 if isinstance(msg, (bytes, bytearray)):
                     self._handle_binary_input(sess, msg)
                 elif isinstance(msg, str):
@@ -1061,6 +1134,9 @@ class PureViewServer:
             return
         mtype = msg.get("type")
 
+        if sess.grant and sess.grant.policy == "account" and (
+                mtype == "set_easytier" or (mtype == "action" and msg.get("action") == "refresh_network")):
+            return
         if mtype == "ping":
             if "rtt" in msg and isinstance(msg.get("rtt"), (int, float)) and msg["rtt"] >= 0:
                 sess.rtt_ms = float(msg["rtt"])

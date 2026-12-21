@@ -168,7 +168,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 active(() -> ui.disconnect(this, "电脑证书不匹配或无效，连接已停止。请核实设备和手机时间。电脑如更换了证书，请先向机主核实后重新配对。"));
             } catch (Exception failure) {
                 active(() -> ui.disconnect(this,
-                        "跨网连接失败。请核对设备码、授权码或连接密码、端口，并确认电脑已开启被控服务和默认组网节点。"));
+                        "account".equals(method) ? "同账号验证通过，但跨网连接失败。请检查电脑端的被控服务和默认组网节点。"
+                                : "跨网连接失败。请核对设备码、授权码或连接密码、端口，并确认电脑已开启被控服务和默认组网节点。"));
             }
         }, "PureView-Link").start();
     }
