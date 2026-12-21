@@ -89,7 +89,9 @@ class LiveAccount:
 
     def mailbox(self, folder):
         from account_mailbox import Mailbox
-        return Mailbox(self.login.token, self.target, folder)
+        box = Mailbox(self.login.token, self.target, folder)
+        box.app_id = self.service._data["location"]
+        return box
 
 
 def connect(service, did, cancel):

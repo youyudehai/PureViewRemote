@@ -10,6 +10,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
@@ -25,7 +26,6 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -54,6 +54,7 @@ public final class MainActivity extends Activity {
     private FrameLayout root;
     private EditText secret;
     private ControlScreen control;
+    private DeviceHome devices;
     private boolean resumed;
     private AccountPanel directory;
     private TextView status;
@@ -84,10 +85,9 @@ public final class MainActivity extends Activity {
         preferences = getPreferences(MODE_PRIVATE);
         directory = new AccountPanel(this);
         recent = new RecentPairings(preferences.getString(RECENT, ""), preferences.getString(LAST, ""));
-        if (!recent.all().isEmpty()) target = recent.all().get(0);
         if (preferences.contains(LAST)) saveRecent();
         home("");
-        if (!receiveLogin(getIntent())) directory.restorePending();
+        if (!receiveLogin(getIntent())) directory.start();
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -180,31 +180,85 @@ public final class MainActivity extends Activity {
         return box;
     }
 
-    private void home(String message) {
+    private void clearForm() {
         if (secret != null) {
             secret.removeTextChangedListener(protectInput);
             secret.setText("");
         }
-        if (deviceIdField != null) deviceIdField.removeTextChangedListener(protectInput);
+        if (deviceIdField != null) {
+            deviceIdField.removeTextChangedListener(protectInput);
+            deviceIdField.setText("");
+        }
         secret = deviceIdField = portField = null;
+        method = null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void surface(int background, boolean light) {
+        root.setBackgroundColor(background);
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(background);
+            window.setNavigationBarColor(background);
+        }
+        View decor = window.getDecorView();
+        int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        int flags = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(light ? flags | mask : flags & ~mask);
+    }
+
+    private void home(String message) {
+        clearForm();
+        target = null;
+        draftId = draftPort = "";
+        draftMethod = "pin";
+        if (root.getWindowToken() != null)
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         root.removeAllViews();
+        devices = new DeviceHome(this, directory);
+        surface(devices.background, devices.light);
+        root.addView(devices, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER_HORIZONTAL));
+        status = devices.status;
+        updateDevices();
+        if (!message.isEmpty()) notice(message);
+        refreshScreenProtection();
+    }
+
+    void updateDevices() {
+        if (devices != null && control == null && !isDestroyed()) devices.display(recent);
+    }
+
+    void directoryMessage(String message) {
+        if (devices == null || control != null || isDestroyed()) return;
+        if (message.isEmpty()) status.setVisibility(View.GONE);
+        else notice(message);
+    }
+
+    @Override public void onConfigurationChanged(Configuration next) {
+        super.onConfigurationChanged(next);
+        if (devices != null && devices.light == ((next.uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES)) home("");
+    }
+
+    private void manual() {
+        clearForm();
+        devices = null;
+        root.removeAllViews();
+        surface(BG, false);
         ScrollView scroll = new ScrollView(this);
         root.addView(scroll, FILL, FILL);
         LinearLayout body = stack(true);
         body.setPadding(dp(22), dp(28), dp(22), dp(20));
         scroll.addView(body, new FrameLayout.LayoutParams(FILL, WRAP));
         LinearLayout brand = stack(false);
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.icon);
-        logo.setClipToOutline(true);
-        logo.setBackground(shape(PANEL, 13));
-        brand.addView(logo, dp(45), dp(45));
-        share(brand, label(" PureView", 23, WHITE, true));
-        brand.addView(button("我的设备", SURFACE, BLUE, directory::show));
+        brand.addView(button("‹  返回", SURFACE, BLUE, () -> home("")));
+        TextView title = label("手动连接", 22, WHITE, true);
+        title.setGravity(Gravity.END);
+        share(brand, title);
         add(body, brand, 0);
 
-        status = label(message, 14, WARN, false);
-        status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        status = label("", 14, WARN, false);
+        status.setVisibility(View.GONE);
         add(body, status, 10);
 
         LinearLayout card = stack(true);
@@ -243,9 +297,8 @@ public final class MainActivity extends Activity {
         } else {
             LinearLayout head = stack(false);
             share(head, label(target.mesh ? "跨网  ·  EasyTier" : "局域网  ·  Wi-Fi", 14, MINT, true));
-            head.addView(button("移除", PANEL, FADED, () -> {
-                remove(target);
-            }));
+            if (known(target.deviceId) != null)
+                head.addView(button("移除", PANEL, FADED, () -> remove(target)));
             add(card, head, 0);
             String id = target.deviceId;
             if (id.length() == 8) id = id.substring(0, 4) + " " + id.substring(4);
@@ -270,12 +323,7 @@ public final class MainActivity extends Activity {
         share(pair, button("扫码配对", SURFACE, WHITE, this::scan));
         share(pair, button("粘贴链接或令牌", SURFACE, BLUE, this::paste));
         add(body, pair, 10);
-        if (!recent.all().isEmpty())
-            add(body, button("已配对电脑   ·   " + recent.all().size(), PANEL, MINT, this::history), 10);
-        add(body, button("登录微软账号", PANEL, WHITE, directory::signIn), 10);
-        add(body, label("使用与电脑相同的微软账号同步设备。更改同步目录或选择 OneDrive 文件，请打开「我的设备」。", 13, FADED, false), 8);
-        add(body, label("本机仅保存最近 32 台电脑的地址、设备码和证书指纹。连接密码和授权码不保存。跨网串流会使用手机流量。", 13, FADED, false), 8);
-        add(body, button("内置组网与开源许可", BG, BLUE, this::license), 14);
+        add(body, label("仅在本机保存设备码、地址和证书指纹。不会保存连接密码或授权码。", 13, FADED, false), 12);
     }
 
     private void showModes(LinearLayout row, String selected) {
@@ -341,6 +389,10 @@ public final class MainActivity extends Activity {
     private void notice(String text) {
         status.setText(text);
         status.setVisibility(View.VISIBLE);
+        if (devices != null) {
+            devices.revealStatus();
+            return;
+        }
         TextView current = status;
         current.post(() -> current.requestRectangleOnScreen(new android.graphics.Rect(0, 0,
                 current.getWidth(), current.getHeight())));
@@ -354,7 +406,7 @@ public final class MainActivity extends Activity {
         draftId = id;
         draftPort = "";
         draftMethod = "pin";
-        home("");
+        manual();
     }
 
     void fromDirectory(Pairing pc) {
@@ -365,7 +417,7 @@ public final class MainActivity extends Activity {
             return;
         }
         target = pc;
-        home("");
+        manual();
     }
 
     /** Only called for a freshly verified, host-issued grant. Do not put the
@@ -403,28 +455,34 @@ public final class MainActivity extends Activity {
 
     private void remove(Pairing pc) {
         present(new AlertDialog.Builder(this).setTitle("移除 " + pc.deviceId + "？")
-                .setMessage("这会清除本机保存的地址和证书指纹。下次手动配对需重新核对安全码。")
+                .setMessage("仅清除本机保存的地址和证书指纹，已同步的电脑仍会显示。再次连接前请核对电脑身份。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("移除", (d, i) -> {
                     recent.forget(pc.deviceId);
                     saveRecent();
-                    fromDeviceId("");
+                    home("");
                 }).create());
     }
 
-    private void history() {
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout content = stack(true);
-        content.setPadding(dp(18), 0, dp(18), dp(14));
-        scroll.addView(content);
-        for (Pairing pc : recent.all()) {
-            LinearLayout row = stack(false);
-            share(row, button(pc.deviceId + (pc.mesh ? "   ·   跨网" : "   ·   局域网"),
-                    SURFACE, WHITE, () -> { dismissDialog(); fromDirectory(pc); }));
-            row.addView(button("移除", PANEL, WARN, () -> { dismissDialog(); remove(pc); }));
-            add(content, row, 8);
+    void deviceOptions(HomeDevice device) {
+        if (devices == null || control != null) return;
+        LinearLayout options = stack(true);
+        options.setPadding(dp(20), 0, dp(20), dp(10));
+        add(options, label(HomeDevice.displayId(device.id), 15, FADED, false), 6);
+        if (device.account) {
+            add(options, button("手动连接", SURFACE, WHITE, () -> {
+                dismissDialog();
+                directory.choose(device, true);
+            }), 12);
         }
-        present(new AlertDialog.Builder(this).setTitle("已配对电脑").setView(scroll)
+        Pairing saved = known(device.id);
+        if (saved != null) {
+            add(options, button("移除本机配对", SURFACE, WARN, () -> {
+                dismissDialog();
+                remove(saved);
+            }), 12);
+        }
+        present(new AlertDialog.Builder(this).setTitle(device.name).setView(options)
                 .setNegativeButton("关闭", null).create());
     }
 
@@ -465,7 +523,11 @@ public final class MainActivity extends Activity {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         control = new ControlScreen(this, pc, firstContact);
         refreshScreenProtection();
-        secret.setText("");
+        clearForm();
+        devices = null;
+        target = null;
+        draftId = draftPort = "";
+        surface(BG, false);
         root.removeAllViews();
         control.open(root, authMode, value);
     }
@@ -514,7 +576,7 @@ public final class MainActivity extends Activity {
 
     void dismissDialog() { if (dialog != null) dialog.dismiss(); }
 
-    private void license() {
+    void license() {
         StringBuilder text = new StringBuilder("跨网仅转发本次远控连接。切到后台或断开时，内置组网随之关闭。\n\n");
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
                 getAssets().open("easytier.txt"), StandardCharsets.UTF_8))) {
@@ -526,12 +588,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (control != null) disconnect(control, "已断开连接。");
+        else if (devices == null) home("");
         else super.onBackPressed();
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        directory.resumed();
     }
 
     @Override protected void onPause() {
@@ -541,6 +605,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        directory.stopped();
         disconnect(control, "已在进入后台时断开连接。");
         if (secret != null) secret.setText("");
         super.onStop();

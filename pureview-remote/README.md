@@ -1,8 +1,8 @@
-# PureView Remote · Windows v2.3
+# PureView Remote · Windows v2.3.1
 
-[下载 Windows x64 EXE · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3/PureViewRemote.apk) · [Windows v2.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3)
+[下载 Windows x64 EXE · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.apk) · [Windows v2.3.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3.1)
 
-**同账号免输码** 需要两端升级到 v2.3 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端从「同步设备」连接，手机从「我的设备」选择「同账号连接」。[设置和撤销](ONEDRIVE.md#同账号免输码)
+**同账号免输码** 需要两端升级到 v2.3.1 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端从「同步设备」连接，手机在首页点击标有「同账号连接」的设备卡片。[设置和撤销](ONEDRIVE.md#同账号免输码)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
@@ -35,7 +35,7 @@ v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账�
 **免扫码连接无需登录微软账号。** 可使用 Windows v2.2 或更新版本与安卓 v2.2.1 配对。电脑开启被控服务和 EasyTier，保留至少一个默认节点，并使用默认虚拟地址 `10.126.126.1`。
 
 1. 在电脑点 **扫码 → 手机流量 · 内置组网**。二维码旁显示设备码、HTTPS 端口和四组安全码。若电脑没有显示安全码，请检查已从系统托盘退出旧版并启动 v2.2。
-2. 手机在 **配对码连接** 中输入 8 位设备码。端口默认 8443，若电脑上显示其他数字，请点「端口设置」修改。选择电脑当前的 **授权码** 或预设的 **连接密码**，输入后点「连接电脑」。
+2. 手机在 **手动连接** 中输入 8 位设备码。端口默认 8443，若电脑上显示其他数字，请点「端口设置」修改。选择电脑当前的 **授权码** 或预设的 **连接密码**，输入后点「连接电脑」。
 3. 手机首次手动连接时会显示四组安全码。请与电脑逐组核对，全部一致才点 **安全码一致，继续连接**。不一致或无法核实请取消。安全码来自 TLS 公钥指纹，仅用于核对，无需输入。
 4. 授权码连接按电脑端提示批准。使用[连接密码与无人值守](#连接密码与无人值守)可免电脑端现场批准，首次手动配对仍需在手机上核对身份。离开前请关闭手机 Wi-Fi，使用流量完成一次连接测试。
 

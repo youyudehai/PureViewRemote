@@ -15,16 +15,20 @@ import re
 import requests
 
 from cloud_errors import UserSyncError
+import account_privacy
 import onedrive_graph as graph
 
 
 _LIMIT = 1024
 _TEXT = re.compile(r"[A-Za-z0-9|_.-]{1,1024}")
 _ETAG = re.compile(r'"[!#-~]{1,512}"')
-_UNSAFE = "账号授权文件或目录不符合要求。请确认 OneDrive 应用目录未共享。"
+_ROOT = "OneDrive 应用目录已变化，请刷新设备后重试。（AC-ROOT）"
+_LOCATION = "授权文件名称或所在目录不匹配，请刷新后重试。（AC-FILE）"
+_RECEIPT = "写入后未能核对 OneDrive 账号授权文件，请刷新后重试。（AC-CHECK）"
+_READY = "reply-ready"  # Local cursor, never an HTTP validator.
 _CHANGED_FILE = "同账号授权文件已被替换，请在本机关闭后重新开启。"
-_IDENTITY = "无法确认授权文件由同一微软用户创建和修改，已拒绝账号连接。"
-_INVALID = "账号授权信息无效，请重新发起连接。"
+_IDENTITY = "无法确认授权文件由同一微软用户创建和修改，已拒绝账号连接。（AC-AUTH）"
+_INVALID = "账号授权信息无效，请重新发起连接。（AC-DATA）"
 _NETWORK = "暂时无法访问 OneDrive 账号授权文件，请稍后重试。"
 _FIELDS = "id,name,parentReference,eTag,size,file,folder,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
 
@@ -35,25 +39,22 @@ def _check_tag(tag: str) -> None:
         raise UserSyncError(_INVALID)
 
 
-def _private(item: dict) -> bool:
-    if any(item.get(field) is not None for field in ("remoteItem", "shared", "deleted")):
-        raise UserSyncError(_UNSAFE)
-
+def _actors(item: dict) -> bool:
     def user(field):
         identity = item.get(field)
         if identity is None:
             return None
         if not isinstance(identity, dict):
-            raise UserSyncError(_UNSAFE)
+            raise UserSyncError(_IDENTITY)
         # Some personal drives report an application instead of a user.
         principal = identity.get("user")
         if principal is None:
             return None
         if not isinstance(principal, dict):
-            raise UserSyncError(_UNSAFE)
+            raise UserSyncError(_IDENTITY)
         value = principal.get("id")
         if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,256}", value)):
-            raise UserSyncError(_UNSAFE)
+            raise UserSyncError(_IDENTITY)
         return value
 
     creator, editor = user("createdBy"), user("lastModifiedBy")
@@ -92,6 +93,8 @@ class Mailbox:
         self._token = token
         self.file_id = ""
         self.pool = None
+        self.app_id = ""
+        self._pending = None
 
     @contextmanager
     def _connection(self):
@@ -117,24 +120,24 @@ class Mailbox:
         url = graph._DRIVE + "/special/approot?$select=id,folder,file,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
         with self._connection() as (session, token):
             root = graph._json(graph._fetch(session, token, url))
-            _private(root)
             if (graph._id(root) != self._folder or not isinstance(root.get("folder"), dict)
                     or root.get("file") is not None):
-                raise UserSyncError(_UNSAFE)
+                raise UserSyncError(_ROOT)
+            account_privacy.verify(root, self.app_id, session, token)
 
-    def _file(self, data: bytes) -> _Entry:
-        item = graph._json(data)
-        verified = _private(item)
+    def _file(self, item, session, token) -> _Entry:
+        verified = _actors(item)
         parent = item.get("parentReference")
         if (item.get("name") != self._name or not isinstance(parent, dict)
                 or parent.get("id") != self._folder):
-            raise UserSyncError(_UNSAFE)
+            raise UserSyncError(_LOCATION)
         _check_tag(item.get("eTag"))
         meta = graph._File.parse(item)
         if meta.item_id == self._folder or meta.size > _LIMIT:
             raise UserSyncError(_INVALID)
         if self.file_id and self.file_id != meta.item_id:
             raise UserSyncError(_CHANGED_FILE)
+        account_privacy.verify(item, self.app_id, session, token)
         return _Entry(meta.item_id, meta.size, meta.tag, verified, item.get("lastModifiedDateTime"))
 
     def _lookup(self, session, token, previous="", *, fresh=False) -> _Entry | None:
@@ -148,7 +151,7 @@ class Mailbox:
             if response.status_code == 304 and previous:
                 raise _Unchanged
             _expect(response, 200)
-            entry = self._file(_body(response, 65536))
+            entry = self._file(graph._json(_body(response, 65536)), session, token)
             if fresh:
                 # Stale requests left behind while the PC was off must not issue new grants.
                 try:
@@ -162,6 +165,9 @@ class Mailbox:
             return entry
 
     def read(self, previous: str = "") -> tuple[str, str] | None:
+        if previous == _READY and self._pending is not None:
+            reply, self._pending = self._pending, None
+            return reply
         if previous != "":
             _check_tag(previous)
         with self._connection() as (session, token):
@@ -173,31 +179,69 @@ class Mailbox:
                 return "", ""
             if meta.tag == previous:
                 return None
-            url = graph._ITEMS + meta.item_id + "/content"
-            headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity", "If-Match": meta.tag}
-            for hop in range(2):
-                with session.request("GET", url, headers=headers, stream=True, timeout=(5, 12),
-                                     allow_redirects=False) as response:
-                    if response.status_code == 302 and not hop:
-                        url = response.headers.get("Location")
-                        if (not graph._download_host(url) or response.raw is not None
-                                and len(response.raw.headers.getlist("Location")) != 1):
-                            raise UserSyncError(graph._DOWNLOAD_LINK)
-                        session.cookies.clear()
-                        headers = {"Accept-Encoding": "identity"}
-                        continue
-                    _expect(response, 200, cdn=bool(hop))
-                    data = _body(response, meta.size)
-                    if len(data) != meta.size:
-                        raise UserSyncError(graph._CHANGED, retryable=True)
-                    if not data.isascii():
-                        raise UserSyncError(_INVALID)
-                    text = data.decode("ascii")
-                    if not _TEXT.fullmatch(text):
-                        raise UserSyncError(_INVALID)
-                    if text.startswith(("ask|", "ok|")) and not meta.confirmed_user:
-                        raise UserSyncError(_IDENTITY)
-                    return text, meta.tag
+            return self._download(session, token, meta), meta.tag
+
+    def _download(self, session, token, meta):
+        url = graph._ITEMS + meta.item_id + "/content"
+        headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity", "If-Match": meta.tag}
+        for hop in range(2):
+            with session.request("GET", url, headers=headers, stream=True, timeout=(5, 12),
+                                 allow_redirects=False) as response:
+                if response.status_code == 302 and not hop:
+                    url = response.headers.get("Location")
+                    if (not graph._download_host(url) or response.raw is not None
+                            and len(response.raw.headers.getlist("Location")) != 1):
+                        raise UserSyncError(graph._DOWNLOAD_LINK)
+                    session.cookies.clear()
+                    headers = {"Accept-Encoding": "identity"}
+                    continue
+                _expect(response, 200, cdn=bool(hop))
+                data = _body(response, meta.size)
+                if len(data) != meta.size:
+                    raise UserSyncError(graph._CHANGED, retryable=True)
+                if not data.isascii():
+                    raise UserSyncError(_INVALID)
+                text = data.decode("ascii")
+                if not _TEXT.fullmatch(text):
+                    raise UserSyncError(_INVALID)
+                if text.startswith(("ask|", "ok|")) and not meta.confirmed_user:
+                    raise UserSyncError(_IDENTITY)
+                return text
+
+    def _confirm(self, session, token, receipt, text, etag, current):
+        # A successful Graph PUT can omit fields. Correlate the receipt to the
+        # existing path, version and exact content, without submitting it twice.
+        item_id = graph._id(receipt)
+        parent = receipt.get("parentReference")
+        tag = receipt.get("eTag")
+        if (item_id == self._folder or current and item_id != current.item_id
+                or self.file_id and item_id != self.file_id or receipt.get("folder") is not None
+                or "name" in receipt and receipt["name"] != self._name
+                or "file" in receipt and not isinstance(receipt["file"], dict)
+                or "size" in receipt and (type(receipt["size"]) is not int or receipt["size"] != len(text))
+                or parent is not None and (not isinstance(parent, dict)
+                                            or parent.get("id") not in (None, self._folder))):
+            raise UserSyncError(_RECEIPT)
+        if tag is not None:
+            _check_tag(tag)
+            if tag == etag:
+                raise UserSyncError(_RECEIPT)
+        _actors(receipt)
+        account_privacy.verify(receipt, self.app_id, session, token)
+        saved = self._lookup(session, token)
+        if not saved or item_id != saved.item_id or saved.tag == etag:
+            raise UserSyncError(_RECEIPT)
+        content = self._download(session, token, saved)
+        if content == text and (tag is None or tag == saved.tag):
+            self.file_id = item_id
+            return saved.tag
+        # A fast host can replace the request before the verification GET.
+        # Preserve its actual version for the normal authenticated response parser.
+        if text.startswith("ask|") and content.startswith("ok|" + text[4:] + "|") and tag != saved.tag:
+            self.file_id = item_id
+            self._pending = (content, saved.tag)
+            return _READY
+        raise UserSyncError(_RECEIPT)
 
     def write(self, text: str, etag: str) -> str:
         if not isinstance(text, str) or not _TEXT.fullmatch(text):
@@ -216,7 +260,12 @@ class Mailbox:
                 url = graph._ITEMS + current.item_id + "/content"
             else:
                 url = self._path + ":/content?@microsoft.graph.conflictBehavior=fail"
-            saved = self._file(graph._fetch(session, token, url, data=text.encode("ascii"), match=etag))
+            receipt = graph._json(graph._fetch(session, token, url, data=text.encode("ascii"), match=etag))
+            parent = receipt.get("parentReference")
+            if (not isinstance(parent, dict) or parent.get("id") is None
+                    or any(receipt.get(k) is None for k in ("eTag", "name", "size", "file"))):
+                return self._confirm(session, token, receipt, text, etag, current)
+            saved = self._file(receipt, session, token)
             if saved.size != len(text) or saved.tag == etag or (current and saved.item_id != current.item_id):
                 raise UserSyncError(graph._CHANGED, retryable=True)
             self.file_id = saved.item_id

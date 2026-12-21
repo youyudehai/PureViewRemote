@@ -90,6 +90,145 @@ public final class AccountMailboxTest {
         return new Script().ok(root()).ok(file(OPEN, TAG)).ok(OPEN);
     }
 
+    private static JSONObject brief() throws Exception {
+        return new JSONObject().put("id", FILE).put("name", NAME).put("size", ASK.length())
+                .put("file", new JSONObject());
+    }
+
+    @Test public void acceptsCreatedOnlyOnPutAndIgnoresDifferentFolderEditor() throws Exception {
+        JSONObject folder = root().put("createdBy", owner("app")).put("lastModifiedBy", owner("alice"));
+        Script script = new Script().ok(folder).ok(file(OPEN, TAG)).ok(OPEN)
+                .response(201, file(ASK, ASK_TAG)).response(304, "");
+        AccountMailbox box = script.box();
+        assertEquals(ASK_TAG, box.write(ASK, box.read("").etag));
+        assertNull(box.read(ASK_TAG));
+        assertTrue(script.replies.isEmpty());
+        new Script().response(201, root()).denied();
+        new Script().ok(root()).response(201, file(OPEN, TAG)).denied();
+    }
+
+    @Test public void verifiesFolderAndFilePermissionsUsingActiveLoginAppId() throws Exception {
+        String appId = "e1b0946d-d094-47c5-baf0-4ac62722ed47";
+        JSONObject shared = new JSONObject().put("scope", "users").put("owner", owner("alice"));
+        JSONObject folder = root().put("shared", shared);
+        JSONObject marker = file(OPEN, TAG).put("shared", shared);
+        String acl = "{\"value\":[{\"roles\":[\"write\"],\"grantedTo\":{\"application\":{\"id\":\""
+                + appId + "\"}}}]}";
+        Script script = new Script().ok(folder).ok(acl).ok(marker).ok(acl).ok(OPEN);
+        AccountMailbox box = new AccountMailbox(TOKEN, DID, appId, script.client);
+        assertEquals(OPEN, box.read("").text);
+        assertEquals(GraphDirectory.ITEMS + DIR + "/permissions", script.sent.get(1).url().toString());
+        assertEquals(GraphDirectory.ITEMS + FILE + "/permissions", script.sent.get(3).url().toString());
+        Script other = new Script().ok(folder).ok(acl);
+        AccountMailbox wrong = new AccountMailbox(TOKEN, DID, "5d9cd326-2be3-41e9-836c-8b76c992b5c4", other.client);
+        IOException failure = assertThrows(IOException.class, () -> wrong.read(""));
+        sanitized(failure);
+        assertTrue(failure.getMessage().contains("AC-SHARE"));
+        new Script().ok(root()).ok(file(OPEN, TAG).put("name", "different").put("shared", shared)).denied();
+    }
+
+    @Test public void incompletePutReceiptRechecksOriginalFileExactlyOnce() throws Exception {
+        for (int success : new int[]{200, 201}) {
+            JSONObject receipt = success == 200
+                    ? file(ASK, ASK_TAG).put("parentReference", new JSONObject().put("driveType", "personal"))
+                    : brief();
+            Script script = opened().response(success, receipt).ok(file(ASK, ASK_TAG)).ok(ASK)
+                    .ok(file(OK, OK_TAG)).ok(OK);
+            AccountMailbox box = script.box();
+            String etag = box.write(ASK, box.read("").etag);
+            assertEquals(ASK_TAG, etag);
+            assertEquals(6, script.sent.size());
+            assertEquals("PUT", script.sent.get(3).method());
+            assertEquals(TAG, script.sent.get(3).header("If-Match"));
+            Request check = script.sent.get(4);
+            assertEquals("GET", check.method());
+            assertEquals(script.sent.get(1).url(), check.url());
+            assertNull(check.header("If-None-Match"));
+            assertEquals(ASK_TAG, script.sent.get(5).header("If-Match"));
+            assertEquals(OK, box.read(etag).text);
+            assertTrue(script.replies.isEmpty());
+        }
+    }
+
+    @Test public void catchesFastReplyWithoutLosingItsVersionToPolling() throws Exception {
+        Script script = opened().response(201, brief()).ok(file(OK, OK_TAG)).ok(OK).response(304, "");
+        AccountMailbox box = script.box();
+        String cursor = box.write(ASK, box.read("").etag);
+        assertNotEquals(TAG, cursor);
+        assertNotEquals(OK_TAG, cursor);
+        int requests = script.sent.size();
+        AccountMailbox.Item reply = box.read(cursor);
+        assertEquals(OK, reply.text);
+        assertEquals(OK_TAG, reply.etag);
+        assertEquals(requests, script.sent.size());
+        assertThrows(IOException.class, () -> box.read(cursor));
+        assertNull(box.read(reply.etag));
+        assertEquals(OK_TAG, script.sent.get(requests).header("If-None-Match"));
+        assertTrue(script.replies.isEmpty());
+    }
+
+    @Test public void conflictingPartialReceiptsAndConflictingReadbacksAbort() throws Exception {
+        for (JSONObject bad : new JSONObject[]{brief().put("id", "different"), brief().put("name", "other"),
+                brief().put("parentReference", new JSONObject().put("id", "elsewhere")),
+                brief().put("size", ASK.length() + 1), brief().put("size", 4.5),
+                brief().put("lastModifiedBy", owner("bob")), brief().put("eTag", "*"),
+                brief().put("eTag", TAG), brief().put("remoteItem", new JSONObject())}) {
+            Script script = opened().response(201, bad);
+            AccountMailbox box = script.box();
+            box.read("");
+            sanitized(assertThrows(IOException.class, () -> box.write(ASK, TAG)));
+            assertEquals(4, script.sent.size());
+        }
+        for (Script script : new Script[]{
+                opened().response(201, brief()).ok(file(ASK, ASK_TAG).put("id", "replaced")),
+                opened().response(201, brief()).ok(file(ASK, TAG)),
+                opened().response(201, brief()).ok(file(ASK, ASK_TAG)).ok(ASK.replace("a".repeat(64), "d".repeat(64))),
+                opened().response(201, brief()).ok(file(ASK, ASK_TAG).put("shared", new JSONObject()))
+                        .response(403, TOKEN),
+                opened().response(201, brief()).ok(file(ASK, ASK_TAG).put("createdBy", owner("bob"))
+                        .put("lastModifiedBy", owner("bob"))),
+                opened().response(201, brief()).ok(file(OK, OK_TAG)).ok(OK.replace("a".repeat(64), "d".repeat(64))),
+                opened().response(201, brief()).redirect(CDN)}) {
+            AccountMailbox box = script.box();
+            box.read("");
+            sanitized(assertThrows(IOException.class, () -> box.write(ASK, TAG)));
+            assertThrows(IOException.class, () -> box.write(ASK, TAG));
+            assertTrue(script.replies.isEmpty());
+            assertEquals(1, script.sent.stream().filter(r -> r.method().equals("PUT")).count());
+        }
+    }
+
+    @Test public void missingActorMayBeConfirmedOnlyBySameFileVersion() throws Exception {
+        for (boolean match : new boolean[]{true, false}) {
+            JSONObject projected = file(OK, OK_TAG);
+            projected.remove("createdBy");
+            Script script = opened().ok(file(ASK, ASK_TAG)).ok(projected).ok(OK)
+                    .ok(file(OK, match ? OK_TAG : TAG));
+            AccountMailbox box = script.box();
+            box.write(ASK, box.read("").etag);
+            if (match) assertEquals(OK, box.read(ASK_TAG).text);
+            else sanitized(assertThrows(IOException.class, () -> box.read(ASK_TAG)));
+            assertEquals(GraphDirectory.ITEMS + FILE, script.sent.get(6).url().toString());
+            assertTrue(script.replies.isEmpty());
+        }
+    }
+
+    @Test public void diagnosticsSeparateFolderFileWriteAndPermissionErrors() throws Exception {
+        IOException rootError = assertThrows(IOException.class, () -> new Script().response(400, TOKEN).box().read(""));
+        IOException fileError = assertThrows(IOException.class, () -> new Script().ok(root())
+                .response(400, TOKEN).box().read(""));
+        IOException privacy = assertThrows(IOException.class, () -> new Script().ok(root()
+                .put("shared", new JSONObject())).response(403, TOKEN).box().read(""));
+        AccountMailbox box = opened().response(400, TOKEN).box();
+        box.read("");
+        IOException write = assertThrows(IOException.class, () -> box.write(ASK, TAG));
+        for (IOException error : new IOException[]{rootError, fileError, privacy, write}) sanitized(error);
+        assertTrue(rootError.getMessage().contains("AC-ROOT"));
+        assertTrue(fileError.getMessage().contains("AC-FILE"));
+        assertTrue(write.getMessage().contains("AC-PUT"));
+        assertTrue(privacy.getMessage().contains("AC-ACL"));
+    }
+
     @Test public void readsOnlyPrivateFolderAndWritesOneConditionalPublicRequest() throws Exception {
         Script script = new Script().ok(root()).ok(file(OPEN, TAG)).redirect(CDN).ok(OPEN)
                 .ok(file(ASK, ASK_TAG)).response(304, "").ok(file(ASK, ASK_TAG)).ok(file(OK, OK_TAG)).ok(OK);
@@ -124,10 +263,16 @@ public final class AccountMailboxTest {
     }
 
     @Test public void missingOrUntrustedFolderOrFileDoesNotTriggerUpload() throws Exception {
-        for (String facet : new String[]{"shared", "deleted", "remoteItem"}) {
+        for (String facet : new String[]{"deleted", "remoteItem"}) {
             new Script().ok(root().put(facet, new JSONObject())).denied();
             new Script().ok(root()).ok(file(OPEN, TAG).put(facet, new JSONObject())).denied();
         }
+        Script folder = new Script().ok(root().put("shared", new JSONObject())).response(403, TOKEN);
+        folder.denied();
+        assertEquals("/v1.0/me/drive/items/" + DIR + "/permissions", folder.sent.get(1).url().encodedPath());
+        Script item = new Script().ok(root()).ok(file(OPEN, TAG).put("shared", new JSONObject())).response(403, TOKEN);
+        item.denied();
+        assertEquals("/v1.0/me/drive/items/" + FILE + "/permissions", item.sent.get(2).url().encodedPath());
         for (JSONObject invalid : new JSONObject[]{
                 file(OPEN, TAG).put("name", "pvs1-87654321.pvaccess"),
                 file(OPEN, TAG).put("parentReference", new JSONObject().put("id", "elsewhere")),

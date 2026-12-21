@@ -467,6 +467,7 @@ class SyncService:
                     raise UserSyncError("请先将本机加入同步设备。")
                 folder = self._store._folder
                 box = Mailbox(self._login.token, self.did, folder)
+                box.app_id = self._data["location"]
                 box.verify_root()
                 text, tag = box.read()
                 if tag:
@@ -486,6 +487,7 @@ class SyncService:
         try:
             _, login = self._open(old)
             box = Mailbox(login.token, self.did, old["access_folder"])
+            box.app_id = old["location"]
             box.file_id = old["access_file"]
             box.verify_root()
             text, tag = box.read()

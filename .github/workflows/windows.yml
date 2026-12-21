@@ -382,6 +382,19 @@ jobs:
           [使用步骤与隐私说明](https://github.com/youyudehai/PureViewRemote/blob/v2.3/pureview-remote/ONEDRIVE.md#同账号免输码)
           NOTES
           fi
+          if [[ "$TAG" == "v2.3.1" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 安卓设备首页和同账号免输码修复
+
+          - 打开安卓端直接显示同步电脑和本机已配对电脑。点卡片连接，点「⋯」手动验证。首页跟随系统浅深色，使用本地插画，不上传桌面截图。设备列表不代表实时在线。
+          - 兼容 OneDrive 成功写入后只返回部分文件信息的情况。回读原文件核实，保留电脑的快速回复。发现共享标记时检查有效权限。无法核实或存在外部共享时仍会停止连接，提示中附带排查代码。
+          - 请先从系统托盘退出旧版并替换 Windows EXE，手机覆盖安装 APK。两端在应用内登录同一个微软个人账号并选择应用专属目录。被控电脑开启「我的设备 → 开启同账号免输码」，手机在首页点对应设备。请保护微软账号并启用两步验证。
+          - 已使用模拟 OneDrive 验证授权、连接和撤销，尚未使用真实微软账号跨网联测。Windows EXE 未签名，请核对校验值。
+
+          [使用步骤与错误码](https://github.com/youyudehai/PureViewRemote/blob/v2.3.1/pureview-remote/ONEDRIVE.md#同账号免输码)
+          NOTES
+          fi
           gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
             --draft --title "PureViewRemote $TAG" --notes-file notes.md
           all=$(releases)

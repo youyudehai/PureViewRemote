@@ -19,6 +19,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +43,9 @@ final class AccountPanel {
     private boolean busy, disposed, checkingRedirect;
     private String nextRedirect;
     private Connection connection;
+    private List<DeviceList.Device> catalog = Collections.emptyList();
+    private String catalogVersion = "";
+    private boolean fileCatalog, appCatalog, loading;
 
     AccountPanel(MainActivity ui) {
         this.ui = ui;
@@ -57,17 +61,67 @@ final class AccountPanel {
         body = ui.stack(true);
         body.setPadding(ui.dp(21), 0, ui.dp(21), ui.dp(18));
         scroll.addView(body);
-        panel = new AlertDialog.Builder(ui).setTitle("我的设备").setView(scroll)
+        panel = new AlertDialog.Builder(ui).setTitle("账号设置").setView(scroll)
                 .setNegativeButton("关闭", null).create();
         ui.present(panel);
     }
 
     void show() {
+        if (disposed || connection != null) return;
         ensurePanel();
         if (busy) progress();
         else if (login.waiting()) waiting("");
-        else if (login.enabled() || local.enabled()) refresh();
-        else render(null, "");
+        else render("");
+    }
+
+    boolean linked() { return login.enabled() || local.enabled(); }
+    boolean loading() { return loading; }
+    boolean waitingForLogin() { return login.waiting(); }
+
+    String source() {
+        if (login.waiting()) return "等待登录";
+        if (login.enabled()) return "微软账号";
+        return local.enabled() ? "已选文件" : "";
+    }
+
+    private boolean validCatalog() {
+        if (fileCatalog) return !login.enabled() && local.enabled();
+        return !catalogVersion.isEmpty() && login.enabled() && appCatalog == login.appFolder()
+                && catalogVersion.equals(login.sessionVersion());
+    }
+
+    List<HomeDevice> rows(RecentPairings recent) {
+        boolean valid = !login.waiting() && validCatalog();
+        return HomeDevice.rows(valid ? catalog : Collections.emptyList(), recent,
+                valid && !fileCatalog && current(catalogVersion));
+    }
+
+    private void clearCatalog() {
+        catalog = Collections.emptyList();
+        catalogVersion = "";
+        fileCatalog = appCatalog = false;
+        ui.updateDevices();
+    }
+
+    /** First paint is always the device list. No dialogs for a passive refresh. */
+    void start() {
+        if (login.waiting()) waiting("");
+        else if (linked()) refresh();
+    }
+
+    void resumed() {
+        if (disposed || busy || login.waiting()) return;
+        if ((fileCatalog || !catalogVersion.isEmpty()) && !validCatalog()) {
+            clearCatalog();
+            if (linked()) refresh();
+        }
+    }
+
+    void stopped() {
+        if (connection != null) {
+            connection.cancel();
+            if (open()) panel.dismiss();
+        }
     }
 
     /** Only the bundled app-folder profile can skip the settings screen. A custom ID,
@@ -108,13 +162,6 @@ final class AccountPanel {
         }, "无法安全保存登录请求，请确认手机安全存储可用后重试。");
     }
 
-    void restorePending() {
-        if (login.waiting() && !disposed && !busy) {
-            ensurePanel();
-            waiting("");
-        }
-    }
-
     private void waiting(String note) {
         busy = false;
         if (disposed) return;
@@ -122,6 +169,7 @@ final class AccountPanel {
         long remaining = login.remaining();
         if (remaining <= 0) { checkExpiry(); return; }
         main.postDelayed(timeout, remaining);
+        ui.updateDevices();
         if (!open()) return;
         panel.setTitle("等待微软登录");
         body.removeAllViews();
@@ -142,7 +190,7 @@ final class AccountPanel {
         main.removeCallbacks(timeout);
         progress("正在结束本次登录…");
         background(() -> { login.cancelPending(); return true; },
-                done -> render(null, message), "无法清除本次登录请求，请稍后重试。");
+                done -> render(message), "无法清除本次登录请求，请稍后重试。");
     }
 
     boolean redirect(String url) {
@@ -169,21 +217,21 @@ final class AccountPanel {
             }
             if (exchange.response == null) {
                 if (login.waiting()) waiting(exchange.message);
-                else render(null, exchange.message);
+                else render(exchange.message);
                 return;
             }
             progress("正在完成微软授权…");
             try {
                 login.complete(exchange, (session, error) -> {
                     if (disposed) return;
-                    if (session == null) render(null, error);
+                    if (session == null) render(error);
                     else {
                         progress();
                         readOnline(session, true);
                     }
                 });
             } catch (RuntimeException badResponse) {
-                render(null, "已收到登录回调，无法完成验证，请重新登录。");
+                render("已收到登录回调，无法完成验证，请重新登录。");
             }
         }, "无法核对本次登录信息，请重新登录。");
         return true;
@@ -203,68 +251,53 @@ final class AccountPanel {
         ui.add(body, ui.button(label, SURFACE, WHITE, task), 10);
     }
 
-    private void render(List<DeviceList.Device> devices, String message) {
-        render(devices, message, "");
-    }
-
     // Only a successful Graph read of this exact app-folder session supplies a version.
     private boolean current(String version) {
         return !version.isEmpty() && login.enabled() && login.appFolder() && !login.waiting()
                 && version.equals(login.sessionVersion());
     }
 
-    private void render(List<DeviceList.Device> devices, String message, String version) {
+    private void loaded(List<DeviceList.Device> devices, String version, boolean closeSettings) {
+        if (disposed) return;
+        catalog = devices;
+        catalogVersion = version;
+        fileCatalog = version.isEmpty();
+        appCatalog = !fileCatalog && login.appFolder();
+        if (closeSettings && open()) panel.dismiss();
+        render("");
+    }
+
+    private void render(String message) {
+        if (disposed) return;
         checkingRedirect = false;
         nextRedirect = null;
-        busy = false;
-        if (!open()) return;
-        panel.setTitle("我的设备");
-        body.removeAllViews();
-        boolean online = login.enabled(), files = local.enabled();
-        if (online || files) {
-            String source = online ? "微软账号 · " + (login.appFolder() ? "应用专属目录" : "Windows 同步目录")
-                    : "已选文件 · 免注册";
-            paragraph(source, MINT);
-        }
-        if (!message.isEmpty()) paragraph(message, WARN);
-        if (devices != null) {
-            if (devices.isEmpty()) paragraph("列表为空。请在电脑端启用账号同步并核对目录。", FADED);
-            else {
-                boolean account = current(version);
-                paragraph(account ? "请先在电脑端「我的设备」开启同账号免输码。手动连接可使用授权码或连接密码。"
-                        : "列表不代表设备在线。选择电脑后仍需验证远控权限。", FADED);
-                for (DeviceList.Device device : devices) {
-                    Destination choice = destination(device.id, ui.known(device.id), device.pairing);
-                    if (account && choice != Destination.CONFLICT) {
-                        paragraph(device.label + "   ·   " + device.id, WHITE);
-                        LinearLayout row = ui.stack(false);
-                        ui.share(row, ui.button("同账号连接", PRIMARY, WHITE,
-                                () -> connect(device, version)));
-                        ui.share(row, ui.button("手动连接", SURFACE, WHITE, () -> select(device)));
-                        ui.add(body, row, 6);
-                    } else {
-                        action(device.label + "\n" + device.id + "   ·   " + choice.label, () -> select(device));
-                    }
-                }
-            }
-        }
-        if (online || files) {
-            LinearLayout commands = ui.stack(false);
-            ui.share(commands, ui.button("刷新", PRIMARY, WHITE, this::refresh));
-            ui.share(commands, ui.button(online ? "退出登录" : "取消关联", SURFACE, WARN, this::remove));
-            ui.add(body, commands, 14);
-            if (!online) {
-                action("重新选择文件", this::pick);
-                paragraph("刷新会重读所选文件。新增电脑后，请重新选择全部列表和配对文件。", FADED);
-                signInOptions();
-            } else {
-                action("切换账号或高级登录设置", this::configure);
-                paragraph("退出只会清除本应用的登录信息，浏览器中的微软账号仍可保持登录。", FADED);
-            }
+        busy = loading = false;
+        ui.updateDevices();
+        if (!open()) {
+            ui.directoryMessage(message);
             return;
         }
-        signInOptions();
-        fileOption();
+        panel.setTitle("账号设置");
+        body.removeAllViews();
+        boolean online = login.enabled(), files = local.enabled();
+        if (!message.isEmpty()) paragraph(message, WARN);
+        if (online) {
+            paragraph("微软账号 · " + (login.appFolder() ? "应用专属目录" : "Windows 同步目录"), MINT);
+            if (login.appFolder()) paragraph("在电脑端「我的设备」开启同账号免输码后，点击设备即可连接。也可在设备的更多菜单中选择手动连接。", FADED);
+            action("切换账号或高级登录设置", this::configure);
+            action("退出登录", this::remove);
+        } else {
+            signInOptions();
+            if (files) {
+                paragraph("已关联 OneDrive 文件。新增电脑后请重新选择全部设备文件。", FADED);
+                action("重新选择文件", this::pick);
+                action("取消关联", this::remove);
+            } else fileOption();
+        }
+        action("内置组网与开源许可", () -> {
+            panel.dismiss();
+            ui.license();
+        });
     }
 
     private void fileOption() {
@@ -284,30 +317,44 @@ final class AccountPanel {
         return id != null && id.matches("[0-9]{8}") ? Destination.CODE : Destination.PAIR;
     }
 
-    private void select(DeviceList.Device device) {
-        Pairing known = ui.known(device.id), cloud = device.pairing;
-        switch (destination(device.id, known, cloud)) {
-            case CONFLICT -> render(null, "证书指纹已变更，已停止使用云端配对信息。请在电脑旁核实后重新扫码。");
-            case PAIR -> render(null, "在对应电脑上打开「我的设备 → 同步手机配对」。等 OneDrive 上传完成后，刷新列表或重新选择文件。也可直接扫码。");
-            case CODE -> {
-                panel.dismiss();
-                ui.fromDeviceId(device.id);
-            }
-            case PAIRED -> {
-                panel.dismiss();
-                ui.fromDirectory(cloud == null ? known : cloud);
-            }
-        }
-    }
-
-    private void connect(DeviceList.Device device, String version) {
-        if (busy || !open()) return;
-        if (!current(version)) {
-            render(null, "登录状态已更改，请刷新设备列表。");
+    void choose(HomeDevice row, boolean manual) {
+        if (disposed || open()) return;
+        if (busy && (!loading || row.synced != null)) {
+            ui.directoryMessage("正在同步设备，请稍后再连接。");
             return;
         }
-        connection = new Connection(device, version);
-        connection.start();
+        if (login.waiting()) { show(); return; }
+        DeviceList.Device device = row.synced;
+        if (device == null) {
+            Pairing local = ui.known(row.id);
+            if (local != null) ui.fromDirectory(local);
+            return;
+        }
+        if (!validCatalog() || !catalog.contains(device)) {
+            clearCatalog();
+            ui.directoryMessage("登录状态已更改，请刷新设备列表。");
+            return;
+        }
+        Pairing known = ui.known(device.id), cloud = device.pairing;
+        Destination route = destination(device.id, known, cloud);
+        if (route == Destination.CONFLICT) {
+            ui.directoryMessage("电脑证书指纹已变更。请先在电脑旁核对身份，再移除旧配对并重新扫码。");
+        } else if (!manual && row.account) {
+            if (!current(catalogVersion)) {
+                clearCatalog();
+                ui.directoryMessage("登录状态已更改，请刷新设备列表。");
+                return;
+            }
+            ensurePanel();
+            connection = new Connection(device, catalogVersion);
+            connection.start();
+        } else if (route == Destination.PAIRED) {
+            ui.fromDirectory(cloud == null ? known : cloud);
+        } else if (route == Destination.CODE) {
+            ui.fromDeviceId(device.id);
+        } else {
+            ui.directoryMessage("请在电脑端「我的设备」同步手机配对后刷新，或选择手动连接并扫码。");
+        }
     }
 
     /** A request belongs to a single visible panel and a single encrypted login.
@@ -359,9 +406,16 @@ final class AccountPanel {
         private void request(MicrosoftLogin.Session session, String token) {
             try {
                 if (!active()) { main.post(() -> finish(null, SIGN_IN)); return; }
+                String previous = version;
                 login.save(session); // AppAuth may have rotated the refresh token.
                 version = login.sessionVersion();
-                AccountMailbox box = new AccountMailbox(token, device.id);
+                main.post(() -> {
+                    if (!disposed && previous.equals(catalogVersion) && current(version)) {
+                        catalogVersion = version;
+                        ui.updateDevices();
+                    }
+                });
+                AccountMailbox box = new AccountMailbox(token, device.id, session.id);
                 AccountAccess.Grant grant = AccountAccess.request(box, device.id, known, device.pairing, this::active);
                 main.post(() -> finish(grant, ""));
             } catch (AccountAccess.Failure safe) {
@@ -375,12 +429,12 @@ final class AccountPanel {
             if (cancelled) return;
             cancel();
             if (!open() || owner != body || ui.isFinishing() || ui.isDestroyed()) return;
-            if (!current(version)) render(null, SIGN_IN);
-            else if (grant == null) render(null, message);
-            else {
-                panel.dismiss();
-                ui.fromAccount(grant.pc, grant.seed, grant.meshSecret);
-            }
+            panel.dismiss();
+            if (!current(version)) {
+                clearCatalog();
+                ui.directoryMessage(SIGN_IN);
+            } else if (grant == null) ui.directoryMessage(message);
+            else ui.fromAccount(grant.pc, grant.seed, grant.meshSecret);
         }
 
         void cancel() {
@@ -400,7 +454,7 @@ final class AccountPanel {
 
     private void pick() {
         try { ui.startActivityForResult(LocalDirectory.picker(), PICK); }
-        catch (RuntimeException invalid) { render(null, "无法打开系统文件选择器。"); }
+        catch (RuntimeException invalid) { render("无法打开系统文件选择器。"); }
     }
 
     private void configure() {
@@ -467,7 +521,7 @@ final class AccountPanel {
             if (!online) fileOption();
             registration();
         }
-        action("返回我的设备", this::show);
+        action("返回账号设置", this::show);
     }
 
     private void registration() {
@@ -513,7 +567,7 @@ final class AccountPanel {
     private void progress(String message) {
         busy = true;
         if (!open()) return;
-        panel.setTitle("我的设备");
+        panel.setTitle(connection == null ? "账号设置" : "同账号连接");
         body.removeAllViews();
         paragraph(message, BLUE);
     }
@@ -525,7 +579,7 @@ final class AccountPanel {
                 T result = job.call();
                 ui.runOnUiThread(() -> { if (!disposed) done.accept(result); });
             } catch (Exception error) {
-                ui.runOnUiThread(() -> render(null, failure));
+                ui.runOnUiThread(() -> render(failure));
             }
         });
     }
@@ -547,42 +601,60 @@ final class AccountPanel {
     }
 
     private void removeSource(boolean online, boolean keepConfiguration) {
-        progress();
+        clearCatalog();
+        progress("正在清除本机登录信息…");
         background(() -> {
             if (online) login.clear(keepConfiguration);
             else local.clear();
             return true;
-        }, ok -> render(null, ""), "无法清除登录信息，请重试。");
+        }, ok -> {
+            if (open()) panel.dismiss();
+            render("");
+            if (linked()) refresh();
+        }, "无法清除登录信息，请重试。");
     }
 
-    private void refresh() {
+    void refresh() {
+        if (disposed || busy || !linked()) return;
+        if (login.waiting()) { show(); return; }
         progress();
-        if (login.enabled()) background(login::load, session -> readOnline(session, false), "登录已失效，请重新登录。");
-        else background(local::refresh, list -> render(list, ""), "无法读取列表。请检查文件权限或重新选择全部设备文件。");
+        loading = true;
+        ui.directoryMessage("");
+        ui.updateDevices();
+        if (login.enabled()) {
+            String version = login.sessionVersion();
+            background(login::load, session -> {
+                if (!version.equals(login.sessionVersion())) render("登录状态已更改，请刷新设备列表。");
+                else readOnline(session, false);
+            }, "登录已失效，请重新登录。");
+        } else {
+            background(local::refresh, list -> loaded(list, "", false),
+                    "无法读取列表。请检查文件权限或重新选择全部设备文件。");
+        }
     }
 
     boolean result(int request, int code, Intent data) {
         if (request != PICK) return false;
         ensurePanel();
         if (code != Activity.RESULT_OK || data == null) {
-            render(null, "已取消选择文件。");
+            render("已取消选择文件。");
             return true;
         }
         progress();
-        background(() -> local.attach(data), list -> render(list, ""),
+        background(() -> local.attach(data), list -> loaded(list, "", true),
                 "请选择完整的 .pvlist 和 .pvlink 文件。如果云盘不支持长期读取，请先下载到手机后再选择。");
         return true;
     }
 
     private void readOnline(MicrosoftLogin.Session session, boolean signingIn) {
         if (disposed) return;
-        if (session == null) { render(null, "微软登录未完成，请检查网络和授权，或核对高级登录设置。"); return; }
+        if (session == null) { render("微软登录未完成，请检查网络和授权，或核对高级登录设置。"); return; }
         String beforeAccess = login.sessionVersion();
-        Runnable changed = () -> render(null, "登录状态已更改，请刷新设备列表。");
+        Runnable changed = () -> render("登录状态已更改，请刷新设备列表。");
         try {
             login.access(session, token -> {
                 if (disposed) return;
-                if (token == null) { render(null, "登录已失效，请重新登录。"); return; }
+                if (token == null) { render("登录已失效，请重新登录。"); return; }
                 background(() -> {
                     // Refresh-token rotation belongs to the current account. A replacement
                     // account must also prove it can read the selected directory first.
@@ -594,18 +666,18 @@ final class AccountPanel {
                         list = DeviceList.merge(GraphDirectory.read(token, session.appFolder));
                     } catch (IOException safe) {
                         String reason = safe.getMessage();
-                        return (Runnable) () -> render(null, reason == null ? "无法读取设备目录。" : reason);
+                        return (Runnable) () -> render(reason == null ? "无法读取设备目录。" : reason);
                     }
                     if (!beforeRead.equals(login.sessionVersion())) return changed;
                     if (signingIn) login.save(session);
                     String version = signingIn ? login.sessionVersion() : beforeRead;
                     return (Runnable) () -> {
                         if (!version.equals(login.sessionVersion())) changed.run();
-                        else render(list, "", session.appFolder ? version : "");
+                        else loaded(list, version, signingIn);
                     };
                 }, Runnable::run, "无法安全保存登录状态，请检查手机的安全存储。");
             });
-        } catch (RuntimeException error) { render(null, "无法读取登录状态，请重新登录。"); }
+        } catch (RuntimeException error) { render("无法读取登录状态，请重新登录。"); }
     }
 
     void close() {
