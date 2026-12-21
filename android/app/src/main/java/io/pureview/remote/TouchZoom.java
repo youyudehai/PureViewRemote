@@ -6,11 +6,13 @@ package io.pureview.remote;
  * transform. Track fingers in stage pixels so moving the View never feeds back into a pan.
  */
 final class TouchZoom {
+    static final int FILL = 0, FIT = 1, STRETCH = 2, AUTO = 3;
+    private static final double MAX_AUTO_CROP = 1.4;
     private static final float MAX_SCALE = 5f;
     private static final float MIN_SPAN = 16f;
 
     private int width, height, stageWidth, stageHeight;
-    private float scale = 1f, tx, ty;
+    private float base = 1f, scale = 1f, tx, ty;
     private int fingers;
     private float lastX, lastY, lastSpan;
 
@@ -18,9 +20,27 @@ final class TouchZoom {
     float translationX() { return tx; }
     float translationY() { return ty; }
 
+    // Keep the TextureView itself no larger than the stage. Its uniform view
+    // transform crops the fitted image, even on an unusually wide desktop.
+    static final class Layout {
+        final int width, height;
+        final float base;
+
+        Layout(int videoWidth, int videoHeight, int stageWidth, int stageHeight, int mode) {
+            if (videoWidth < 1 || videoHeight < 1 || stageWidth < 1 || stageHeight < 1
+                    || mode < FILL || mode > AUTO) throw new IllegalArgumentException();
+            double sx = (double) stageWidth / videoWidth, sy = (double) stageHeight / videoHeight;
+            double fit = Math.min(sx, sy);
+            width = mode == STRETCH ? stageWidth : Math.max(1, (int) Math.round(videoWidth * fit));
+            height = mode == STRETCH ? stageHeight : Math.max(1, (int) Math.round(videoHeight * fit));
+            boolean cover = mode == FILL || (mode == AUTO && Math.max(sx, sy) <= MAX_AUTO_CROP * fit);
+            base = cover ? Math.max((float) stageWidth / width, (float) stageHeight / height) : 1f;
+        }
+    }
+
     void reset() {
         cancel();
-        scale = 1f;
+        scale = base;
         tx = ty = 0f;
     }
 
@@ -30,18 +50,50 @@ final class TouchZoom {
 
     /** Keep the same part of the desktop centred when the phone rotates. */
     boolean resize(int w, int h, int stageW, int stageH) {
-        if (w == width && h == height && stageW == stageWidth && stageH == stageHeight) return false;
+        return resize(w, h, stageW, stageH, 1f);
+    }
+
+    boolean resize(int w, int h, int stageW, int stageH, float newBase) {
+        if (w == width && h == height && stageW == stageWidth && stageH == stageHeight
+                && base == newBase) return false;
         cancel();
+        float next = newBase * (scale / base);
         if (width > 0 && height > 0) {
-            tx *= w / (float) width;
-            ty *= h / (float) height;
+            tx *= (w * next) / (width * scale);
+            ty *= (h * next) / (height * scale);
         }
+        base = newBase;
+        scale = next;
         width = w;
         height = h;
         stageWidth = stageW;
         stageHeight = stageH;
         clamp();
         return true;
+    }
+
+    // Match FrameLayout's integer centring and View's default centre pivot.
+    float cursorX(float x) {
+        return (stageWidth - width) / 2 + width / 2f + (x * (width - 1) - width / 2f) * scale + tx;
+    }
+
+    float cursorY(float y) {
+        return (stageHeight - height) / 2 + height / 2f + (y * (height - 1) - height / 2f) * scale + ty;
+    }
+
+    /** Scroll just enough to follow a moving pointer without fighting manual panning. */
+    boolean follow(float x, float y, float margin) {
+        if (fingers != 0 || width < 1 || height < 1 || !Float.isFinite(x) || !Float.isFinite(y)) return false;
+        float oldX = tx, oldY = ty;
+        tx += correction(cursorX(x), stageWidth, margin);
+        ty += correction(cursorY(y), stageHeight, margin);
+        clamp();
+        return oldX != tx || oldY != ty;
+    }
+
+    private static float correction(float p, int size, float margin) {
+        float edge = Math.min(size * 0.15f, margin);
+        return Math.max(edge, Math.min(size - 1f - edge, p)) - p;
     }
 
     private void clamp() {
@@ -90,7 +142,7 @@ final class TouchZoom {
         if (moving) {
             float next = scale;
             if (lastSpan >= MIN_SPAN && span >= MIN_SPAN) {
-                next = Math.max(1f, Math.min(MAX_SCALE, scale * span / lastSpan));
+                next = Math.max(base, Math.min(base * MAX_SCALE, scale * span / lastSpan));
             }
             // Keep the desktop pixel under the previous midpoint at the new midpoint.
             tx = x - (lastX - tx) * (next / scale);

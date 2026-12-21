@@ -26,6 +26,94 @@ public final class TouchZoomTest {
         check(2, 200, 100);
     }
 
+    private TouchZoom.Layout layout(int width, int height, int mode) {
+        TouchZoom.Layout fit = new TouchZoom.Layout(3840, 2160, width, height, mode);
+        zoom.resize(fit.width, fit.height, width, height, fit.base);
+        return fit;
+    }
+
+    @Test public void phoneLandscapeCoversTheStageWithoutStretchingAndCanShowTheWholeDesktop() {
+        TouchZoom.Layout wide = layout(2400, 1080, TouchZoom.AUTO);
+        assertEquals(1920, wide.width);
+        assertEquals(1080, wide.height);
+        check(1.25f, 0, 0);
+        assertEquals(2400, wide.width * zoom.scale(), EPS);
+        assertEquals(1350, wide.height * zoom.scale(), EPS);
+        layout(2400, 1080, TouchZoom.FIT);
+        check(1, 0, 0);
+        assertEquals(240, zoom.cursorX(0), EPS);
+        assertEquals(0, zoom.cursorY(0), EPS);
+        TouchZoom.Layout stretch = layout(2400, 1080, TouchZoom.STRETCH);
+        assertEquals(2400, stretch.width);
+        assertEquals(1080, stretch.height);
+        check(1, 0, 0);
+    }
+
+    @Test public void automaticProtectsPortraitAndWideKeyboardLayoutsButForcedFillCanStillCrop() {
+        TouchZoom.Layout portrait = layout(1080, 2400, TouchZoom.AUTO);
+        assertEquals(1080, portrait.width);
+        assertEquals(608, portrait.height);
+        check(1, 0, 0);
+        layout(1080, 2400, TouchZoom.FILL);
+        assertEquals(2400, portrait.height * zoom.scale(), EPS);
+        layout(2400, 1080, TouchZoom.AUTO);
+        check(1.25f, 0, 0);
+        layout(2400, 600, TouchZoom.AUTO);
+        check(1, 0, 0);
+        layout(2400, 1080, TouchZoom.AUTO);
+        check(1.25f, 0, 0);
+        assertThrows(IllegalArgumentException.class, () -> layout(0, 0, TouchZoom.AUTO));
+    }
+
+    @Test public void followReachesEveryCornerWithoutMovingTheCursorDuringManualPan() {
+        for (int[] stage : new int[][]{{2400, 1080}, {1080, 2400}, {1920, 1080}, {2221, 1079}}) {
+            layout(stage[0], stage[1], TouchZoom.FILL);
+            zoom.reset();
+            zoom.begin(10, 10);
+            assertFalse(zoom.follow(0, 0, 40));
+            zoom.cancel();
+            for (float x : new float[]{0, 1}) for (float y : new float[]{0, 1}) {
+                zoom.follow(x, y, 40);
+                float px = zoom.cursorX(x), py = zoom.cursorY(y);
+                assertTrue(px >= -.51f && px < stage[0]);
+                assertTrue(py >= -.51f && py < stage[1]);
+                assertFalse(zoom.follow(x, y, 40));
+            }
+        }
+    }
+
+    @Test public void manualPanAndPinchPreserveInverseTouchMappingAtFillScale() {
+        TouchZoom.Layout box = layout(2400, 1080, TouchZoom.FILL);
+        zoom.begin(960, 540);
+        zoom.pan(960, 1040);
+        check(1.25f, 0, 135);
+        zoom.pan(960, -110);
+        check(1.25f, 0, -135);
+        zoom.reset();
+        zoom.begin(900, 540);
+        zoom.addFinger(900, 540, 1020, 540);
+        zoom.pinch(840, 540, 1080, 540);
+        check(2.5f, 0, 0);
+        zoom.cancel();
+        float nx = .39f, ny = .72f;
+        zoom.follow(nx, ny, 48);
+        // Android passes the inverse transform at the cursor tip to the video.
+        float localX = box.width / 2f + (zoom.cursorX(nx) - 1200 - zoom.translationX()) / zoom.scale();
+        float localY = box.height / 2f + (zoom.cursorY(ny) - 540 - zoom.translationY()) / zoom.scale();
+        assertEquals(nx * (box.width - 1), localX, EPS);
+        assertEquals(ny * (box.height - 1), localY, EPS);
+        CursorState feedback = new CursorState();
+        feedback.local(InputPackets.absolute(localX, localY, box.width, box.height), 3840, 2160);
+        assertEquals(nx, feedback.x(), .00001f);
+        assertEquals(ny, feedback.y(), .00001f);
+        layout(2400, 600, TouchZoom.AUTO);
+        assertEquals(2f, zoom.scale(), EPS);
+        layout(2400, 1080, TouchZoom.AUTO);
+        assertEquals(2.5f, zoom.scale(), EPS);
+        zoom.reset();
+        check(1.25f, 0, 0);
+    }
+
     @Test public void pinchPreservesOffCentreFocusAndDoesNotDriftOnRepeatedMove() {
         magnify();
         // Android inverts scale and pan for the next event. Stationary fingers

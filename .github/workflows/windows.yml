@@ -79,7 +79,7 @@ jobs:
       - name: Test HDR conversion on Windows WARP using synthetic scRGB
         run: python build_hdr.py
       - name: Offline regression tests
-        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge tests.test_account_controller tests.test_account_grant tests.test_account_mailbox tests.test_account_access tests.test_account_host
+        run: python -X faulthandler -m unittest -v tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor tests.test_exe_metadata tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_home_devices tests.test_mobile_pairing tests.test_stream_size tests.test_mobile_cloud tests.test_decode_worker tests.test_viewer_stats tests.test_native_encode tests.test_bitrate_switch tests.test_mesh_runtime tests.test_startup_access tests.test_mobile_video tests.test_mobile_bridge tests.test_account_controller tests.test_account_grant tests.test_account_mailbox tests.test_account_access tests.test_account_host tests.test_device_presence tests.test_account_profile
       - name: Build single-file GUI
         run: python build_exe.py
       - name: Check the embedded files
@@ -430,6 +430,24 @@ jobs:
           - Windows EXE 未签名，请核对下方校验值。已做模拟 OneDrive 双机连接和 Android 15 离线测试，未使用真实微软账号跨网联测。
 
           [安卓界面与操作](https://github.com/youyudehai/PureViewRemote/blob/v2.4/android/README.md) · [同账号连接与权限说明](https://github.com/youyudehai/PureViewRemote/blob/v2.4/pureview-remote/ONEDRIVE.md#同账号连接)
+          NOTES
+          fi
+          if [[ "$TAG" == "v2.5" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 安卓全屏远控
+
+          - 远控页只保留可拖动的侧边按钮。点开即可选显示方式、操作鼠标、调画质、查看统计或断开。横竖屏分别记忆。默认「智能」优先等比铺满，边缘内容被裁切时可选「完整画面」或用「缩放」平移。
+          - 新版 Windows 通过已验证的通道回传鼠标位置。请同时升级两端。安卓默认允许截图和录屏，请留意桌面、二维码及私人信息。系统和外部浏览器仍可另行限制。
+
+          ### Windows 设备侧栏和两端在线状态
+
+          - 左上角可编辑头像和昵称，资料只保存在当前 Windows 用户的本机目录。左侧切换同步设备和最近连接，单击填入、双击连接。
+          - 账号同步的电脑约每分钟向 OneDrive 写入独立状态文件，包含设备码、运行状态和时间信息。约 150 秒无新报告视为离线。无记录或暂时无法读取时显示未知。状态仅供参考，不改变授权。请勿共享设备目录。
+          - 请从 Windows 托盘退出旧程序，替换 EXE 并启动被控服务。手机可覆盖安装。应用内登录同一微软个人账号并使用相同应用专属目录时，其他已登录设备可直接控制本机。请启用两步验证。要停止访问，请暂停被控服务，收至托盘会继续运行。授权码与连接密码均保留。
+          - Windows EXE 未签名，请核对校验值。手机界面与云状态使用模拟环境测试，未使用真实微软账号跨网联测。
+
+          [安卓操作指南](https://github.com/youyudehai/PureViewRemote/blob/v2.5/android/README.md#操作电脑) · [设备在线状态](https://github.com/youyudehai/PureViewRemote/blob/v2.5/pureview-remote/ONEDRIVE.md#设备在线状态)
           NOTES
           fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.

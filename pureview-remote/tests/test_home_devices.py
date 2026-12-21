@@ -58,7 +58,7 @@ class HomeDeviceTests(unittest.TestCase):
                 yield from visit(part)
         return " ".join(visit(self.gui._recent_box))
 
-    def action(self, title="连接"):
+    def action(self, title=""):
         row = self.gui._recent_box.winfo_children()[0]
         return next(w for w in row.winfo_children()
                     if isinstance(w, self.module.Action) and w._text == title)
@@ -118,11 +118,11 @@ class HomeDeviceTests(unittest.TestCase):
         self.assertEqual(g.var_method.get(), "account")
         self.assertEqual(g.var_target_pin.get(), "")
         with patch.object(self.center, "_connect") as connect:
-            self.action("同账号").invoke()
+            self.action().invoke()
             connect.assert_called_once_with(FIRST)
         self.center.state = Snapshot("shared", "other", {FIRST: "工作站"})
-        self.action("同账号").invoke()
-        self.action("授权码").invoke()
+        self.action().invoke()
+        row.event_generate("<Button-1>", x=4, y=4)
         self.assertEqual(g.var_method.get(), "account")
         g.config.recall_device.assert_not_called()
         g._on_connect_click.assert_not_called()
@@ -144,11 +144,53 @@ class HomeDeviceTests(unittest.TestCase):
             g.var_target_id.set("")
         g._on_connect_click.assert_not_called()
 
+    def test_status_updates_only_change_labels_and_preserve_selection_and_entry(self):
+        g = self.gui
+        self.snapshot({FIRST: "卧室", SECOND: "书房"}, mode="account_graph")
+        row = g._device_rows[0]
+        self.assertEqual(row.status["text"], "○ 未知")
+        row.event_generate("<Button-1>", x=4, y=4)
+        self.assertTrue(row.selected)
+        g._methods["password"].invoke()
+        g.var_target_pin.set("typed")
+        arrow = row.connect
+        with patch.object(self.center, "device_status", return_value="online") as presence:
+            g._refresh_device_status()
+            self.assertIn("在线", row.status["text"])
+            presence.return_value = "offline"
+            g._refresh_device_status()
+            self.assertIn("离线", row.status["text"])
+            presence.return_value = "stale"
+            g._refresh_device_status()
+            self.assertIn("未知", row.status["text"])
+        self.assertIs(g._device_rows[0].connect, arrow)
+        self.assertTrue(row.selected)
+        self.assertEqual(g.var_target_pin.get(), "typed")
+        g.var_target_id.set("")
+        self.assertFalse(row.selected)
+        g.config.recall_device.assert_not_called()
+
+    def test_sidebar_stays_left_and_controls_remain_mapped_when_resized(self):
+        g = self.gui
+        self.snapshot({LOCAL: "本机", FIRST: "长名称" * 8}, mode="account_graph")
+        for w, h in ((1090, 710), (880, 590), (764, 564)):
+            g.root.geometry(f"{w}x{h}")
+            g.root.update()
+            self.assertLess(g.profile.winfo_rootx(), g._client_panel.winfo_rootx())
+            self.assertLess(g.profile.winfo_rooty(), g._recent_box.winfo_rooty())
+            self.assertTrue(g._device_rows[0].connect.winfo_ismapped())
+            self.assertTrue(g.btn_connect.winfo_ismapped())
+            self.assertTrue(g.btn_host_toggle.winfo_ismapped())
+            for action in (*g._methods.values(), *g._home_tabs.values()):
+                self.assertTrue(action.winfo_ismapped())
+                self.assertGreaterEqual(action.winfo_width(), action.winfo_reqwidth())
+
     def test_late_refresh_respects_selection_and_keeps_pages_independent(self):
         g = self.gui
-        g.config.recent_devices = [dict(device_id=did, method="password") for did in (THIRD, SECOND, FIRST)]
+        extra = [f"7543{i:04}" for i in range(g._page_rows - 2)]
+        g.config.recent_devices = [dict(device_id=did, method="password") for did in (THIRD, SECOND, *extra, FIRST)]
         g._home_tabs["recent"].invoke()
-        self.snapshot({SECOND: "B", THIRD: "C", FIRST: "A"}, mode="account_graph")
+        self.snapshot({SECOND: "B", THIRD: "C", FIRST: "A", **{did: "BB" for did in extra}}, mode="account_graph")
         self.assertEqual(g._home_mode, "recent")
         g._next.invoke()
         self.assertIn("1111 2222", self.labels())

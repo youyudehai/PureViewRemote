@@ -86,8 +86,8 @@ final class RemoteSettings {
         LinearLayout display = section(body, "远控显示");
         toggle(display, "保持屏幕常亮", saved.awake, true);
         line(display);
-        toggle(display, "标题栏显示性能数据", saved.stats, false);
-        hint(body, "隐藏后仍可点「详情」查看帧率、延迟和丢帧。");
+        toggle(display, "控制面板显示性能数据", saved.stats, false);
+        hint(body, "隐藏后仍可点「详情」查看帧率、延迟和丢帧。横屏与竖屏会分别记住上次选择的画面显示模式。");
 
         TextView reset = ui.button("恢复默认设置", colors.background, colors.accent, this::reset);
         ui.add(body, reset, 14);
@@ -130,8 +130,11 @@ final class RemoteSettings {
     private void reset() {
         dialog.dismiss();
         ui.present(new AlertDialog.Builder(ui, colors.dialogTheme).setTitle("恢复默认设置？")
-                .setMessage("仅重置本页偏好。账号、设备和配对记录都会保留。")
-                .setPositiveButton("恢复", (d, i) -> replace(SessionPreferences.DEFAULTS))
+                .setMessage("重置本页偏好和横竖屏显示模式。账号、设备和配对记录都会保留。")
+                .setPositiveButton("恢复", (d, i) -> {
+                    SessionPreferences.resetDisplay(ui);
+                    replace(SessionPreferences.DEFAULTS);
+                })
                 .setNegativeButton("取消", (d, i) -> show(ui))
                 .setOnCancelListener(d -> show(ui)).create());
     }

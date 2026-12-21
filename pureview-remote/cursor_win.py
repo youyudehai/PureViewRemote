@@ -250,3 +250,30 @@ class WindowsCursorTracker:
         self._last_key = key
         self._last_payload = payload
         return payload
+
+
+def _monitor_cursor(monitor, x: int, y: int, visible: bool, composite: bool):
+    """Invert WindowsInputController.move_abs, including negative monitor origins."""
+    if monitor is None or monitor.width < 2 or monitor.height < 2:
+        return None
+    nx = (x - monitor.x) / (monitor.width - 1)
+    ny = (y - monitor.y) / (monitor.height - 1)
+    inside = 0 <= nx <= 1 and 0 <= ny <= 1
+    # Do not reveal coordinates on another display. Keep a marker at the edge
+    # when the pointer is off the captured screen or hidden by Windows.
+    return (round(max(0., min(1., nx)), 6), round(max(0., min(1., ny)), 6),
+            bool(composite and visible and inside))
+
+
+def mobile_cursor(monitor, composite: bool):
+    """Read the current pointer without inspecting or transferring cursor bitmaps."""
+    if os.name != "nt" or monitor is None:
+        return None
+    info = _CURSORINFO()
+    info.cbSize = ctypes.sizeof(info)
+    try:
+        if not ctypes.windll.user32.GetCursorInfo(ctypes.byref(info)):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return _monitor_cursor(monitor, info.ptScreenPos.x, info.ptScreenPos.y, info.flags == 1, composite)

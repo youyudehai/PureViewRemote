@@ -24,6 +24,7 @@ from websockets.http11 import Request, Response
 from access_keys import valid_public_key, verify_signature
 from audio import AudioStreamer
 from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, VideoConfig
+from cursor_win import mobile_cursor
 from easytier_mgr import EasyTierManager
 from encoder import VideoEncoderPipeline
 from input_win import WindowsInputController
@@ -674,6 +675,22 @@ class PureViewServer:
         return {"viewer_count": len(self.clients) + self.udp.client_count,
                 "hot_bitrate": self.video.hot_bitrate}
 
+    async def _phone_pointer(self, sess: ClientSession) -> None:
+        """One sender per subscribed, authenticated WSS connection, independent of UDP."""
+        last = None
+        while (not self._stopping and self.clients.get(sess.ws) is sess
+               and not self._account_revoked(sess.grant)):
+            # Don't queue historical positions behind a stalled video socket.
+            transport = sess.ws.transport
+            if transport is not None and transport.get_write_buffer_size() < 65536:
+                pos = mobile_cursor(self.video.active_monitor, self.video.config.draw_mouse)
+                if pos is not None and pos != last:
+                    x, y, embedded = pos
+                    await self._send_json(sess.ws, {"type": "mobile_cursor", "x": x, "y": y,
+                                                    "embedded": embedded})
+                    last = pos
+            await asyncio.sleep(1 / 30)
+
     def _can_offer_mobile(self, sess: ClientSession, auth: dict) -> bool:
         return (auth.get("mobile_video") == 1 and sess.mode == "webcodecs"
                 and self.config.use_tls and self.udp._raw_sock is not None
@@ -1027,6 +1044,9 @@ class PureViewServer:
         mode = "mse" if auth.get("mode") == "mse" else "webcodecs"
         audio_en = bool(auth.get("audio", True))
         sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en, grant=grant)
+        pointer_task = None
+        wants_pointer = (auth.get("mobile_cursor") == 1 and mode == "webcodecs"
+                         and self.config.use_tls and ws.transport.get_extra_info("ssl_object") is not None)
         if self._can_offer_mobile(sess, auth):
             sess.mobile = MobileVideo(_UdpPacer())
         self.clients[ws] = sess
@@ -1047,7 +1067,7 @@ class PureViewServer:
                 sess.mobile_timer = asyncio.get_running_loop().call_later(
                     4, lambda: asyncio.create_task(self._fallback_mobile(sess, path)))
                 await self._send_json(ws, path.offer)
-            await self._ensure_pipelines_started(single_cursor=sess.mobile is not None)
+            await self._ensure_pipelines_started(single_cursor=wants_pointer or sess.mobile is not None)
             if self._account_revoked(grant):
                 return
 
@@ -1055,6 +1075,8 @@ class PureViewServer:
             if self.video.init_info is not None:
                 await self._send_stream(sess, self.video.init_info)
             await self._send_json(ws, {"type": "audio_meta", "audio": self.audio.meta})
+            if wants_pointer:
+                pointer_task = asyncio.create_task(self._phone_pointer(sess), name="mobile-pointer")
 
             async for msg in ws:
                 if self._account_revoked(grant):
@@ -1069,6 +1091,9 @@ class PureViewServer:
             log.debug("Client session ended (%s): %s", ip, exc)
         finally:
             self.clients.pop(ws, None)
+            if pointer_task is not None:
+                pointer_task.cancel()
+                await asyncio.gather(pointer_task, return_exceptions=True)
             self._close_mobile(sess)
             self._sessions_by_id.pop(sess.session_id, None)
             if sess.ctrl_ws is not None:

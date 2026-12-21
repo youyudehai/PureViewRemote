@@ -90,6 +90,22 @@ public final class GraphDirectory {
 
     // Injection point for offline tests. No callers can provide a Graph host or folder path.
     static Map<String, byte[]> read(String token, boolean appFolder, Call.Factory client) throws IOException {
+        return read(token, appFolder, client, new DevicePresence());
+    }
+
+    static Map<String, byte[]> read(String token, boolean appFolder, Call.Factory client, DevicePresence reports)
+            throws IOException {
+        return scan(token, appFolder, client, reports, true);
+    }
+
+    static DevicePresence presence(String token, boolean appFolder, Call.Factory client) throws IOException {
+        DevicePresence reports = new DevicePresence();
+        scan(token, appFolder, client, reports, false);
+        return reports;
+    }
+
+    private static Map<String, byte[]> scan(String token, boolean appFolder, Call.Factory client,
+                                            DevicePresence reports, boolean loadFiles) throws IOException {
         if (token == null || token.length() > 65536 || !token.matches("[!-~]+")) throw new IOException(LOGIN);
         try {
             String path = DRIVE + (appFolder ? "special/approot" : ACCOUNT);
@@ -97,7 +113,7 @@ public final class GraphDirectory {
             if (root.optJSONObject("folder") == null || !root.isNull("remoteItem") || !root.isNull("deleted")) {
                 throw new SyncError(INVALID);
             }
-            Map<String, Entry> files = inventory(client, token, itemId(root));
+            Map<String, Entry> files = inventory(client, token, itemId(root), reports, loadFiles);
             Map<String, byte[]> result = new LinkedHashMap<>();
             for (Map.Entry<String, Entry> file : files.entrySet()) {
                 result.put(file.getKey(), download(client, token, file.getValue()));
@@ -112,10 +128,11 @@ public final class GraphDirectory {
         }
     }
 
-    private static Map<String, Entry> inventory(Call.Factory client, String token, String folder)
+    private static Map<String, Entry> inventory(Call.Factory client, String token, String folder,
+                                                DevicePresence reports, boolean loadFiles)
             throws IOException, JSONException {
         String children = ITEMS + folder + "/children?";
-        String page = children + "$select=id,name,size,file,eTag,cTag,folder,remoteItem,deleted&$top=100";
+        String page = children + "$select=id,name,size,file,eTag,cTag,folder,remoteItem,deleted,lastModifiedDateTime&$top=100";
         Set<String> visited = new HashSet<>(), ids = new HashSet<>();
         Map<String, Entry> records = new LinkedHashMap<>();
         int links = 0, lists = 0;
@@ -131,6 +148,8 @@ public final class GraphDirectory {
                 Object raw = item.opt("name");
                 if (!(raw instanceof String)) throw new SyncError(INVALID);
                 String name = (String) raw;
+                if (name.startsWith("pvonline1-")) reports.observe(name, item);
+                if (!loadFiles) continue;
                 if (!DeviceList.accepts(name)) {
                     String lower = name.toLowerCase(Locale.ROOT);
                     if (lower.startsWith("pva1-") || lower.endsWith(".pvlist")
@@ -214,6 +233,7 @@ public final class GraphDirectory {
             Request.Builder request = new Request.Builder().url(current).header("Accept-Encoding", "identity");
             if (hop == 0) {
                 request.header("Authorization", "Bearer " + token);
+                if (file == null) request.header("Cache-Control", "no-cache");
                 if (file != null && file.tag.startsWith("\"")) request.header("If-Match", file.tag);
             }
             try (Response response = client.newCall(request.build()).execute()) {

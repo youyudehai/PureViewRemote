@@ -38,6 +38,27 @@ final class SessionPreferences {
         return context.getSharedPreferences("remote_session_defaults", Context.MODE_PRIVATE);
     }
 
+    // Remember only an explicit display choice, never gesture zoom or pan offsets.
+    private static String fitKey(boolean landscape) {
+        return landscape ? "fit_landscape" : "fit_portrait";
+    }
+
+    static int displayMode(Context context, boolean landscape) {
+        try {
+            int mode = storage(context).getInt(fitKey(landscape), TouchZoom.AUTO);
+            if (mode >= TouchZoom.FILL && mode <= TouchZoom.AUTO) return mode;
+        } catch (ClassCastException malformed) { /* Fall back to intelligent fit. */ }
+        return TouchZoom.AUTO;
+    }
+
+    static void rememberDisplay(Context context, boolean landscape, int mode) {
+        storage(context).edit().putInt(fitKey(landscape), mode).apply();
+    }
+
+    static void resetDisplay(Context context) {
+        storage(context).edit().remove(fitKey(true)).remove(fitKey(false)).apply();
+    }
+
     static SessionPreferences read(Context context) {
         SharedPreferences prefs = storage(context);
         try {

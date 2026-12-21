@@ -75,6 +75,36 @@ class DeviceCenterTests(unittest.TestCase):
             self.assertIn(phrase, text)
         self.assertFalse(any("同账号" in button._text for button in self.center.controls))
 
+    def test_presence_changes_only_the_badge_and_sidebar(self):
+        g, dc = self.gui, self.center
+        dc.started = True
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        dc.show()
+        dc.search.set("工作")
+        dc._filter()
+        label = dc._presence_labels[OTHER]
+        self.assertIn("未知", label["text"])
+        with patch.object(g, "_refresh_device_status") as refresh, patch.object(dc, "_render") as render, \
+                patch.object(dc, "device_status", return_value="online") as status:
+            dc._refresh_presence()
+            dc._refresh_presence()
+            refresh.assert_called_once()
+            self.assertIn("在线", label["text"])
+            status.return_value = "offline"
+            dc._refresh_presence()
+            self.assertIn("离线", label["text"])
+            self.assertEqual(dc.search.get(), "工作")
+            self.assertIs(dc._presence_labels[OTHER], label)
+            def check():
+                dc.service.state = Snapshot("account_graph", "owner", dict(dc.state.items), checked=time.time())
+            dc._run("refresh", check, "刷新")
+            self.drain()
+            self.assertNotIn("尚未完成", dc._checked_label["text"])
+            self.assertIs(dc._presence_labels[OTHER], label)
+            render.assert_not_called()
+            dc.close()
+            self.assertFalse(dc._presence_labels)
+
     def test_setup_refresh_read_other_writer_and_disconnect(self):
         g, dc = self.gui, self.center
         dc.start()
@@ -389,11 +419,14 @@ class DeviceCenterTests(unittest.TestCase):
                     dc.show()
                     g.root.update()
                     row = dc.rows.winfo_children()[1]
+                    actions = {w._text: w for w in row.winfo_children() if isinstance(w, self.module.Action)}
+                    self.assertTrue({"同账号", "授权码", "连接密码"} <= actions.keys())
+                    actions[label].invoke()
                 else:
+                    g.root.update()
                     row = g._recent_box.winfo_children()[0]
-                actions = {w._text: w for w in row.winfo_children() if isinstance(w, self.module.Action)}
-                self.assertTrue({"同账号", "授权码", "连接密码"} <= actions.keys())
-                actions[label].invoke()
+                    row.event_generate("<Button-1>", x=4, y=4)
+                    g._methods[mode].invoke()
                 g.root.update()
                 self.assertIsNone(dc.window)
                 self.assertEqual(g.var_target_id.get(), "8765 4321")

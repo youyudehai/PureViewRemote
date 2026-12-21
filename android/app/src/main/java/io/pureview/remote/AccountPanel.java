@@ -9,6 +9,7 @@ import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ContextThemeWrapper;
 import android.widget.CheckBox;
@@ -50,6 +51,74 @@ final class AccountPanel {
     private List<DeviceList.Device> catalog = Collections.emptyList();
     private String catalogVersion = "";
     private boolean fileCatalog, appCatalog, loading;
+
+    // Poll only while the device list is visible. Presence work must never
+    // occupy the serial login / connection worker or write back a stale login.
+    private final ExecutorService observer = Executors.newSingleThreadExecutor();
+    private final Runnable checkStatus = this::pollPresence;
+    private DevicePresence signals = new DevicePresence();
+    private Future<?> pendingStatus;
+    private long nextStatus, sampledAt;
+    private int pollId, misses;
+    private boolean foreground;
+
+    DevicePresence.State presence(String id) {
+        if (fileCatalog || !validCatalog() || SystemClock.elapsedRealtime() - sampledAt > 150_000)
+            return DevicePresence.State.UNKNOWN;
+        return signals.state(id, System.currentTimeMillis() / 1000);
+    }
+
+    private void cancelPresence() {
+        pollId++;
+        if (pendingStatus != null) pendingStatus.cancel(true);
+        pendingStatus = null;
+    }
+
+    private void acceptPresence(DevicePresence result) {
+        signals = result == null ? new DevicePresence() : result;
+        sampledAt = SystemClock.elapsedRealtime();
+        misses = result == null ? Math.min(3, misses + 1) : 0;
+        nextStatus = sampledAt + (30_000L << misses);
+    }
+
+    private void pollPresence() {
+        main.removeCallbacks(checkStatus);
+        if (!foreground || disposed) return;
+        main.postDelayed(checkStatus, 10_000);
+        if (!ui.atHome() || busy || connection != null || pendingStatus != null || fileCatalog
+                || catalog.isEmpty() || !validCatalog() || login.waiting()
+                || SystemClock.elapsedRealtime() < nextStatus) return;
+        String version = catalogVersion;
+        int ticket = ++pollId;
+        pendingStatus = observer.submit(() -> {
+            DevicePresence result = null;
+            boolean needsLogin = false;
+            try {
+                MicrosoftLogin.Session session = login.load();
+                // The normal account workflow owns token rotation. This reader
+                // uses the existing encrypted grant without saving anything.
+                if (session.matchesProfile() && version.equals(login.sessionVersion())) {
+                    needsLogin = session.state.getNeedsTokenRefresh();
+                    if (!needsLogin && !Thread.currentThread().isInterrupted())
+                        result = GraphDirectory.presence(session.state.getAccessToken(),
+                                session.appFolder, GraphDirectory.client());
+                }
+            } catch (Exception ignored) {
+                // A presence outage must not block connecting by any method.
+            }
+            DevicePresence snapshot = result;
+            boolean renew = needsLogin;
+            main.post(() -> {
+                if (ticket != pollId || disposed) return;
+                pendingStatus = null;
+                if (!ui.atHome() || !foreground || busy || login.waiting()
+                        || !version.equals(catalogVersion) || !validCatalog()) return;
+                acceptPresence(snapshot);
+                ui.updateDevices();
+                if (renew) refresh();
+            });
+        });
+    }
 
     AccountPanel(MainActivity ui) {
         this.ui = ui;
@@ -127,6 +196,8 @@ final class AccountPanel {
     }
 
     private void clearCatalog() {
+        cancelPresence();
+        acceptPresence(null);
         catalog = Collections.emptyList();
         catalogVersion = "";
         fileCatalog = appCatalog = false;
@@ -140,6 +211,8 @@ final class AccountPanel {
     }
 
     void resumed() {
+        foreground = true;
+        pollPresence();
         if (disposed || busy || login.waiting()) return;
         if ((fileCatalog || !catalogVersion.isEmpty()) && !validCatalog()) {
             clearCatalog();
@@ -148,6 +221,9 @@ final class AccountPanel {
     }
 
     void stopped() {
+        foreground = false;
+        main.removeCallbacks(checkStatus);
+        cancelPresence();
         if (connection != null) connection.dismiss();
     }
 
@@ -284,7 +360,13 @@ final class AccountPanel {
     }
 
     private void loaded(List<DeviceList.Device> devices, String version, boolean closeSettings) {
+        loaded(devices, version, closeSettings, new DevicePresence());
+    }
+
+    private void loaded(List<DeviceList.Device> devices, String version, boolean closeSettings, DevicePresence snapshot) {
         if (disposed) return;
+        cancelPresence();
+        acceptPresence(snapshot);
         catalog = devices;
         catalogVersion = version;
         fileCatalog = version.isEmpty();
@@ -299,6 +381,7 @@ final class AccountPanel {
         if (disposed) return;
         checkingRedirect = false;
         nextRedirect = null;
+        if (loading && !message.isEmpty()) acceptPresence(null);
         busy = loading = false;
         ui.updateDevices();
         if (!open()) {
@@ -680,6 +763,7 @@ final class AccountPanel {
         if (disposed || busy || !linked()) return;
         if (login.waiting()) { show(); return; }
         progress();
+        cancelPresence();
         loading = true;
         ui.directoryMessage("");
         ui.updateDevices();
@@ -724,8 +808,10 @@ final class AccountPanel {
                     if (!signingIn) login.save(session);
                     String beforeRead = login.sessionVersion();
                     List<DeviceList.Device> list;
+                    DevicePresence snapshot = new DevicePresence();
                     try {
-                        list = DeviceList.merge(GraphDirectory.read(token, session.appFolder));
+                        list = DeviceList.merge(GraphDirectory.read(token, session.appFolder,
+                                GraphDirectory.client(), snapshot));
                     } catch (IOException safe) {
                         String reason = safe.getMessage();
                         return (Runnable) () -> render(reason == null ? "无法读取设备目录。" : reason);
@@ -735,7 +821,7 @@ final class AccountPanel {
                     String version = signingIn ? login.sessionVersion() : beforeRead;
                     return (Runnable) () -> {
                         if (!version.equals(login.sessionVersion())) changed.run();
-                        else loaded(list, version, signingIn);
+                        else loaded(list, version, signingIn, snapshot);
                     };
                 }, Runnable::run, "无法安全保存登录状态，请检查手机的安全存储。");
             });
@@ -748,6 +834,9 @@ final class AccountPanel {
         leavePage();
         nextRedirect = null;
         main.removeCallbacks(timeout);
+        main.removeCallbacks(checkStatus);
+        cancelPresence();
+        observer.shutdownNow();
         worker.shutdownNow();
         login.dispose();
     }

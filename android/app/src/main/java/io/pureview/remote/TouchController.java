@@ -2,14 +2,19 @@ package io.pureview.remote;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.widget.FrameLayout;
 
 import org.json.JSONObject;
 
 /** Only attach to the authenticated video surface. Coordinates exclude letterboxing. */
 public final class TouchController implements View.OnTouchListener {
+    public static final int FILL = TouchZoom.FILL, FIT = TouchZoom.FIT,
+            STRETCH = TouchZoom.STRETCH, AUTO = TouchZoom.AUTO;
+
     public interface Listener {
         void send(byte[] packet);
         void sendJson(JSONObject message);
@@ -18,7 +23,11 @@ public final class TouchController implements View.OnTouchListener {
     private final Listener listener;
     private final TouchGesture gesture;
     private final TouchZoom zoom = new TouchZoom();
-    private boolean zoomMode;
+    private final CursorState cursor = new CursorState();
+    private boolean zoomMode, playing, trackpad, touching;
+    private int mode = AUTO, sourceWidth, sourceHeight, desktopWidth, desktopHeight;
+    private FrameLayout stage;
+    private CursorOverlay pointer;
     private View video;
     private final View.OnLayoutChangeListener layout = (view, l, t, r, b, ol, ot, or, ob) -> resize(view);
     private final Handler timer = new Handler(Looper.getMainLooper());
@@ -26,8 +35,88 @@ public final class TouchController implements View.OnTouchListener {
 
     public TouchController(Listener listener) {
         this.listener = listener;
-        gesture = new TouchGesture(listener::send);
+        gesture = new TouchGesture(this::sendInput);
         hold = gesture::hold;
+    }
+
+    public void attach(FrameLayout stage, View screen) {
+        this.stage = stage;
+        video = screen;
+        video.addOnLayoutChangeListener(layout);
+        pointer = new CursorOverlay(stage.getContext());
+        stage.addView(pointer);
+    }
+
+    public void fitVideo(int width, int height) {
+        if (width < 1 || height < 1) return;
+        sourceWidth = width;
+        sourceHeight = height;
+        if (stage == null || stage.getWidth() < 1 || stage.getHeight() < 1) return;
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        TouchZoom.Layout fit = new TouchZoom.Layout(width, height, sw, sh, mode);
+        if (fit.width != video.getLayoutParams().width || fit.height != video.getLayoutParams().height)
+            video.setLayoutParams(new FrameLayout.LayoutParams(fit.width, fit.height, Gravity.CENTER));
+        if (zoom.resize(fit.width, fit.height, sw, sh, fit.base)) {
+            cancelGesture();
+            if (!zoomMode) zoom.follow(cursor.x(), cursor.y(), 0);
+        }
+        applyZoom();
+    }
+
+    public int fitMode() { return mode; }
+
+    public void setFitMode(int value) {
+        if (value < FILL || value > AUTO) throw new IllegalArgumentException();
+        mode = value;
+        resetZoom();
+        fitVideo(sourceWidth, sourceHeight);
+    }
+
+    public void setDesktopSize(int width, int height) {
+        if (width > 1 && height > 1) {
+            desktopWidth = width;
+            desktopHeight = height;
+        }
+    }
+
+    public void setPlaying(boolean on) {
+        playing = on;
+        if (!on) cancelGesture();
+        updatePointer(on);
+    }
+
+    public void setEmbedded(boolean embedded) {
+        cursor.legacyEmbedded(embedded);
+        updatePointer(false);
+    }
+
+    public void onCursor(float x, float y, boolean embedded) {
+        updatePointer(cursor.report(x, y, embedded));
+    }
+
+    private void sendInput(byte[] data) {
+        listener.send(data);
+        if (cursor.local(data, desktopWidth > 1 ? desktopWidth : sourceWidth,
+                desktopHeight > 1 ? desktopHeight : sourceHeight)) updatePointer(true);
+    }
+
+    private void updatePointer(boolean moved) {
+        if (pointer == null) return;
+        // Never move the desktop under a finger during a direct drag.
+        if (playing && moved && !zoomMode && (trackpad || !touching)) {
+            float margin = 18f * stage.getResources().getDisplayMetrics().density;
+            if (zoom.follow(cursor.x(), cursor.y(), margin)) {
+                applyZoom();
+                return;
+            }
+        }
+        placePointer();
+    }
+
+    private void placePointer() {
+        if (pointer == null) return;
+        if (!playing || cursor.embedded() || sourceWidth < 1) pointer.setVisibility(View.INVISIBLE);
+        else pointer.place(zoom.cursorX(cursor.x()), zoom.cursorY(cursor.y()), stage.getWidth(), stage.getHeight());
     }
 
     @Override
@@ -52,7 +141,8 @@ public final class TouchController implements View.OnTouchListener {
                 // Android already inverted the view matrix for absolute and relative input.
                 // Keep the drag threshold in physical pixels even at high magnification.
                 int slop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
-                gesture.begin(event.getX(), event.getY(), view.getWidth(), view.getHeight(),
+                touching = true;
+                gesture.begin(inputX(event), inputY(event), view.getWidth(), view.getHeight(),
                         Math.max(1, Math.round(slop / zoom.scale())),
                         view.getResources().getDisplayMetrics().density);
                 timer.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
@@ -62,16 +152,18 @@ public final class TouchController implements View.OnTouchListener {
                 else gesture.cancel();
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (event.getPointerCount() == 1) gesture.move(event.getX(), event.getY());
+                if (event.getPointerCount() == 1) gesture.move(inputX(event), inputY(event));
                 else if (event.getPointerCount() == 2) gesture.scroll(midpointY(event));
                 break;
             case MotionEvent.ACTION_UP:
-                gesture.end(event.getX(), event.getY());
+                gesture.end(inputX(event), inputY(event));
+                touching = false;
                 break;
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL:
                 // No click from the remaining finger after a scroll.
                 gesture.cancel();
+                touching = false;
                 break;
             default:
                 return false;
@@ -79,12 +171,26 @@ public final class TouchController implements View.OnTouchListener {
         return true;
     }
 
+    // A following viewport changes the local coordinates of a stationary
+    // finger. Undo that translation only when measuring relative movement.
+    private float inputX(MotionEvent e) {
+        return e.getX() + (trackpad ? zoom.translationX() / zoom.scale() : 0f);
+    }
+
+    private float inputY(MotionEvent e) {
+        return e.getY() + (trackpad ? zoom.translationY() / zoom.scale() : 0f);
+    }
+
     private float midpointY(MotionEvent e) {
         // Wheel scrolling uses physical finger travel, not desktop coordinates.
-        return (e.getY(0) + e.getY(1)) * zoom.scale() / 2f;
+        return (e.getY(0) + e.getY(1)) * zoom.scale() / 2f + zoom.translationY();
     }
 
     private void resize(View view) {
+        if (stage != null) {
+            fitVideo(sourceWidth, sourceHeight);
+            return;
+        }
         View stage = view.getParent() instanceof View ? (View) view.getParent() : view;
         if (zoom.resize(view.getWidth(), view.getHeight(), stage.getWidth(), stage.getHeight())) {
             cancelGesture();
@@ -98,6 +204,7 @@ public final class TouchController implements View.OnTouchListener {
         video.setScaleY(zoom.scale());
         video.setTranslationX(zoom.translationX());
         video.setTranslationY(zoom.translationY());
+        placePointer();
     }
 
     private void onZoom(MotionEvent event) {
@@ -130,6 +237,7 @@ public final class TouchController implements View.OnTouchListener {
     }
 
     private void cancelGesture() {
+        touching = false;
         timer.removeCallbacks(hold);
         gesture.cancel();
         zoom.cancel();
@@ -146,11 +254,13 @@ public final class TouchController implements View.OnTouchListener {
         cancelGesture();
         zoomMode = false;
         zoom.reset();
+        zoom.follow(cursor.x(), cursor.y(), 0);
         applyZoom();
     }
 
     public void setTrackpad(boolean on) {
         timer.removeCallbacks(hold);
+        trackpad = on;
         gesture.setTrackpad(on);
     }
 

@@ -173,3 +173,50 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vc.bitrate_mbps, 17)
         self.assertEqual(vc.width, self.cfg.video.width)
         self.assertEqual(self.cfg.video.bitrate_mbps, saved)
+
+    def test_pointer_normalizes_active_monitor_not_primary_or_stream_size(self):
+        from cursor_win import _monitor_cursor
+        mon = Mock(x=-1920, y=540, width=1920, height=1080)
+        self.assertEqual(_monitor_cursor(mon, -1920, 540, True, False), (0., 0., False))
+        self.assertEqual(_monitor_cursor(mon, -1, 1619, True, True), (1., 1., True))
+        self.assertEqual(_monitor_cursor(mon, -1, 1619, False, True), (1., 1., False))
+        self.assertEqual(_monitor_cursor(mon, 1230, 100, True, True), (1., 0., False))
+        self.assertIsNone(_monitor_cursor(None, 1, 2, True, True))
+
+    async def test_pointer_changes_only_with_backpressure_and_revocation(self):
+        self.host.clients[self.ws] = self.sess
+        self.ws.transport.get_write_buffer_size.side_effect = [0, 0, 80000, 0, 0]
+        first, second = (0.1, 1., False), (0.6, 0.2, True)
+        with (patch.object(server, "mobile_cursor", side_effect=[first, first, second, None]),
+              patch.object(self.host, "_account_revoked", side_effect=[False]*5+[True]),
+              patch.object(server.asyncio, "sleep", new=AsyncMock())):
+            await self.host._phone_pointer(self.sess)
+        self.assertEqual(self.messages(), [
+            {"type": "mobile_cursor", "x": .1, "y": 1., "embedded": False},
+            {"type": "mobile_cursor", "x": .6, "y": .2, "embedded": True}])
+
+    async def test_pointer_subscription_requires_auth_tls_and_survives_wss_video(self):
+        self.host._ensure_pipelines_started = AsyncMock()
+        self.host._maybe_stop_pipelines_if_idle = AsyncMock()
+        self.udp._raw_sock = None
+        self.ws.transport.get_write_buffer_size.return_value = 0
+        async def frames():
+            await asyncio.sleep(0)
+            if False:
+                yield b""
+        self.ws.__aiter__.side_effect = frames
+        for tls, pin, requested, allowed in [(True, "bad", 1, False), (False, self.cfg.pin, 1, False),
+                                             (True, self.cfg.pin, 0, False), (True, self.cfg.pin, 1, True)]:
+            self.ws.send.reset_mock()
+            self.ws.transport.get_extra_info.return_value = object() if tls else None
+            self.ws.recv.return_value = json.dumps({"type": "auth", "pin": pin, "mobile_video": 1,
+                                                    "mobile_cursor": requested, "audio": False})
+            with patch.object(server, "mobile_cursor", return_value=(0.2, 0.5, False)) as sample:
+                await self.host._handle_ws(self.ws)
+                self.assertEqual(sample.called, allowed)
+                types = [m["type"] for m in self.messages()]
+                self.assertEqual("mobile_cursor" in types, allowed)
+                if allowed:
+                    self.assertLess(types.index("auth_ok"), types.index("mobile_cursor"))
+                    self.host._ensure_pipelines_started.assert_awaited_with(single_cursor=True)
+                self.assertFalse(any(t.get_name() == "mobile-pointer" for t in asyncio.all_tasks()))

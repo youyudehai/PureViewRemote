@@ -1,6 +1,7 @@
 """Independent account and shared-key device lists for the Windows launcher."""
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 import os
 import queue
@@ -16,6 +17,7 @@ from cloud_directory import new_key
 from cloud_errors import UserSyncError
 from cloud_sync import ACCOUNT_MODES, KEY_MODES, Snapshot, SyncService, retry_delay
 from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface, icon
+from device_presence import Presence
 from pairing import format_device_id
 from version_info import MICROSOFT_CLIENT_ID, PRODUCT_NAME, VERSION
 
@@ -23,6 +25,8 @@ _HELP = "https://github.com/youyudehai/PureViewRemote/blob/main/pureview-remote/
 _RELEASES = "https://github.com/youyudehai/PureViewRemote/releases/latest"
 _WARN = "#eab963"
 _OK = "#59dcb1"
+_PRESENCE = {"online": ("●  在线", _OK), "offline": ("○  离线", SECONDARY),
+             "unknown": ("○  未知", SECONDARY)}
 _ACCOUNT_NOTICE = ("被控服务运行时，登录同一微软账号的其他设备可直接控制本机。\n"
                    "暂停服务或退出账号即可停止。")
 
@@ -44,6 +48,10 @@ class DeviceCenter:
         self.did = app.config.device_id
         self.service = SyncService(self.did)
         self.monitor = account_host.Monitor(app)
+        self._presence = Presence()
+        self._presence_timer = None
+        self._presence_labels = {}
+        self._statuses = {}
         self._last_server = None
         self._monitor_warning = ""
         self.connecting = None
@@ -71,12 +79,48 @@ class DeviceCenter:
     def stop(self):
         self.stopped = True
         self.monitor.update()
+        self._presence.update()
         if self.connecting:
             self.connecting[1].set()
-        for timer in (self.poll, self.timer):
+        for timer in (self.poll, self.timer, self._presence_timer):
             if timer:
                 self.root.after_cancel(timer)
         self.close()
+
+    def device_status(self, did):
+        return self._presence.status(did)
+
+    def update_presence(self, *, refresh=False):
+        if self.stopped:
+            return
+        running = self.app.host.running and self.app.host.server is not None
+        if self.busy:
+            self._presence.host_changed(running)
+            self._refresh_presence()
+            return
+        enabled = self._presence.update(self.service, running, refresh=refresh)
+        if not enabled and self._presence_timer:
+            self.root.after_cancel(self._presence_timer)
+            self._presence_timer = None
+        self._refresh_presence()
+        if enabled and not self._presence_timer:
+            self._presence_timer = self.root.after(2000, self._tick_presence)
+
+    def _tick_presence(self):
+        self._presence_timer = None
+        if not self.stopped and self.state.uses_account:
+            self._refresh_presence()
+            self._presence_timer = self.root.after(2000, self._tick_presence)
+
+    def _refresh_presence(self):
+        states = {did: self.device_status(did) for did in self.state.items} if self.state.uses_account else {}
+        if states == self._statuses:
+            return
+        self._statuses = states
+        for did, label in self._presence_labels.items():
+            text, fg = _PRESENCE[states.get(did, "unknown")]
+            label.configure(text=text, fg=color(self.root, fg))
+        self.app._refresh_device_status()
 
     def host_changed(self):
         """Tk also receives periodic network reports for a running server."""
@@ -123,6 +167,7 @@ class DeviceCenter:
             previous = self.state
             self.state = self.service.state
             self.monitor.update(self.service)
+            self.update_presence()
             if previous.items != self.state.items or previous.mode != self.state.mode:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
@@ -152,25 +197,29 @@ class DeviceCenter:
                     self._reset_client()
                     self.mode = "shared" if job == "switch" and previous.uses_account else "account_graph"
                     self.create = True
-            if job == "refresh" and self.window and self.state.mode and previous == self.state:
+            if (job == "refresh" and self.window and self.state.mode
+                    and replace(previous, checked=self.state.checked) == self.state):
+                self._checked_label.configure(text=self._checked_text())
                 self._status()
             else:
                 self._render()
             if job == "load" and self.state.mode:
-                self.refresh()
+                self.refresh(automatic=True)
             elif self.state.mode:
                 delay = retry_delay(self.failures, error)
                 if job in ("mobile", "preview_transfer", "transfer", "account_connect") and not delay:
                     delay = 180  # Only refresh the directory. Never retry a manual publication.
                 self.failures = self.failures + 1 if error else 0
                 if delay:
-                    self.timer = self.root.after(min(delay, 86400) * 1000, self.refresh)
+                    self.timer = self.root.after(min(delay, 86400) * 1000, partial(self.refresh, automatic=True))
             elif self.window and not self.state.recovery and self.roots is None and self.mode == "account_folder":
                 self._discover()
 
         self.poll = self.root.after(40, finish)
 
-    def refresh(self, sign_in=False):
+    def refresh(self, sign_in=False, *, automatic=False):
+        if not automatic:
+            self.update_presence(refresh=True)
         self._run("refresh", partial(self.service.refresh, sign_in=sign_in),
                   "请在浏览器中登录原 Microsoft 账户…" if sign_in else "正在检查设备列表…")
 
@@ -223,6 +272,9 @@ class DeviceCenter:
         return approved and self.window is window and not self.busy and not self.stopped
 
     def _status(self):
+        profile = getattr(self.app, "profile", None)
+        if profile is not None:
+            profile.refresh()
         active = bool(self.state.mode)
         source = ("账号同步" if self.state.uses_account else "密钥同步" if active else "设备同步")
         self._monitor_warning = self.monitor.warning
@@ -246,7 +298,7 @@ class DeviceCenter:
             elif self.state.mode in ("folder", "account_folder"):
                 note = "上传和下载进度请查看 Windows 托盘中的 OneDrive。"
             else:
-                note = "仅访问应用文件夹。列表不代表设备实时在线。"
+                note = "在线状态来自最近的服务心跳。旧版或暂时无法读取时显示未知。"
         self.note.configure(text=note, fg=color(self.root, _WARN if warning else SECONDARY))
         for button in self.controls:
             button.style(enabled=not self.busy)
@@ -254,6 +306,8 @@ class DeviceCenter:
             widget.configure(state="disabled" if self.busy else "normal")
 
     def close(self):
+        self._presence_labels.clear()
+        self._checked_label = None
         if self.window:
             self.window.destroy()
             self.window = None
@@ -319,6 +373,7 @@ class DeviceCenter:
         if not self.window:
             self._status()
             return
+        self._presence_labels.clear()
         for child in self.body.winfo_children():
             child.destroy()
         self.controls, self.edits = [], []
@@ -511,6 +566,13 @@ class DeviceCenter:
                                 label, create)
         self._run("setup", operation, progress)
 
+    def _checked_text(self):
+        state = self.state
+        checked = time.strftime("%m-%d %H:%M", time.localtime(state.checked)) if state.checked else "尚未完成"
+        what = "应用内 OneDrive" if state.mode in ("graph", "account_graph") else (
+            "共享目录" if state.mode == "shared" else "Windows OneDrive")
+        return f"{what}    ·    {state.account}    ·    检查于 {checked}"
+
     def _list(self):
         p, state = self.p, self.state
         top = self._panel()
@@ -522,11 +584,8 @@ class DeviceCenter:
         if state.uses_account and self.did in state.items:
             self._button(title, "同步手机配对", self._mobile, symbol="qr", fg=BLUE,
                          fill="#283b70").pack(side="right", padx=p(7))
-        checked = time.strftime("%m-%d %H:%M", time.localtime(state.checked)) if state.checked else "尚未完成"
-        what = "应用内 OneDrive" if state.mode in ("graph", "account_graph") else (
-            "共享目录" if state.mode == "shared" else "Windows OneDrive")
-        self.caption(top, f"{what}    ·    {state.account}    ·    检查于 {checked}",
-                     wraplength=p(512), justify="left").pack(anchor="w", pady=(p(5), p(12)))
+        self._checked_label = self.caption(top, self._checked_text(), wraplength=p(512), justify="left")
+        self._checked_label.pack(anchor="w", pady=(p(5), p(12)))
         actions = tk.Frame(top, bg=CARD)
         actions.pack(fill="x")
         if state.uses_account:
@@ -562,7 +621,8 @@ class DeviceCenter:
         head = tk.Frame(self.body, bg=BG)
         head.pack(fill="x", padx=p(6), pady=(p(4), p(10)))
         self.caption(head, f"全部设备  {len(state.items)}", size=11, bold=True, fg=INK).pack(side="left")
-        self.caption(head, "列表不代表实时在线", size=8).pack(side="left", padx=p(12))
+        hint = "约每分钟刷新在线状态" if state.uses_account else "列表不代表实时在线"
+        self.caption(head, hint, size=8).pack(side="left", padx=p(12))
         entry = tk.Entry(head, textvariable=self.search, width=16, font=("Microsoft YaHei UI", 10),
                          bg=FIELD, bd=0, relief="flat", highlightthickness=1, fg=INK, insertbackground=BLUE,
                          highlightcolor=BLUE, highlightbackground=LINE)
@@ -580,6 +640,7 @@ class DeviceCenter:
             self._rows(0)
 
     def _rows(self, page):
+        self._presence_labels.clear()
         for widget in self.rows.winfo_children():
             widget.destroy()
         for button in self.row_buttons:
@@ -619,7 +680,14 @@ class DeviceCenter:
             if not local and self.state.mode != "account_graph":
                 saved = self._recent(did).get("protected_credential")
                 hint = "   ·   本机已保存凭据" if saved else "   ·   连接时验证"
-            self.caption(labels, format_device_id(did) + hint, anchor="w").pack(fill="x", pady=(p(3), 0))
+            line = tk.Frame(labels, bg=CARD)
+            line.pack(fill="x", pady=(p(3), 0))
+            if self.state.uses_account:
+                text, fg = _PRESENCE[self.device_status(did)]
+                badge = self.caption(line, text, size=9, fg=fg)
+                badge.pack(side="left", padx=(0, p(9)))
+                self._presence_labels[did] = badge
+            self.caption(line, format_device_id(did) + hint, anchor="w").pack(side="left")
         if len(items) > 4:
             nav = tk.Frame(self.rows, bg=BG)
             nav.pack(fill="x")
@@ -747,6 +815,8 @@ class DeviceCenter:
         if messagebox.askyesno(title, warning + "确认清除本机同步资料、登录缓存和离线列表吗？\n"
                               f"{impact}原目录文件和其他授权保留。" + extra, parent=self.window):
             self.monitor.update()
+            self._presence.update()
+            self._refresh_presence()
             self._run("switch" if switch else "unlink", self.service.unlink, "正在清除本机同步资料…")
 
     def _show_key(self):

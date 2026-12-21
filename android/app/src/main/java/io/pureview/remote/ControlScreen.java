@@ -13,7 +13,6 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -35,8 +34,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
-    private final TextView title, status, pointer, zoom, hdr, capture;
-    private boolean allowScreenshots;
+    private final TextView title, status, direct, pad, zoom, hdr;
+    private final TextView[] fitButtons = new TextView[4];
+    private final RemoteDeck deck;
+    private boolean authenticated;
+    private boolean displayLoaded, landscape;
     private final MobileVideoState video = new MobileVideoState();
     private final MobileBitrate adaptive = new MobileBitrate();
     private Mode selected = Mode.ORIGINAL;
@@ -44,7 +46,6 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private long receivedAtTick, lostAtTick;
     private String metrics = "等待画面统计";
     private boolean zoomMode;
-    private final LinearLayout tools;
     private Surface surface;
     private volatile VideoPlayer player;
     private volatile JSONObject metadata;
@@ -70,65 +71,81 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage = new FrameLayout(ui);
         screen = new TextureView(ui);
         String id = pc == null ? firstContact.id : pc.deviceId;
-        title = ui.label(id + (pc == null || pc.mesh ? "   ·   跨网" : "   ·   局域网"), 13, WHITE, true);
-        title.setMaxLines(2);
-        title.setOnClickListener(v -> details());
+        deck = new RemoteDeck(ui, () -> {
+            if (authenticated) releaseInput();
+        }, () -> ui.disconnect(this, "已断开连接。"));
+        title = deck.summary;
+        title.setText(HomeDevice.displayId(id) + (pc == null || pc.mesh ? "   ·   跨网" : "   ·   局域网"));
         status = ui.label("", 16, FADED, false);
         status.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8));
         status.setGravity(Gravity.CENTER);
         status.setBackground(ui.shape(0xe6151e32, 12));
-        tools = ui.stack(false);
-        pointer = ui.button("直接触控", SURFACE, MINT, this::togglePointer);
-        zoom = ui.button("缩放", PANEL, WHITE, () -> zoom(!zoomMode));
-        hdr = ui.button("HDR", PANEL, MINT, this::hdrSettings);
-        capture = ui.button("允许截图", PANEL, WHITE, this::toggleScreenshots);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+
+        deck.label("画面显示");
+        LinearLayout display = deck.row();
+        fitButton(display, "智能", TouchController.AUTO);
+        fitButton(display, "铺满屏幕", TouchController.FILL);
+        fitButton(display, "完整画面", TouchController.FIT);
+        fitButton(display, "拉伸", TouchController.STRETCH);
+        highlightFit();
+
+        deck.label("操作方式");
+        LinearLayout pointers = deck.row();
+        direct = deck.button(pointers, "直接触控", () -> pointer(false));
+        pad = deck.button(pointers, "触控板", () -> pointer(true));
+        highlightPointer();
+
+        LinearLayout video = deck.row();
+        deck.button(video, "画质", this::quality);
+        hdr = deck.button(video, "HDR", this::hdrSettings);
+        zoom = deck.button(video, "缩放", () -> zoom(!zoomMode));
+        deck.button(video, "复位", this::resetZoom);
+
+        deck.label("快捷操作");
+        LinearLayout shortcuts = deck.row();
+        deck.button(shortcuts, "键盘", this::typeText);
+        deck.button(shortcuts, "右键", input::rightClick);
+        deck.button(shortcuts, "Esc", () -> input.key("Escape"));
+        deck.button(shortcuts, "退格", () -> input.key("Backspace"));
+        deck.button(shortcuts, "回车", () -> input.key("Enter"));
+        LinearLayout more = deck.row();
+        deck.button(more, "详情", this::details);
+        deck.button(more, "操作说明", this::help);
     }
 
     void open(FrameLayout root, String method, String secret) {
-        LinearLayout page = ui.stack(true);
-        page.setKeepScreenOn(defaults.awake);
-        LinearLayout bar = ui.stack(false);
-        bar.setPadding(ui.dp(14), ui.dp(3), ui.dp(6), ui.dp(3));
-        ui.share(bar, title);
-        bar.addView(ui.button("断开", 0xff412131, 0xffff9d9d, () -> ui.disconnect(this, "已断开连接。")));
-        ui.add(page, bar, 0);
+        stage.setKeepScreenOn(defaults.awake);
+        stage.setMotionEventSplittingEnabled(false);
         stage.setBackgroundColor(0xff03050a);
         begin = () -> connect(method, secret);
         screen.setSurfaceTextureListener(this);
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fitVideo());
         stage.addView(screen, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER));
+        input.attach(stage, screen);
         stage.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
-        page.addView(stage, new LinearLayout.LayoutParams(FILL, 0, 1));
-
-        HorizontalScrollView strip = new HorizontalScrollView(ui);
-        strip.setHorizontalScrollBarEnabled(false);
-        tools.setPadding(ui.dp(5), ui.dp(4), ui.dp(5), ui.dp(4));
-        tools.addView(pointer);
-        tool("键盘", this::typeText);
-        tool("右键", input::rightClick);
-        tool("画质", this::quality);
-        tools.addView(zoom);
-        tool("复位", this::resetZoom);
-        tools.addView(hdr);
-        tool("详情", this::details);
-        tools.addView(capture);
-        tool("回车", () -> input.key("Enter"));
-        tool("退格", () -> input.key("Backspace"));
-        tool("Esc", () -> input.key("Escape"));
-        tool("操作说明", this::help);
-        strip.addView(tools);
-        tools.setVisibility(View.GONE);
-        ui.add(page, strip, 0);
-        root.addView(page, FILL, FILL);
+        stage.addView(deck, FILL, FILL);
+        root.addView(stage, FILL, FILL);
         message(pc == null ? "正在查找设备 " + firstContact.id + "…\n首次配对需要核对安全码。"
                 : pc.mesh ? "正在建立跨网连接…\n请保持电脑端被控服务开启。" : "正在连接局域网电脑…");
     }
 
-    private void tool(String text, Runnable action) {
-        TextView button = ui.button(text, PANEL, WHITE, action);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
-        params.leftMargin = ui.dp(5);
-        tools.addView(button, params);
+    boolean dismissPanel() { return deck.dismiss(); }
+
+    private void fitButton(LinearLayout row, String text, int mode) {
+        fitButtons[mode] = deck.button(row, text, () -> {
+            resetZoom();
+            input.setFitMode(mode);
+            SessionPreferences.rememberDisplay(ui, landscape, mode);
+            highlightFit();
+            if (mode == TouchController.FILL) {
+                Toast.makeText(ui, "边缘被裁切时，可用「缩放」平移或切换到「完整画面」。", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void highlightFit() {
+        for (int i = 0; i < fitButtons.length; i++) deck.selected(fitButtons[i], i == input.fitMode());
     }
 
     private void message(String text) {
@@ -220,15 +237,21 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onInitialVideo(JSONObject config) {
         initialVideo = config;
-        active(() -> video.update(config, null));
+        active(() -> {
+            video.update(config, null);
+            input.setEmbedded(video.config.optBoolean("draw_mouse"));
+        });
     }
 
     @Override public void onVideoState(JSONObject config, JSONObject runtime) {
         active(() -> {
             video.update(config, runtime);
+            input.setEmbedded(video.config.optBoolean("draw_mouse"));
+            JSONObject monitor = video.runtime.optJSONObject("monitor");
+            if (monitor != null) input.setDesktopSize(monitor.optInt("width"), monitor.optInt("height"));
             refreshHdr();
             if (video.hint()) {
-                Toast.makeText(ui, "检测到电脑开启 HDR。若画面过亮，请点下方 HDR 转为 SDR。", Toast.LENGTH_LONG).show();
+                Toast.makeText(ui, "检测到电脑开启 HDR。若画面过亮，请点侧边按钮，选择 HDR 转为 SDR。", Toast.LENGTH_LONG).show();
             }
         });
     }
@@ -244,13 +267,15 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (videoWidth > 0) title.setText(sourceTitle());
         stage.removeCallbacks(videoDeadline);
         stage.postDelayed(videoDeadline, 12_000);
+        input.setPlaying(false);
         screen.setOnTouchListener(null);
     }
 
     @Override public void onAuthenticated() {
         active(() -> {
             ui.remember(pc);
-            tools.setVisibility(View.VISIBLE);
+            authenticated = true;
+            deck.authenticated();
             waitForVideo("已连接，正在等待第一帧…");
         });
     }
@@ -277,19 +302,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         }
         if (defaults.trackpad) {
             trackpad = true;
-            pointer.setText("触控板");
+            highlightPointer();
             input.setTrackpad(true);
         }
         if (defaults.quality != Mode.ORIGINAL) changeQuality(defaults.quality, true);
-        else applyPresetCursor();
     }
 
-    private void applyPresetCursor() {
-        if (trackpad && socket != null && video.runtime.optInt("viewer_count") == 1
-                && !video.config.optBoolean("draw_mouse")) {
-            try { socket.sendJson(MobileQuality.settings().put("mobile_preset", true).put("draw_mouse", true)); }
-            catch (JSONException impossible) { throw new IllegalStateException(impossible); }
-        }
+    @Override public void onCursor(float x, float y, boolean embedded) {
+        active(() -> input.onCursor(x, y, embedded));
     }
 
     @Override public void onVideo(byte[] packet) {
@@ -332,7 +352,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void details() {
-        if (socket == null || player == null || !tools.isShown()) return;
+        if (socket == null || player == null || !authenticated) return;
         String codec = video.config.optString("codec", "—").toUpperCase(Locale.ROOT);
         String info = sourceTitle() + " · " + (pc.mesh ? "跨网" : "局域网") + " · " + codec
                 + "\n" + metrics + "\n" + player.decoderLabel()
@@ -386,13 +406,19 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void fitVideo() {
-        if (videoWidth <= 0 || videoHeight <= 0 || stage.getWidth() <= 0 || stage.getHeight() <= 0) return;
-        float ratio = Math.min(stage.getWidth() / (float) videoWidth, stage.getHeight() / (float) videoHeight);
-        int width = Math.round(videoWidth * ratio);
-        int height = Math.round(videoHeight * ratio);
-        if (width != screen.getLayoutParams().width || height != screen.getLayoutParams().height) {
-            screen.setLayoutParams(new FrameLayout.LayoutParams(width, height, Gravity.CENTER));
+        if (stage.getWidth() <= 0 || stage.getHeight() <= 0) return;
+        boolean wide = stage.getWidth() > stage.getHeight();
+        if (!displayLoaded || landscape != wide) {
+            displayLoaded = true;
+            landscape = wide;
+            int mode = SessionPreferences.displayMode(ui, landscape);
+            if (input.fitMode() != mode) {
+                resetZoom();
+                input.setFitMode(mode);
+                highlightFit();
+            }
         }
+        if (videoWidth > 0 && videoHeight > 0) input.fitVideo(videoWidth, videoHeight);
     }
 
     @Override public void onFirstFrame() {
@@ -405,6 +431,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             lostAtTick = socket.lostFrames();
             stage.postDelayed(statsTick, 1_000);
             status.setVisibility(View.GONE);
+            input.setPlaying(true);
             screen.setOnTouchListener(input);
         });
     }
@@ -415,8 +442,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             stage.removeCallbacks(statsTick);
             if (videoWidth > 0) title.setText(sourceTitle());
             releaseInput();
+            input.setPlaying(false);
             screen.setOnTouchListener(null);
-            message(text + "\n请点下方「画质」切换至兼容模式。");
+            message(text + "\n请点侧边按钮，在「画质」中切换至兼容模式。");
         });
     }
 
@@ -424,6 +452,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         zoomMode = enabled;
         input.setZoomMode(enabled);
         zoom.setText(enabled ? "完成缩放" : "缩放");
+        deck.selected(zoom, enabled);
         if (enabled) Toast.makeText(ui, "双指缩放，单指平移。点「完成缩放」后操作电脑。", Toast.LENGTH_SHORT).show();
     }
 
@@ -431,46 +460,29 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         zoomMode = false;
         input.resetZoom();
         zoom.setText("缩放");
+        deck.selected(zoom, false);
     }
 
-    private void togglePointer() {
+    private void highlightPointer() {
+        deck.selected(direct, !trackpad);
+        deck.selected(pad, trackpad);
+    }
+
+    private void pointer(boolean usePad) {
         presetConsidered = true;
         if (zoomMode) zoom(false);
-        trackpad = !trackpad;
+        trackpad = usePad;
         input.setTrackpad(trackpad);
-        pointer.setText(trackpad ? "触控板" : "直接触控");
-        try {
-            if (socket != null) socket.sendJson(MobileQuality.settings()
-                    .put("draw_mouse", trackpad || !socket.isUdpVideo()));
-        } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+        highlightPointer();
         Toast.makeText(ui, trackpad ? "单指移动鼠标，轻点点击" : "轻点点击，滑动拖拽", Toast.LENGTH_SHORT).show();
-    }
-
-    boolean screenshotsAllowed() { return allowScreenshots; }
-
-    private void toggleScreenshots() {
-        if (allowScreenshots) {
-            setScreenshots(false);
-            return;
-        }
-        ui.present(new AlertDialog.Builder(ui).setTitle("允许截取远程画面？")
-                .setMessage("本次连接期间，系统截图、录屏或屏幕共享可能包含电脑上的私人信息。"
-                        + "可随时点「禁止截图」恢复保护，断开后本次许可失效。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("仅本次允许", (d, i) -> setScreenshots(true)).create());
-    }
-
-    private void setScreenshots(boolean enabled) {
-        if (!ui.active(this)) return;
-        allowScreenshots = enabled;
-        ui.refreshScreenProtection();
-        capture.setText(enabled ? "禁止截图" : "允许截图");
-        capture.setTextColor(enabled ? WARN : WHITE);
     }
 
     private void help() {
         ui.present(new AlertDialog.Builder(ui).setTitle("触控操作")
-                .setMessage("轻点点击，长按右键，双指上下滚动。\n\n直接触控时单指滑动可拖拽。点「直接触控」切换到触控板，滑动只移动指针。\n\n点「缩放」后双指缩放、单指平移，点「完成缩放」继续操作电脑。点「复位」恢复原比例。\n\n左右滑动下方工具栏可查看更多按键。返回或切到后台将断开连接。")
+                .setMessage("轻点点击，长按右键，双指上下滚动。直接触控时单指滑动可拖拽。触控板模式下，单指滑动只移动鼠标。"
+                        + "\n\n智能模式优先铺满，裁切过多时显示完整画面。铺满屏幕会等比裁边，拉伸可能改变比例。"
+                        + "\n\n点「缩放」后双指缩放、单指平移查看边缘，再点「完成缩放」操作电脑。点「复位」恢复当前显示模式的初始比例。"
+                        + "\n\n拖动侧边按钮可换边。返回先收起面板，再返回或切到后台会断开连接。")
                 .setPositiveButton("知道了", null).create());
     }
 
@@ -482,7 +494,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setNegativeButton("取消", null).create();
         text.requestFocus();
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        ui.present(dialog, true);
+        ui.present(dialog);
     }
 
     private void refreshHdr() {
@@ -531,7 +543,6 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             h = display.optInt("height");
         }
         if (w < 2 || h < 2) {
-            if (preset) applyPresetCursor();
             Toast.makeText(ui, "正在等待电脑报告画面尺寸，请稍后重试。", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -541,7 +552,6 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                     if (!ui.active(this) || ticket != qualityTicket || socket == null) return;
                     if (preset && video.runtime.optInt("viewer_count") != 1) return;
                     if (plan == null) {
-                        if (preset) applyPresetCursor();
                         Toast.makeText(ui, "手机未报告该尺寸和帧率的硬解能力，请尝试较低档位或兼容模式。", Toast.LENGTH_LONG).show();
                         return;
                     }
@@ -562,8 +572,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             }
             if (mode != Mode.RESYNC) {
                 JSONObject patch = mode == Mode.ORIGINAL
-                        ? MobileQuality.restore(initialVideo, trackpad)
-                        : plan.patch(trackpad || !socket.isUdpVideo());
+                        ? MobileQuality.restore(initialVideo, false)
+                        : plan.patch(false);
+                // Pointer rendering is negotiated independently for this viewer.
+                patch.remove("draw_mouse");
                 if (preset) patch.put("mobile_preset", true);
                 selected = mode;
                 adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"));
@@ -598,6 +610,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.removeCallbacks(videoDeadline);
         begin = null;
         releaseInput();
+        input.setPlaying(false);
         screen.setOnTouchListener(null);
         screen.setSurfaceTextureListener(null);
         if (socket != null) socket.close();

@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -151,6 +152,32 @@ final class DeviceHome extends LinearLayout {
         cards.notifyDataSetChanged();
     }
 
+    private View thumbnail(HomeDevice device) {
+        FrameLayout art = new FrameLayout(ui);
+        art.addView(DeviceArt.create(ui, device.id), FILL, FILL);
+        DevicePresence.State state = device.synced == null ? DevicePresence.State.UNKNOWN : directory.presence(device.id);
+        TextView badge = ui.label(state.label, 10, WHITE, true);
+        badge.setSingleLine();
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(ui.shape(0xe0152037, 10));
+        badge.setPadding(dp(5), dp(2), dp(6), dp(2));
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(switch (state) {
+            case ONLINE -> 0xff45e3aa;
+            case OFFLINE -> 0xffc1cadf;
+            case UNKNOWN -> 0xffffcc72;
+        });
+        dot.setSize(dp(6), dp(6));
+        badge.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
+        badge.setCompoundDrawablePadding(dp(4));
+        badge.setContentDescription(device.name + " · " + state.label);
+        FrameLayout.LayoutParams anchor = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.START);
+        anchor.setMargins(dp(4), dp(4), dp(3), 0);
+        art.addView(badge, anchor);
+        return art;
+    }
+
     private final class Cards extends BaseAdapter {
         List<HomeDevice> rows = Collections.emptyList();
         @Override public int getCount() { return rows.size(); }
@@ -171,7 +198,7 @@ final class DeviceHome extends LinearLayout {
             row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), border, null));
             row.setOnClickListener(v -> directory.choose(device, device.preferred()));
             row.setFocusable(true);
-            row.addView(DeviceArt.create(ui, device.id), dp(84), dp(60));
+            row.addView(thumbnail(device), dp(84), dp(60));
             LinearLayout details = ui.stack(true);
             details.setPadding(dp(11), dp(4), dp(5), dp(4));
             TextView name = ui.label(device.name, 17, ink, true);

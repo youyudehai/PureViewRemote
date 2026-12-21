@@ -121,9 +121,13 @@ class Surface(tk.Canvas):
             return
         im = _rounded((w, h), self._radius, self["bg"], themed(self, self._edge), themed(self, self._outside))
         if self._hero:
-            aw = min(round(h * 1.44), int(w * 0.47))
+            # Keep the entire illustration to the right of the device code
+            # when the launcher shares its width with the sidebar.
+            occupied = max((child.winfo_reqwidth() for child in self.winfo_children()), default=0)
+            aw = min(round(h * 1.44), int(w * 0.47), w - occupied - 2 * self._radius)
             if aw > 40:
-                im.paste(_art(aw, h - 4), (w - aw - self._radius, 2))
+                ah = min(h - 4, aw)
+                im.paste(_art(aw, ah), (w - aw - self._radius, (h - ah) // 2))
         self._photo = ImageTk.PhotoImage(im, master=self)
         self.delete("panel")
         self.create_image(0, 0, image=self._photo, anchor="nw", tags="panel")

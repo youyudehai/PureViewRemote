@@ -14,16 +14,14 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
-import android.text.TextWatcher;
+import android.text.method.PasswordTransformationMethod;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
-import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -70,23 +68,16 @@ public final class MainActivity extends Activity {
     private AccountPanel directory;
     private TextView status;
     private AlertDialog dialog;
-    private boolean privateDialog;
-    private final TextWatcher protectInput = new TextWatcher() {
-        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-            refreshScreenProtection();
-        }
-        @Override public void afterTextChanged(Editable s) {}
-    };
+    private ImmersiveMode immersive;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
         theme = HomeTheme.of(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT >= 35) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
+                if (control != null) return insets;
                 android.graphics.Insets pad = insets.getInsets(WindowInsets.Type.systemBars()
                         | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 v.setPadding(pad.left, pad.top, pad.right, pad.bottom);
@@ -259,14 +250,8 @@ public final class MainActivity extends Activity {
     }
 
     private void clearForm() {
-        if (secret != null) {
-            secret.removeTextChangedListener(protectInput);
-            secret.setText("");
-        }
-        if (deviceIdField != null) {
-            deviceIdField.removeTextChangedListener(protectInput);
-            deviceIdField.setText("");
-        }
+        if (secret != null) secret.setText("");
+        if (deviceIdField != null) deviceIdField.setText("");
         secret = deviceIdField = portField = null;
         method = null;
     }
@@ -325,7 +310,6 @@ public final class MainActivity extends Activity {
         devices = null;
         status = null;
         mount(Tab.ACCOUNT, page);
-        refreshScreenProtection();
     }
 
     void showDevices() {
@@ -339,7 +323,6 @@ public final class MainActivity extends Activity {
         status = devices.status;
         updateDevices();
         if (!message.isEmpty()) notice(message);
-        refreshScreenProtection();
     }
 
     void updateDevices() {
@@ -355,6 +338,10 @@ public final class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration next) {
         super.onConfigurationChanged(next);
         themeChanged();
+        if (immersive != null) {
+            immersive.hide();
+            root.requestApplyInsets();
+        }
     }
 
     private void manual() {
@@ -402,9 +389,20 @@ public final class MainActivity extends Activity {
             deviceIdField = field("电脑上的 8 位设备码", false, 32);
             deviceIdField.setSingleLine(true);
             deviceIdField.setRawInputType(InputType.TYPE_CLASS_NUMBER);
+            // A numeric keyboard does not constrain clipboard contents. Keep full
+            // credentials out of this visible field; the paste action splits them.
+            deviceIdField.setFilters(new InputFilter[]{(source, start, end, dest, from, to) -> {
+                if (end <= start) return null;
+                if (end - start <= 32) {
+                    String draft = dest.subSequence(0, from).toString() + source.subSequence(start, end)
+                            + dest.subSequence(to, dest.length());
+                    if (draft.matches("(?i)\\s*(?:PV?-?)?[0-9]{0,4}[ -]?[0-9]{0,4}\\s*")) return null;
+                }
+                if (end - start > 1) deviceIdField.setError("此处仅填写设备码。完整令牌请使用「粘贴链接或令牌」。");
+                return dest.subSequence(from, to);
+            }, new InputFilter.LengthFilter(32)});
             deviceIdField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             deviceIdField.setText(draftId);
-            deviceIdField.addTextChangedListener(protectInput);
             add(card, deviceIdField, 6);
             add(card, portField, 8);
         } else {
@@ -421,7 +419,8 @@ public final class MainActivity extends Activity {
         add(card, modes, 14);
         secret = field("", true, 256);
         secret.setSingleLine(true);
-        secret.addTextChangedListener(protectInput);
+        // Some Android versions replace the password transformation in setSingleLine().
+        secret.setTransformationMethod(PasswordTransformationMethod.getInstance());
         secret.setOnEditorActionListener((v, action, event) -> {
             if (action != EditorInfo.IME_ACTION_DONE) return false;
             startControl();
@@ -448,7 +447,6 @@ public final class MainActivity extends Activity {
         if (target != null && !target.token.isEmpty()) mode(row, "token", "扫码");
         mode(row, "pin", "授权码");
         mode(row, "password", "连接密码");
-        refreshScreenProtection();
     }
 
     private void mode(LinearLayout row, String key, String title) {
@@ -707,7 +705,6 @@ public final class MainActivity extends Activity {
     private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value) {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         control = new ControlScreen(this, pc, firstContact);
-        refreshScreenProtection();
         clearForm();
         devices = null;
         target = null;
@@ -717,7 +714,10 @@ public final class MainActivity extends Activity {
         tabs = null;
         directory.leavePage();
         root.removeAllViews();
+        root.setPadding(0, 0, 0, 0);
+        immersive = new ImmersiveMode(getWindow());
         control.open(root, authMode, value);
+        root.requestApplyInsets();
     }
 
     boolean active(ControlScreen page) { return page == control; }
@@ -727,6 +727,9 @@ public final class MainActivity extends Activity {
         control = null;
         if (dialog != null) dialog.dismiss();
         page.close();
+        if (immersive != null) immersive.restore();
+        immersive = null;
+        root.requestApplyInsets();
         HomeDevice failed = pendingAccount;
         home(reason);
         if (failed != null && resumed && reason != null && (reason.startsWith("账号授权无效")
@@ -735,36 +738,19 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static void secure(Window window, boolean protect) {
-        int flag = WindowManager.LayoutParams.FLAG_SECURE;
-        if (((window.getAttributes().flags & flag) != 0) == protect) return;
-        if (protect) window.addFlags(flag);
-        else window.clearFlags(flag);
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && immersive != null) immersive.hide();
     }
 
-    // Dialog windows do not inherit FLAG_SECURE. Keep the activity and its
-    // overlay in sync, including when a browser opens and the form is cleared.
-    void refreshScreenProtection() {
-        boolean protect = privateDialog || (control != null ? !control.screenshotsAllowed()
-                : CapturePolicy.protectForm(deviceIdField == null ? null : deviceIdField.getText(),
-                        secret != null && secret.length() > 0, "token".equals(method)));
-        secure(getWindow(), protect);
-        if (dialog != null) secure(dialog.getWindow(), protect);
-    }
-
-    void present(AlertDialog window) { present(window, false); }
-
-    void present(AlertDialog window, boolean sensitive) {
+    void present(AlertDialog window) {
         dialog = window;
-        privateDialog = sensitive;
         window.setOnDismissListener(d -> {
             if (deviceChooser == window) deviceChooser = null;
             if (dialog != window) return;
             dialog = null;
-            privateDialog = false;
-            if (!isDestroyed()) refreshScreenProtection();
+            if (immersive != null && !isDestroyed()) immersive.hide();
         });
-        refreshScreenProtection();
         window.show();
         if (control == null) {
             for (int id : new int[]{AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEUTRAL}) {
@@ -787,8 +773,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (control != null) disconnect(control, "已断开连接。");
-        else if (tabs != null && tabs.selected() == Tab.ACCOUNT && directory.back()) return;
+        if (control != null) {
+            if (!control.dismissPanel()) disconnect(control, "已断开连接。");
+        } else if (tabs != null && tabs.selected() == Tab.ACCOUNT && directory.back()) return;
         else if (devices == null) home("");
         else super.onBackPressed();
     }
@@ -820,6 +807,7 @@ public final class MainActivity extends Activity {
         profile.close();
         if (control != null) control.close();
         control = null;
+        immersive = null;
         if (dialog != null) dialog.dismiss();
         super.onDestroy();
     }

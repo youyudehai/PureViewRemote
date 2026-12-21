@@ -235,4 +235,64 @@ public final class GraphDirectoryTest {
         assertFalse(failure.getMessage().contains(TOKEN));
         assertNull(failure.getCause());
     }
+
+    private static JSONObject marker(String did, int size, long when) throws Exception {
+        return item("online!" + did, "pvonline1-" + did + ".pvstatus", size)
+                .put("lastModifiedDateTime", java.time.Instant.ofEpochSecond(when).toString());
+    }
+
+    @Test public void readsStatusWithDirectoryWithoutDownloadingHeartbeats() throws Exception {
+        long now = 1800000000L;
+        Script script = listing(item("doc", LIST, 2), marker("12345678", 16, now - 150),
+                marker("87654321", 17, now), marker("FREE", 16, now + 61)).ok("{}");
+        DevicePresence seen = new DevicePresence();
+        Map<String, byte[]> files = GraphDirectory.read(TOKEN, true, script.client, seen);
+        assertEquals(1, files.size());
+        assertTrue(files.containsKey(LIST));
+        assertEquals(3, script.sent.size());
+        assertTrue(script.sent.get(1).url().toString().contains("lastModifiedDateTime"));
+        assertEquals("no-cache", script.sent.get(1).header("Cache-Control"));
+        assertEquals(DevicePresence.State.ONLINE, seen.state("12345678", now));
+        assertEquals(DevicePresence.State.OFFLINE, seen.state("12345678", now + 1));
+        assertEquals(DevicePresence.State.OFFLINE, seen.state("87654321", now));
+        assertEquals(DevicePresence.State.UNKNOWN, seen.state("FREE", now));
+        assertEquals(DevicePresence.State.UNKNOWN, seen.state("missing", now));
+    }
+
+    @Test public void periodicCheckIsMetadataOnlyAndHandlesPagingInWindowsDirectory() throws Exception {
+        long now = 1800000000L;
+        String next = CHILDREN + "$skiptoken=status";
+        Script script = new Script().ok(ROOT)
+                .ok(page(next, item("doc", LIST, 300), marker("ABCD", 16, now)))
+                .ok(page(null, item("link", LINK, 80), marker("87654321", 16, now - 600)));
+        DevicePresence reports = GraphDirectory.presence(TOKEN, false, script.client);
+        assertEquals(3, script.sent.size());
+        assertTrue(script.sent.get(0).url().toString().contains("root:/PureView"));
+        assertEquals(DevicePresence.State.ONLINE, reports.state("ABCD", now));
+        assertEquals(DevicePresence.State.OFFLINE, reports.state("87654321", now));
+        Script bad = new Script().ok(ROOT).ok(page(DRIVE + "items/other/children?",
+                marker("ABCD", 16, now)));
+        assertThrows(IOException.class, () -> GraphDirectory.presence(TOKEN, true, bad.client));
+        assertEquals(2, bad.sent.size());
+    }
+
+    @Test public void invalidMarkersNeverGrantPresenceOrBreakDiscovery() throws Exception {
+        long now = 1800000000L;
+        for (JSONObject bad : new JSONObject[] {
+                marker("12345678", 15, now), marker("12345678", 16, now).put("size", 16.2),
+                marker("12345678", 16, now).put("lastModifiedDateTime", "today"),
+                marker("12345678", 16, now).put("remoteItem", new JSONObject()),
+                marker("12345678", 16, now).put("deleted", new JSONObject()),
+                marker("12345678", 16, now).put("name", "pvonline1-12345678.pvstatus.bak"),
+                marker("12345678", 16, now).put("folder", new JSONObject())
+        }) {
+            Script script = listing(bad);
+            DevicePresence seen = GraphDirectory.presence(TOKEN, true, script.client);
+            assertEquals(DevicePresence.State.UNKNOWN, seen.state("12345678", now));
+            assertEquals(2, script.sent.size());
+        }
+        Script duplicate = listing(marker("ABCD", 16, now), marker("ABCD", 17, now));
+        assertEquals(DevicePresence.State.UNKNOWN, GraphDirectory.presence(TOKEN,true,duplicate.client)
+                .state("ABCD", now));
+    }
 }

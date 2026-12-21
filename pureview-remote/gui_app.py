@@ -307,6 +307,65 @@ class _HostEngine:
                 self.on_event(f"画质设置失败，请检查配置目录权限。{exc}")
 
 
+class _DeviceRow(Surface):
+    """A stable sidebar row. Presence and selection never recreate its buttons."""
+
+    def __init__(self, app, did, title, detail, select, connect, remove=None, credential=""):
+        super().__init__(app._recent_box, fill=INPUT_BG, radius=10, edge=None)
+        p = app._px
+        self.configure(height=p(70))
+        self.pack(fill="x", pady=(0, p(8)))
+        self.pack_propagate(False)
+        self.did, self.selected = did, False
+        if remove:
+            app._action(self, "", remove, symbol="trash", fill=INPUT_BG,
+                        fg=MUTED, pixels=29, padx=4).pack(side="right", padx=(0, p(5)))
+        self.connect = app._action(self, "", connect, symbol="arrow", fill="#283b70", fg=ACCENT,
+                                   pixels=30, padx=7)
+        self.connect.pack(side="right", padx=(p(2), p(3 if remove else 10)))
+        pc = icon(self, "screen", size=19)
+        pc.pack(side="left", padx=(p(11), p(9)))
+        labels = tk.Frame(self, bg=INPUT_BG)
+        labels.pack(side="left", expand=True, fill="x")
+        name = app._caption(labels, title, size=10, bold=True, fg=TEXT, anchor="w", width=1)
+        name.pack(fill="x")
+        def fit_name(event):
+            text = title
+            while len(text) > 1 and name.tk.call("font", "measure", name["font"], text) > event.width:
+                text = text[:-2] + "…"
+            if text != name["text"]:
+                name.configure(text=text)
+        name.bind("<Configure>", fit_name)
+        secondary = tk.Frame(labels, bg=INPUT_BG)
+        secondary.pack(fill="x", pady=(p(1 if credential else 4), 0))
+        self.status = app._caption(secondary, "", size=8)
+        self.status.pack(side="left", padx=(0, p(6)))
+        note = app._caption(secondary, detail, size=8, anchor="w", width=1)
+        note.pack(side="left", expand=True, fill="x")
+        parts = [self, pc, labels, name, secondary, self.status, note]
+        if credential:
+            hint = app._caption(labels, credential, size=8)
+            hint.pack(anchor="w")
+            parts.append(hint)
+        for part in parts:
+            part.configure(cursor="hand2")
+            part.bind("<Button-1>", lambda event: select())
+            part.bind("<Double-Button-1>", lambda event: connect())
+
+    def set_status(self, status):
+        text, fg = {"online": ("● 在线", SUCCESS), "offline": ("● 离线", MUTED)}.get(status, ("○ 未知", MUTED))
+        if text != self.status["text"]:
+            self.status.configure(text=text, fg=themed(self, fg))
+
+    def set_selected(self, selected):
+        if self.selected == selected:
+            return
+        self.selected = selected
+        self._edge = ACCENT if selected else None
+        self._draw()
+        self.connect.style(fill=PRIMARY if selected else "#283b70", fg="white" if selected else ACCENT)
+
+
 class PureViewGUI:
     def __init__(self) -> None:
         enable_dpi_awareness()
@@ -323,8 +382,8 @@ class PureViewGUI:
         self.root.configure(bg=BG)
         # Leave space for the tray/exit row and the access controls on scaled displays.
         scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
-        width = min(int(1000 * scale), self.root.winfo_screenwidth() - 40)
-        height = min(int(738 * scale), self.root.winfo_screenheight() - 84)
+        width = min(int(1090 * scale), self.root.winfo_screenwidth() - 40)
+        height = min(int(710 * scale), self.root.winfo_screenheight() - 84)
         self.root.geometry(f"{width}x{height}")
         self.root.minsize(min(int(880 * scale), width), min(590, height))
 
@@ -482,8 +541,16 @@ class PureViewGUI:
         self._history_jobs = set()
         self._diagnostics = None
         self._recent_page = 0
-        header = tk.Frame(self.root, bg=BG)
-        header.pack(fill="x", padx=p(26), pady=(p(18), p(16)))
+        main = tk.Frame(self.root, bg=BG)
+        main.pack(fill="both", expand=True, padx=p(18), pady=(p(16), 0))
+        self.sidebar = Surface(main)
+        self.sidebar.configure(width=p(258))
+        self.sidebar.pack_propagate(False)
+        self.sidebar.pack(side="left", fill="y", padx=(0, p(16)))
+        workspace = tk.Frame(main, bg=BG)
+        workspace.pack(side="right", fill="both", expand=True)
+        header = tk.Frame(workspace, bg=BG)
+        header.pack(fill="x", padx=p(3), pady=(p(2), p(15)))
         try:
             with Image.open(RESOURCE_DIR / "web" / "icon.ico") as logo:
                 self._brand = ImageTk.PhotoImage(
@@ -493,19 +560,26 @@ class PureViewGUI:
         except OSError:
             icon(header, "screen", size=32).pack(side="left", padx=(0, p(9)))
         self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
-        self._caption(header, " Remote", size=16, fg="#b4c0de").pack(side="left")
-        self._action(header, f"v{VERSION}", lambda: self._devices().about(), fg=ACCENT,
-                     pixels=24, size=8, padx=8).pack(side="left", padx=p(10), pady=(p(5), 0))
+        subtitle = self._caption(header, " Remote", size=16, fg="#b4c0de")
+        subtitle.pack(side="left")
+        version = self._action(header, f"v{VERSION}", lambda: self._devices().about(), fg=ACCENT,
+                               pixels=24, size=8, padx=8)
+        version.pack(side="left", padx=p(10), pady=(p(5), 0))
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=34).pack(side="right")
         self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=34)
         self.btn_theme.pack(side="right", padx=p(9))
-        self.btn_devices = self._action(header, "我的设备", lambda: self._devices().show(),
-                                        symbol="cloud", pixels=34, fg=ACCENT, fill="#283b70", bold=True)
-        self.btn_devices.pack(side="right")
         self.lbl_hw = self._caption(header, "正在读取显示设备…", anchor="e", width=1)
         self.lbl_hw.pack(side="right", fill="x", expand=True, padx=p(10))
         self._hardware = ()
         self.lbl_hw.bind("<Configure>", lambda event: self._fit_hardware())
+
+        def fit_header(event):
+            if event.width < p(520):
+                subtitle.pack_forget()
+            elif not subtitle.winfo_manager():
+                subtitle.pack(side="left", before=version)
+
+        header.bind("<Configure>", fit_header)
 
         footer = tk.Frame(self.root, bg=BG)
         footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
@@ -521,36 +595,34 @@ class PureViewGUI:
         self.lbl_log.pack(side="left", fill="x", expand=True)
 
         # Keep controls reachable on work areas smaller than the scaled content.
-        view = tk.Canvas(self.root, bg=BG, bd=0, highlightthickness=0, width=1, height=1)
-        view.pack(fill="both", expand=True, padx=p(24))
+        view = tk.Canvas(workspace, bg=BG, bd=0, highlightthickness=0, width=1, height=1)
+        view.pack(fill="both", expand=True)
         bar = tk.Scrollbar(
-            self.root, orient="vertical", command=view.yview, width=p(10), bd=0, highlightthickness=0
+            workspace, orient="vertical", command=view.yview, width=p(10), bd=0, highlightthickness=0
         )
         view.configure(yscrollcommand=bar.set)
         body = tk.Frame(view, bg=BG)
         content = view.create_window(0, 0, window=body, anchor="nw")
-        body.columnconfigure(0, weight=1, uniform="panel")
-        body.columnconfigure(1, weight=1, uniform="panel")
-        body.rowconfigure(0, weight=1)
-        left, right = Surface(body), Surface(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, p(9)))
-        right.grid(row=0, column=1, sticky="nsew", padx=(p(9), 0))
-        self._build_host_card(left)
-        self._build_client_card(right)
-
-        def adjust(event=None):
-            body.rowconfigure(0, minsize=view.winfo_height())
-            view.itemconfigure(content, width=view.winfo_width())
+        body.columnconfigure(0, weight=1)
+        self._client_panel, self._host_panel = Surface(body), Surface(body)
+        self._client_panel.grid(row=0, column=0, sticky="nsew", pady=(0, p(14)))
+        self._host_panel.grid(row=1, column=0, sticky="nsew")
+        self._build_host_card(self._host_panel)
+        self._build_client_card(self._client_panel)
+        self._build_sidebar(self.sidebar)
 
         def resized(event):
-            view.configure(scrollregion=(0, 0, event.width, event.height))
-            if event.height > view.winfo_height():
-                bar.place(in_=view, relx=1, x=p(6), y=0, relheight=1)
+            if event.widget is view:
+                view.itemconfigure(content, width=event.width)
+            view.configure(scrollregion=(0, 0, body.winfo_width(), body.winfo_height()))
+            if body.winfo_height() > view.winfo_height():
+                if not bar.winfo_manager():
+                    bar.pack(side="right", before=view, fill="y", padx=(p(3), 0))
             else:
-                bar.place_forget()
+                bar.pack_forget()
                 view.yview_moveto(0)
 
-        view.bind("<Configure>", adjust)
+        view.bind("<Configure>", resized)
         body.bind("<Configure>", resized)
         self.root.bind("<MouseWheel>", lambda ev: view.yview_scroll(-1 if ev.delta > 0 else 1, "units"))
         self.root.bind("<Next>", lambda ev: view.yview_scroll(1, "pages"))
@@ -568,27 +640,52 @@ class PureViewGUI:
         if event.widget is self.root:
             self._brand = self._qr_photo = None
 
+    def _columns(self, parent):
+        """Two equal columns on common sizes, stacked on narrow high-DPI displays."""
+        p = self._px
+        area = tk.Frame(parent, bg=CARD)
+        area.pack(fill="x", pady=(p(15), 0))
+        left, right = tk.Frame(area, bg=CARD), tk.Frame(area, bg=CARD)
+        left.grid(row=0, column=0, sticky="new")
+        area.columnconfigure(0, weight=1, uniform="card")
+        stacked = None
+
+        def arrange(event=None):
+            nonlocal stacked
+            narrow = event is not None and event.width < p(514)
+            if narrow == stacked:
+                return
+            stacked = narrow
+            area.columnconfigure(1, weight=0 if narrow else 1, uniform="" if narrow else "card")
+            left.grid_configure(padx=(0, 0 if narrow else p(10)))
+            right.grid(row=int(narrow), column=int(not narrow), sticky="new",
+                       padx=(0 if narrow else p(10), 0), pady=(p(14) if narrow else 0, 0))
+
+        arrange()
+        area.bind("<Configure>", arrange)
+        return left, right
+
     def _build_host_card(self, parent) -> None:
         p = self._px
         pad = tk.Frame(parent, bg=CARD)
-        pad.pack(fill="both", expand=True, padx=p(24), pady=p(23))
+        pad.pack(fill="both", expand=True, padx=p(20), pady=p(19))
         top = self._section(pad, "screen", "本机设备")
         self.btn_host_toggle = self._action(top, "暂停服务", self._toggle_host, pixels=29, fg="#cedaf1")
         self.btn_host_toggle.pack(side="right")
-        self.lbl_host_status = self._caption(pad, "●  正在启动…", fg=WARN, anchor="w", width=1)
-        self.lbl_host_status.pack(fill="x", pady=(p(7), p(16)))
-
-        hero = Surface(pad, fill=HERO, radius=12, edge="#354c90", hero=True)
+        self.lbl_host_status = self._caption(top, "●  正在启动…", fg=WARN, anchor="w", width=1)
+        self.lbl_host_status.pack(side="left", fill="x", expand=True, padx=p(16))
+        identity, settings = self._columns(pad)
+        hero = Surface(identity, fill=HERO, radius=12, edge="#354c90", hero=True)
         hero.pack(fill="x")
         text = tk.Frame(hero, bg=HERO)
-        text.pack(side="left", padx=p(18), pady=p(14))
+        text.pack(side="left", padx=p(14), pady=p(14))
         self._caption(text, "本机设备码", fg="#bacffb").pack(anchor="w")
         self.lbl_device_id = tk.Label(
             text,
             text=format_device_id(self.config.device_id),
             bg=HERO,
             fg="white",
-            font=(MONO_FAMILY, 24, "bold"),
+            font=(MONO_FAMILY, 22, "bold"),
             padx=0,
             pady=0,
             bd=0,
@@ -598,7 +695,7 @@ class PureViewGUI:
         tools.pack(anchor="w")
         self._action(
             tools,
-            "复制设备码",
+            "复制",
             self._copy_device_id,
             symbol="copy",
             fill="#334d89",
@@ -619,28 +716,30 @@ class PureViewGUI:
             padx=7,
         ).pack(side="left", padx=(p(4), 0))
 
-        line = tk.Frame(pad, bg=CARD)
-        line.pack(fill="x", pady=(p(15), p(2)))
+        line = tk.Frame(identity, bg=CARD)
+        line.pack(fill="x", pady=(p(14), p(4)))
         self._caption(line, "本机授权码", fg=TEXT, bold=True, size=10).pack(side="left")
         self.btn_copy_token = self._action(
             line, "复制完整令牌", self._copy_full_token, fill=CARD, fg=ACCENT, symbol="copy", pixels=27, padx=4
         )
         self.btn_copy_token.pack(side="right")
-        pin_row = tk.Frame(pad, bg=CARD)
+        pin_row = tk.Frame(identity, bg=CARD)
         pin_row.pack(fill="x")
+        pin_row.columnconfigure(0, weight=1)
+        self._pin_tools = tk.Frame(pin_row, bg=CARD)
+        self._pin_tools.grid(row=0, column=1, sticky="e")
         for key, title, callback in (
             ("custom", "自定义", self._set_custom_pin),
             ("refresh", "刷新", self._refresh_pin),
             ("eye", "显示", self._toggle_pin_visibility),
         ):
-            btn = self._action(pin_row, title, callback, fg="#c9d6ea", pixels=28, padx=8)
+            btn = self._action(self._pin_tools, title, callback, fg="#c9d6ea", pixels=28, padx=6, size=8)
             setattr(self, "btn_" + key, btn)
             btn.pack(side="right", padx=(p(5), 0))
-        self.lbl_pin = tk.Label(pin_row, bg=CARD, fg=TEXT, bd=0, anchor="w", height=1)
-        self.lbl_pin.pack(side="left")
+        self.lbl_pin = tk.Label(pin_row, bg=CARD, fg=TEXT, bd=0, anchor="w", width=1, height=1)
+        self.lbl_pin.grid(row=0, column=0, sticky="ew")
         self._render_pin()
-        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x", pady=(p(17), p(14)))
-        security = tk.Frame(pad, bg=CARD)
+        security = tk.Frame(settings, bg=CARD)
         security.pack(fill="x")
         icon(security, "shield", size=17).pack(side="left", padx=(0, p(6)))
         self._caption(security, "访问权限", fg=TEXT, bold=True, size=10).pack(side="left")
@@ -660,27 +759,27 @@ class PureViewGUI:
             cursor="hand2",
         )
         self.chk_unattended.pack(side="right")
-        access = tk.Frame(pad, bg=CARD)
-        access.pack(fill="x", pady=(p(11), p(17)))
+        access = tk.Frame(settings, bg=CARD)
+        access.pack(fill="x", pady=(p(10), p(14)))
         access.columnconfigure((0, 1), weight=1, uniform="access")
         self.btn_password = self._action(access, "设置连接密码", self._set_password, pixels=34)
         self.btn_password.grid(row=0, column=0, padx=(0, p(4)), sticky="ew")
         self.btn_trust = self._action(access, "长期授权", self._show_trust_list, pixels=34)
         self.btn_trust.grid(row=0, column=1, padx=(p(4), 0), sticky="ew")
         self.lbl_account_access = self._caption(
-            access, "服务运行时，同一微软账号的其他设备可直接控制本机。\n暂停服务或在「我的设备」退出账号即可停止。",
-            size=8, fg=ACCENT, anchor="w", justify="left", wraplength=p(340),
+            access, "同一微软账号的其他设备可直接控制本机。\n暂停服务或在「我的设备」退出账号即可停止。",
+            size=8, fg=ACCENT, anchor="w", justify="left", wraplength=p(242),
         )
         self.lbl_account_access.grid(row=1, column=0, columnspan=2, pady=(p(8), 0), sticky="ew")
         self.lbl_account_access.grid_remove()
         self._sync_access()
-        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
-        quality = tk.Frame(pad, bg=CARD)
-        quality.pack(fill="x", pady=(p(16), p(11)))
+        tk.Frame(settings, bg=BORDER, height=1).pack(fill="x")
+        quality = tk.Frame(settings, bg=CARD)
+        quality.pack(fill="x", pady=(p(12), p(10)))
         self._caption(quality, "默认画质", fg=TEXT, bold=True, size=10).pack(side="left")
         self.lbl_preset = self._caption(quality, "")
         self.lbl_preset.pack(side="right")
-        qrow = tk.Frame(pad, bg=CARD)
+        qrow = tk.Frame(settings, bg=CARD)
         qrow.pack(fill="x")
         qrow.columnconfigure((0, 1, 2), weight=1, uniform="presets")
         self._presets = {}
@@ -738,39 +837,56 @@ class PureViewGUI:
     def _build_client_card(self, parent) -> None:
         p = self._px
         pad = tk.Frame(parent, bg=CARD)
-        pad.pack(fill="both", expand=True, padx=p(24), pady=p(23))
-        self._section(pad, "link", "连接远程设备")
-        row = tk.Frame(pad, bg=CARD)
-        row.pack(fill="x", pady=(p(12), p(6)))
+        pad.pack(fill="both", expand=True, padx=p(20), pady=p(18))
+        heading = tk.Frame(pad, bg=CARD)
+        heading.pack(fill="x")
+        title = self._section(heading, "link", "连接远程设备")
+        title.pack(side="left")
+        methods = Surface(heading, fill=INPUT_BG, radius=9, edge=None)
+        methods.pack(side="right")
+
+        def fit_methods(event):
+            if event.width < p(390):
+                title.pack_configure(side="top")
+                methods.pack_configure(side="top", fill="x", pady=(p(8), 0))
+            else:
+                title.pack_configure(side="left")
+                methods.pack_configure(side="right", fill="none", pady=0)
+
+        heading.bind("<Configure>", fit_methods)
+        target, credentials = self._columns(pad)
+        row = tk.Frame(target, bg=CARD, height=p(26))
+        row.pack(fill="x", pady=(0, p(6)))
         self._caption(row, "对方设备码", size=10, bold=True, fg=TEXT).pack(side="left")
         self._action(
             row, "粘贴令牌", self._paste_token, fill=CARD, fg=ACCENT, symbol="paste", pixels=26, padx=4
         ).pack(side="right")
         self.var_target_id = tk.StringVar()
-        self.entry_target_id = self._entry(pad, self.var_target_id)
+        self.entry_target_id = self._entry(target, self.var_target_id)
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
         self.var_target_id.trace_add("write", self._target_changed)
-        methods = Surface(pad, fill=INPUT_BG, radius=9, edge=None)
-        methods.pack(fill="x", pady=(p(12), p(9)))
         methods.columnconfigure((0, 1, 2), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
         self._graph_profile = self._manual_choice = False
         self._methods = {}
-        for i, (key, label) in enumerate((("code", "授权码"), ("password", "连接密码"), ("account", "同账号"))):
-            btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=5)
+        for i, (key, label) in enumerate((("account", "同账号"), ("password", "连接密码"), ("code", "授权码"))):
+            btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=30, padx=12)
             btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._methods[key] = btn
-        credentials = tk.Frame(pad, bg=CARD)
-        credentials.pack(fill="x")
         credentials.columnconfigure(0, weight=1)
         self._manual_fields = tk.Frame(credentials, bg=CARD)
         self._manual_fields.grid(row=0, column=0, sticky="ew")
+        manual_head = tk.Frame(self._manual_fields, bg=CARD, height=p(26))
+        manual_head.pack(fill="x", pady=(0, p(6)))
+        manual_head.pack_propagate(False)
+        self._credential_name = self._caption(manual_head, "授权码", size=10, bold=True, fg=TEXT)
+        self._credential_name.pack(side="left")
         self.var_target_pin = tk.StringVar()
         self.entry_target_pin = self._entry(self._manual_fields, self.var_target_pin, secret=True)
         self.entry_target_pin.bind("<Return>", lambda _e: self._on_connect_click())
         self.var_remember = tk.BooleanVar(value=False)
         self.chk_remember = tk.Checkbutton(
-            self._manual_fields,
+            manual_head,
             variable=self.var_remember,
             bg=CARD,
             fg=MUTED,
@@ -782,26 +898,28 @@ class PureViewGUI:
             bd=0,
             cursor="hand2",
         )
-        self.chk_remember.pack(anchor="w", pady=(p(7), p(9)))
-        self._account_card = Surface(credentials, fill=INPUT_BG, radius=9, edge=None)
-        self._account_card.grid(row=0, column=0, sticky="ew", pady=(0, p(9)))
-        icon(self._account_card, "cloud", size=22).pack(side="left", padx=p(12))
-        self._action(self._account_card, "我的设备", lambda: self._devices().show(),
-                     fg=ACCENT, pixels=29, padx=8).pack(side="right", padx=p(10))
-        copy = tk.Frame(self._account_card, bg=INPUT_BG)
-        copy.pack(side="left", fill="x", expand=True, pady=p(13))
-        self._caption(copy, "自动验证同一微软账号", bold=True, fg=TEXT).pack(anchor="w")
-        self._caption(copy, "对方需登录同一账号并运行被控服务", size=8).pack(anchor="w", pady=(p(4), 0))
+        self.chk_remember.pack(side="right")
+        self._account_card = tk.Frame(credentials, bg=CARD)
+        self._account_card.grid(row=0, column=0, sticky="nsew")
+        account_head = tk.Frame(self._account_card, bg=CARD, height=p(26))
+        account_head.pack(fill="x", pady=(0, p(6)))
+        self._caption(account_head, "账号验证", size=10, bold=True, fg=TEXT).pack(side="left")
+        self._action(account_head, "账号管理", lambda: self._devices().show(),
+                     fg=ACCENT, fill=CARD, pixels=26, padx=4).pack(side="right")
+        notice = Surface(self._account_card, fill=INPUT_BG, radius=9, edge=None)
+        notice.pack(fill="both", expand=True)
+        icon(notice, "cloud", size=22).pack(side="left", padx=p(12))
+        copy = tk.Frame(notice, bg=INPUT_BG)
+        copy.pack(side="left", fill="x", expand=True, pady=p(5))
+        self._account_title = self._caption(copy, "自动验证同一微软账号", bold=True, fg=TEXT)
+        self._account_title.pack(anchor="w")
+        self._account_hint = self._caption(copy, "对方需登录同一账号并运行被控服务", size=8)
+        self._account_hint.pack(anchor="w", pady=(p(2), 0))
         self._change_login_method()
 
-        sizing = tk.Frame(pad, bg=CARD)
-        sizing.pack(fill="x", pady=(0, p(12)))
-        info = tk.Frame(sizing, bg=CARD)
-        info.pack(side="left", padx=(0, p(12)))
-        self._caption(info, "串流分辨率", size=10, bold=True, fg=TEXT).pack(anchor="w")
-        self._caption(info, "仅缩放视频，不改桌面分辨率", size=8).pack(anchor="w")
+        sizing, launch = self._columns(pad)
         choices = Surface(sizing, fill=INPUT_BG, radius=9, edge=None)
-        choices.pack(side="right", fill="x", expand=True)
+        choices.pack(fill="x")
         choices.columnconfigure((0, 1), weight=1, uniform="size")
         self._resolution_buttons = {}
 
@@ -817,13 +935,13 @@ class PureViewGUI:
                 )
 
         for i, (key, label) in enumerate((("remote", "被控端原画"), ("controller", "适配控制端"))):
-            option = self._action(choices, label, lambda mode=key: select_size(mode), pixels=30, padx=4)
+            option = self._action(choices, label, lambda mode=key: select_size(mode), pixels=38, padx=4)
             option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._resolution_buttons[key] = option
         select_size("remote", notify=False)
 
         self.btn_connect = self._action(
-            pad,
+            launch,
             "连接电脑",
             self._on_connect_click,
             fill=PRIMARY,
@@ -835,30 +953,58 @@ class PureViewGUI:
             symbol="arrow",
         )
         self.btn_connect.pack(fill="x")
+        self._caption(sizing, "仅缩放视频，不改被控端桌面分辨率", size=8).pack(anchor="w", pady=(p(7), 0))
         self.lbl_client_status = self._caption(
-            pad, "优先直连  ·  无法直连时自动选择中继", anchor="w", justify="left", wraplength=p(381)
+            launch, "优先直连，无法直连时自动选择中继", anchor="w", justify="left", wraplength=p(245)
         )
-        self.lbl_client_status.pack(fill="x", pady=(p(7), p(10)))
-        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
-        history = tk.Frame(pad, bg=CARD)
-        history.pack(fill="x", pady=(p(10), p(7)))
+        self.lbl_client_status.pack(fill="x", pady=(p(7), 0))
+
+    def _build_sidebar(self, parent):
+        from account_profile import build_profile
+        p = self._px
+        pad = tk.Frame(parent, bg=CARD)
+        pad.pack(fill="both", expand=True, padx=p(13), pady=p(13))
+        self.profile = build_profile(self, pad)
+        self.profile.pack(fill="x")
+        tk.Frame(pad, bg=BORDER, height=1).pack(fill="x", pady=(p(10), p(12)))
+        heading = tk.Frame(pad, bg=CARD)
+        heading.pack(fill="x", pady=(0, p(9)))
+        self.btn_devices = self._action(heading, "我的设备", lambda: self._devices().show(),
+                                        size=12, pixels=30, fg=TEXT, fill=CARD, bold=True, padx=5)
+        self.btn_devices.pack(side="left")
+        self._action(heading, "管理", lambda: self._devices().show(), fg=ACCENT, fill=CARD,
+                     pixels=30, padx=6).pack(side="right")
+        history = Surface(pad, fill=INPUT_BG, radius=10, edge=None)
+        history.pack(fill="x", pady=(0, p(12)))
+        history.columnconfigure((0, 1), weight=1, uniform="tabs")
         self._home_choice = None
         self._synced_page = 0
+        self._page_rows = 5
         self._home_tabs = {}
-        for mode, title, symbol in (("synced", "同步设备", "cloud"), ("recent", "最近连接", "history")):
+        for i, (mode, title, symbol) in enumerate((("synced", "同步设备", "cloud"), ("recent", "最近连接", "history"))):
             tab = self._action(history, title, lambda key=mode: self._home_select(key),
-                               symbol=symbol, pixels=29, padx=8, bold=True)
-            tab.pack(side="left", padx=(0, p(4)))
+                               symbol=symbol, pixels=32, padx=5, bold=True)
+            tab.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._home_tabs[mode] = tab
-        self._prev = self._action(
-            history, "上页", lambda: self._page(-1), fill=CARD, fg=ACCENT, pixels=25, padx=5
-        )
-        self._next = self._action(
-            history, "下页", lambda: self._page(1), fill=CARD, fg=ACCENT, pixels=25, padx=5
-        )
-        self._recent_hint = self._caption(history, "", size=8)
-        self._recent_box = tk.Frame(pad, bg=CARD)
+        nav = tk.Frame(pad, bg=CARD, height=p(30))
+        nav.pack(side="bottom", fill="x", pady=(p(4), 0))
+        nav.pack_propagate(False)
+        self._prev = self._action(nav, "上页", lambda: self._page(-1), fill=CARD, fg=ACCENT, pixels=26, padx=7)
+        self._next = self._action(nav, "下页", lambda: self._page(1), fill=CARD, fg=ACCENT, pixels=26, padx=7)
+        self._recent_hint = self._caption(nav, "", size=8)
+        self._recent_box = tk.Frame(pad, bg=CARD, height=1)
         self._recent_box.pack(fill="both", expand=True)
+        self._recent_box.pack_propagate(False)
+
+        def fit(event):
+            rows = max(1, min(12, event.height // p(78)))
+            if rows != self._page_rows:
+                self._synced_page = self._synced_page * self._page_rows // rows
+                self._recent_page = self._recent_page * self._page_rows // rows
+                self._page_rows = rows
+                self._refresh_recent_list()
+
+        self._recent_box.bind("<Configure>", fit)
         self._refresh_recent_list()
 
     # ---------------- Background / Callback Bridges ----------------
@@ -905,6 +1051,8 @@ class PureViewGUI:
             center = getattr(self, "_device_center", None)
             if center:
                 center.host_changed()
+                if not center.stopped:
+                    center.update_presence()
 
         self.root.after(0, _update)
 
@@ -1012,7 +1160,12 @@ class PureViewGUI:
 
     def _render_pin(self) -> None:
         pin = self.config.pin
-        size = 19 if len(pin) <= 8 else 13 if len(pin) <= 16 else 10
+        long_code = self.show_pin and len(pin) > 10
+        if hasattr(self, "_pin_tools"):
+            self._pin_tools.grid_configure(row=int(long_code))
+            self.lbl_pin.grid_configure(columnspan=2 if long_code else 1)
+        size = (18 if len(pin) <= 8 else 12 if len(pin) <= 16 else 10) if self.show_pin else (
+            14 if len(pin) <= 6 else 11)
         self.lbl_pin.configure(text=pin if self.show_pin else "•" * min(8, len(pin)),
                                font=(MONO_FAMILY, size, "bold"))
         self.btn_eye.style(text="隐藏" if self.show_pin else "显示")
@@ -1235,6 +1388,7 @@ class PureViewGUI:
         self._saved_selection = None
         self.var_target_pin.set("")
         self.var_remember.set(False)
+        self._credential_name.configure(text="连接密码" if self.var_method.get() == "password" else "授权码")
         if self.var_method.get() == "account":
             self._manual_fields.grid_remove()
             self._account_card.grid()
@@ -1248,6 +1402,9 @@ class PureViewGUI:
 
     def _target_changed(self, *_):
         raw = self.var_target_id.get().strip()
+        selected = device_history.device_id(raw)
+        for row in getattr(self, "_device_rows", ()):
+            row.set_selected(row.did == selected)
         center = getattr(self, "_device_center", None)
         if center and center.connecting and normalize_device_id(raw) != center.connecting[0]:
             center.cancel_connection()
@@ -1261,10 +1418,9 @@ class PureViewGUI:
             self.chk_remember.configure(state="disabled")
         elif "." in raw or ":" in raw:
             self.var_remember.set(False)
-            self.chk_remember.configure(state="disabled", text="使用设备码连接时可加密保存凭据")
+            self.chk_remember.configure(state="disabled", text="IP 连接无法保存")
         else:
-            what = "密码" if self.var_method.get() == "password" else "授权码"
-            self.chk_remember.configure(state="normal", text=f"在这台电脑上记住{what}（仅限私人电脑）")
+            self.chk_remember.configure(state="normal", text="记住（仅私人电脑）")
 
     def _try_parse_token_into_fields(self, raw: str) -> bool:
         parsed = parse_connect_token(raw)
@@ -1306,6 +1462,7 @@ class PureViewGUI:
 
     def _refresh_recent_list(self) -> None:
         p = self._px
+        self._device_rows = []
         for row in self._recent_box.winfo_children():
             row.destroy()
         # DeviceCenter publishes immutable snapshots on Tk. Rendering a tab
@@ -1332,109 +1489,75 @@ class PureViewGUI:
         # chose a tab or paged through their local history while it loaded.
         self._home_mode = self._home_choice or ("synced" if remote else "recent")
         synced = self._home_mode == "synced"
-        sync_title = f"同步设备  {len(remote)}" if remote else "同步设备"
+        self._account_title.configure(text="自动验证同一微软账号" if signed_in else "请先登录微软账号")
+        self._account_hint.configure(text="对方需登录同一账号并运行被控服务" if signed_in else "点击「账号管理」登录并同步设备")
         for key, tab in self._home_tabs.items():
             active = key == self._home_mode
-            title = sync_title if key == "synced" else "最近连接"
-            tab.style(text=title, fill="#283b70" if active else CARD, fg=ACCENT if active else MUTED)
-        if synced:
-            devices = sorted(remote, key=lambda did: (names[did].casefold(), did))
-        else:
-            devices = self.config.recent_devices
-        last = max(0, (len(devices) - 1) // 2)
+            tab.style(fill="#283b70" if active else INPUT_BG, fg=ACCENT if active else MUTED)
+        devices = sorted(remote, key=lambda did: (names[did].casefold(), did)) if synced else self.config.recent_devices
+        last = max(0, (len(devices) - 1) // self._page_rows)
         page = max(0, min(last, self._synced_page if synced else self._recent_page))
         if synced:
             self._synced_page = page
         else:
             self._recent_page = page
-        start = page * 2
+        start = page * self._page_rows
         for button in (self._next, self._recent_hint, self._prev):
             button.pack_forget()
         if last:
             self._next.pack(side="right")
-            self._recent_hint.configure(text=f"{page + 1}/{last + 1}")
-            self._recent_hint.pack(side="right", padx=p(2))
-            self._prev.pack(side="right")
+            self._prev.pack(side="left")
             self._prev.style(enabled=start > 0)
             self._next.style(enabled=page < last)
-        elif devices:
-            self._recent_hint.configure(text="双击设备即可连接")
-            self._recent_hint.pack(side="right")
+            self._recent_hint.configure(text=f"{page + 1} / {last + 1}")
+        else:
+            self._recent_hint.configure(text="单击填入  ·  双击连接" if devices else "")
+        self._recent_hint.pack(fill="both", expand=True)
         if not devices:
-            empty = Surface(self._recent_box, fill=INPUT_BG, radius=9, edge=None)
+            empty = Surface(self._recent_box, fill=INPUT_BG, radius=10, edge=None)
             empty.pack(fill="x")
+            icon(empty, "cloud" if synced else "history", size=25).pack(pady=(p(17), p(8)))
             if synced:
+                self._caption(empty, "暂无其他同步设备").pack()
                 self._action(empty, "管理同步", lambda: self._devices().show(), fg=ACCENT,
-                             pixels=29).pack(side="right", padx=p(12))
-                self._caption(empty, "暂无其他同步设备").pack(side="left", padx=p(14), pady=p(16))
+                             pixels=29).pack(pady=p(12))
             else:
-                self._caption(empty, "连接成功后，设备会显示在这里").pack(pady=p(21))
-        for item in devices[start : start + 2]:
-            row = Surface(self._recent_box, fill="#19253a", radius=9, edge=None)
-            row.pack(fill="x", pady=(0, p(5)))
+                self._caption(empty, "连接成功后，设备会显示在这里", size=8).pack(pady=(0, p(17)))
+        selected = device_history.device_id(self.var_target_id.get())
+        for item in devices[start : start + self._page_rows]:
             if synced:
-                self._synced_row(row, center, item, names[item])
-                continue
-            connect = lambda entry=item: self._on_recent_select(entry, connect=True)
-            self._action(
-                row,
-                "",
-                lambda entry=item: self._remove_recent(entry),
-                symbol="trash",
-                fill=row["bg"],
-                fg=MUTED,
-                pixels=30,
-                padx=7,
-            ).pack(side="right", padx=(0, p(7)))
-            self._action(row, "连接", connect, fill=row["bg"], fg=ACCENT, pixels=30, padx=8).pack(side="right")
-            pc = icon(row, "screen", size=17)
-            pc.pack(side="left", padx=(p(13), p(9)), pady=p(13))
-            did, method = item["device_id"], item["method"]
-            label = tk.Label(
-                row,
-                text=format_device_id(did),
-                font=(MONO_FAMILY, 11, "bold"),
-                bg=row["bg"],
-                fg=TEXT,
-                padx=0,
-                bd=0,
-            )
-            label.pack(side="left")
-            kind = "密码" if method == "password" else "授权码"
-            note = self._caption(row, ("已存" if item.get("protected_credential") else "需输入") + kind, size=8)
-            note.pack(side="left", padx=p(11))
-            alias = self._caption(row, names.get(did, ""), size=8, fg=ACCENT, anchor="w", width=1)
-            alias.pack(side="left", expand=True, fill="x")
-            for part in (row, pc, label, note, alias):
-                part.configure(cursor="hand2")
-                part.bind("<Button-1>", lambda ev, entry=item: self._on_recent_select(entry))
-                part.bind("<Double-Button-1>", lambda ev, callback=connect: callback())
-
+                row = self._synced_row(center, item, names[item])
+            else:
+                did = item["device_id"]
+                kind = "密码" if item["method"] == "password" else "授权码"
+                saved = ("已存" if item.get("protected_credential") else "需输入") + kind
+                alias = names.get(did)
+                row = _DeviceRow(self, did, alias or format_device_id(did), format_device_id(did) if alias else saved,
+                                 lambda entry=item: self._on_recent_select(entry),
+                                 lambda entry=item: self._on_recent_select(entry, connect=True),
+                                 lambda entry=item: self._remove_recent(entry), saved if alias else "")
+            self._device_rows.append(row)
+            row.set_selected(row.did == selected)
         if self._theme == "light":
             apply_theme(self._recent_box, self._theme)
+        self._refresh_device_status()
 
-    def _synced_row(self, row, center, did, name):
-        p = self._px
-        detail = format_device_id(did)
+    def _refresh_device_status(self):
+        # Query only the snapshot supplied on Tk, never ping from a widget.
+        center = getattr(self, "_device_center", None)
+        for row in self._device_rows:
+            row.set_status(center.device_status(row.did) if center else "unknown")
+
+    def _synced_row(self, center, did, name):
         provider = center.state.mode
-        if provider == "account_graph":
-            center.connection_buttons(row, did)
-        else:
+        detail = format_device_id(did)
+        saved = ""
+        if provider != "account_graph":
             entry = center._recent(did)
             kind = "密码" if entry["method"] == "password" else "授权码"
-            detail += "   ·   " + ("本机已存" + kind if entry.get("protected_credential") else "连接时验证")
-            self._action(row, "连接", lambda: center._connect(did), symbol="arrow", fill="#283b70",
-                         fg=ACCENT, pixels=29, padx=9).pack(side="right", padx=p(8))
-        pc = icon(row, "screen", size=18)
-        pc.pack(side="left", padx=(p(13), p(10)))
-        labels = tk.Frame(row, bg=row["bg"])
-        labels.pack(side="left", fill="x", expand=True, pady=p(5))
-        title = self._caption(labels, name, size=10, bold=True, fg=TEXT, anchor="w", width=1)
-        title.pack(fill="x")
-        details = self._caption(labels, detail, size=8, anchor="w", width=1)
-        details.pack(fill="x")
+            saved = "本机已存" + kind if entry.get("protected_credential") else "连接时验证"
 
-        def select(_, connect=False):
+        def select(connect=False):
             if provider == center.state.mode and did in center.state.items and did != self.config.device_id:
                 if connect:
                     center._connect(did)
@@ -1444,10 +1567,7 @@ class PureViewGUI:
                 else:
                     self._on_recent_select(center._recent(did))
 
-        for target in (row, pc, labels, title, details):
-            target.configure(cursor="hand2")
-            target.bind("<Button-1>", select)
-            target.bind("<Double-Button-1>", lambda event: select(event, connect=True))
+        return _DeviceRow(self, did, name, detail, select, lambda: select(True), credential=saved)
 
     def _on_recent_select(self, item: dict, *, connect=False) -> None:
         if self.client_tunnel is not None:

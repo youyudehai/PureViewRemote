@@ -1,0 +1,278 @@
+package io.pureview.remote;
+
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.text.Layout;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+
+import static io.pureview.remote.MainActivity.*;
+
+/** In-app overlay only. Outside the handle, a closed deck never consumes desktop touches. */
+final class RemoteDeck extends FrameLayout {
+    private final MainActivity ui;
+    private final DockAnchor anchor = new DockAnchor();
+    private final Handle handle;
+    private final LinearLayout panel, tools;
+    private final ScrollView scroll;
+    private final Runnable onOpen;
+    private final int panelWidth;
+    private final ArrayList<TextView> labels = new ArrayList<>();
+    final TextView summary;
+    private int safeLeft, safeTop, safeRight, safeBottom;
+    private boolean expanded;
+
+    RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect) {
+        super(ui);
+        this.ui = ui;
+        this.onOpen = onOpen;
+        panelWidth = ui.dp(340);
+        setMotionEventSplittingEnabled(false);
+        handle = new Handle();
+        addView(handle, ui.dp(48), ui.dp(48));
+        panel = ui.stack(true);
+        panel.setClickable(true);
+        panel.setPadding(ui.dp(14), ui.dp(4), ui.dp(14), ui.dp(8));
+        GradientDrawable shade = ui.shape(0xfa10192b, 22);
+        shade.setStroke(ui.dp(1), 0xff364662);
+        panel.setBackground(shade);
+        panel.setVisibility(GONE);
+        addView(panel, new LayoutParams(panelWidth, WRAP, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+
+        LinearLayout header = ui.stack(false);
+        ui.share(header, ui.label("远程控制", 18, WHITE, true));
+        TextView end = ui.button("断开", 0xff482937, 0xffffb5b9, disconnect);
+        end.setMinHeight(ui.dp(40));
+        header.addView(end);
+        TextView close = ui.button("×", 0, FADED, this::dismiss);
+        close.setTextSize(23);
+        close.setContentDescription("收起面板");
+        header.addView(close, ui.dp(46), ui.dp(48));
+        ui.add(panel, header, 0);
+        scroll = new ScrollView(ui);
+        scroll.setScrollbarFadingEnabled(false);
+        scroll.setScrollBarSize(ui.dp(2));
+        LinearLayout body = ui.stack(true);
+        scroll.addView(body, FILL, WRAP);
+        ui.add(panel, scroll, 0);
+        summary = ui.label("", 13, 0xffbcd0ef, false);
+        summary.setPadding(ui.dp(2), 0, 0, ui.dp(2));
+        ui.add(body, summary, 0);
+        tools = ui.stack(true);
+        tools.setVisibility(GONE);
+        ui.add(body, tools, 0);
+
+        setOnClickListener(v -> dismiss());
+        setClickable(false);
+        setFocusable(false);
+        setOnApplyWindowInsetsListener((view, insets) -> {
+            applyInsets(insets);
+            return insets;
+        });
+        bounds(0, 0, 0, 0);
+    }
+
+    private void applyInsets(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.systemGestures() | WindowInsets.Type.captionBar());
+            bounds(safe.left, safe.top, safe.right, safe.bottom);
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            android.view.DisplayCutout cutout = insets.getDisplayCutout();
+            int l = cutout == null ? 0 : cutout.getSafeInsetLeft();
+            int t = cutout == null ? 0 : cutout.getSafeInsetTop();
+            int r = cutout == null ? 0 : cutout.getSafeInsetRight();
+            int b = cutout == null ? 0 : cutout.getSafeInsetBottom();
+            if (Build.VERSION.SDK_INT == 29) {
+                android.graphics.Insets gestures = insets.getSystemGestureInsets();
+                l = Math.max(l, gestures.left);
+                t = Math.max(t, gestures.top);
+                r = Math.max(r, gestures.right);
+                b = Math.max(b, gestures.bottom);
+            }
+            bounds(l, t, r, b);
+        }
+    }
+
+    private void bounds(int left, int top, int right, int bottom) {
+        int gap = ui.dp(6);
+        left = Math.max(gap, left);
+        right = Math.max(gap, right);
+        top = Math.max(gap, top);
+        bottom = Math.max(gap, bottom);
+        if (left == safeLeft && right == safeRight && top == safeTop && bottom == safeBottom) return;
+        safeLeft = left;
+        safeRight = right;
+        safeTop = top;
+        safeBottom = bottom;
+        requestLayout();
+    }
+
+    @Override protected void onMeasure(int w, int h) {
+        LayoutParams p = (LayoutParams) panel.getLayoutParams();
+        p.width = Math.max(0, Math.min(panelWidth, MeasureSpec.getSize(w) - safeLeft - safeRight));
+        p.setMargins(safeLeft, safeTop, safeRight, safeBottom);
+        p.gravity = (anchor.right() ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL;
+        // Keep the shortcuts within reach on a landscape phone. The body still
+        // scrolls on shorter windows and when the user increases the font scale.
+        int caption = MeasureSpec.getSize(h) - safeTop - safeBottom < ui.dp(470) ? GONE : VISIBLE;
+        for (TextView label : labels) label.setVisibility(caption);
+        super.onMeasure(w, h);
+    }
+
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        anchor.bounds(r - l, b - t, handle.getMeasuredWidth(), safeLeft, safeTop, safeRight, safeBottom);
+        if (!handle.dragging) handle.snap(false);
+        if (expanded) {
+            // Center in the actual usable height, accounting for asymmetric notches.
+            int top = safeTop + Math.max(0, b - t - safeTop - safeBottom - panel.getHeight()) / 2;
+            panel.offsetTopAndBottom(top - panel.getTop());
+        }
+    }
+
+    void authenticated() { tools.setVisibility(VISIBLE); }
+
+    private void open() {
+        if (expanded) return;
+        onOpen.run();
+        expanded = true;
+        setClickable(true);
+        setBackgroundColor(0x54040a14);
+        handle.setVisibility(INVISIBLE);
+        panel.setVisibility(VISIBLE);
+        scroll.scrollTo(0, 0);
+        panel.announceForAccessibility("远程控制");
+    }
+
+    boolean dismiss() {
+        if (!expanded) return false;
+        expanded = false;
+        panel.setVisibility(GONE);
+        setBackgroundColor(0);
+        setClickable(false);
+        handle.setVisibility(VISIBLE);
+        return true;
+    }
+
+    LinearLayout row() {
+        LinearLayout row = ui.stack(false);
+        row.setBaselineAligned(false);
+        ui.add(tools, row, 6);
+        return row;
+    }
+
+    void label(String text) {
+        TextView caption = ui.label(text, 12, FADED, false);
+        labels.add(caption);
+        ui.add(tools, caption, 10);
+    }
+
+    TextView button(LinearLayout row, String label, Runnable action) {
+        TextView button = ui.button(label, SURFACE, WHITE, () -> {
+            if (dismiss()) action.run();
+        });
+        button.setTextSize(14);
+        button.setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED);
+        button.setPadding(0, ui.dp(5), 0, ui.dp(5));
+        ui.share(row, button);
+        return button;
+    }
+
+    void selected(TextView button, boolean active) {
+        button.setSelected(active);
+        button.setTextColor(active ? 0xffffffff : WHITE);
+        button.setBackground(ui.shape(active ? 0xff475bdd : SURFACE, 13));
+    }
+
+    private final class Handle extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int slop = ViewConfiguration.get(ui).getScaledTouchSlop();
+        private float downX, downY, originalX, originalY;
+        private boolean dragging;
+
+        Handle() {
+            super(ui);
+            setContentDescription("远控设置");
+            setFocusable(true);
+            setOnClickListener(v -> open());
+            setAlpha(.86f);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float d = getWidth() / 48f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff10192b);
+            canvas.drawCircle(24*d, 24*d, 20*d, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.3f*d);
+            paint.setColor(0xff91aaf3);
+            canvas.drawCircle(24*d, 24*d, 20*d, paint);
+            paint.setStrokeWidth(2*d);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            for (int line = 0; line < 3; line++) {
+                float y = (17 + line * 7)*d;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setColor(WHITE);
+                canvas.drawLine(15*d, y, 33*d, y, paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(MINT);
+                canvas.drawCircle((line == 1 ? 28 : 20)*d, y, 2.8f*d, paint);
+            }
+        }
+
+        void snap(boolean animate) {
+            animate().cancel();
+            if (animate) animate().x(anchor.x()).y(anchor.y()).setDuration(145).start();
+            else {
+                setX(anchor.x());
+                setY(anchor.y());
+            }
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    animate().cancel();
+                    downX = e.getRawX();
+                    downY = e.getRawY();
+                    originalX = getX();
+                    originalY = getY();
+                    dragging = false;
+                    setAlpha(1f);
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    float x = e.getRawX() - downX, y = e.getRawY() - downY;
+                    if (x*x + y*y > slop*slop) dragging = true;
+                    if (dragging) {
+                        setX(anchor.clampX(originalX + x));
+                        setY(anchor.clampY(originalY + y));
+                    }
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    boolean drop = dragging;
+                    dragging = false;
+                    setAlpha(.86f);
+                    if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) snap(true);
+                    else if (!drop) performClick();
+                    else {
+                        anchor.drop(getX(), getY());
+                        snap(true);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+}

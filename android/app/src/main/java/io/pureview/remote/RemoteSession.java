@@ -36,6 +36,7 @@ public final class RemoteSession implements AutoCloseable {
         void onAuthenticated();
         default void onInitialVideo(JSONObject config) {}
         default void onVideoState(JSONObject config, JSONObject runtime) {}
+        default void onCursor(float x, float y, boolean embedded) {}
         void onStream(JSONObject stream);
         void onVideo(byte[] packet);
         void onClosed(String safeMessage);
@@ -277,7 +278,16 @@ public final class RemoteSession implements AutoCloseable {
             if (config != null) listener.onInitialVideo(config);
             listener.onAuthenticated();
         } else if (phase == Phase.ACTIVE) {
-            if ("mobile_offer".equals(type)) {
+            if ("mobile_cursor".equals(type)) {
+                // Treat bad optional telemetry as absent. Never move the pointer on
+                // behalf of the PC or accept coordinates before authentication.
+                Object x = msg.opt("x"), y = msg.opt("y"), embedded = msg.opt("embedded");
+                if (x instanceof Number && y instanceof Number && embedded instanceof Boolean) {
+                    double nx = ((Number) x).doubleValue(), ny = ((Number) y).doubleValue();
+                    if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)
+                        listener.onCursor((float) nx, (float) ny, (Boolean) embedded);
+                }
+            } else if ("mobile_offer".equals(type)) {
                 openVideo(msg);
             } else if ("mobile_init".equals(type)) {
                 configureVideo(msg);

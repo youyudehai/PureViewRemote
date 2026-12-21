@@ -52,6 +52,16 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
     private byte[] video;
     private String reason;
     private JSONObject runtime, settings;
+    private int cursors;
+    private float cursorX, cursorY;
+    private boolean inFrame;
+
+    @Override public void onCursor(float x, float y, boolean embedded) {
+        cursors++;
+        cursorX = x;
+        cursorY = y;
+        inFrame = embedded;
+    }
 
     @Override public void onVideoState(JSONObject config, JSONObject info) {
         settings = config;
@@ -128,6 +138,41 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         int afterClose = ws.text.size();
         session.requestKeyFrame();
         assertEquals(afterClose, ws.text.size());
+    }
+
+    @Test public void cursorIsOptInAuthenticatedAndOptionalEvenAcrossTransportChanges() throws Exception {
+        begin("pin", "123456");
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("mobile_cursor"));
+        JSONObject report = new JSONObject().put("type", "mobile_cursor")
+                .put("x", .25).put("y", .875).put("embedded", false);
+        ws.receive.onMessage(ws, report.toString());
+        assertEquals(0, cursors);
+        ws.receive.onMessage(ws, OK);
+        ws.receive.onMessage(new FakeSocket(), report.toString());
+        assertEquals(0, cursors);
+        ws.receive.onMessage(ws, report.toString());
+        assertEquals(1, cursors);
+        assertEquals(.25f, cursorX, 0);
+        assertEquals(.875f, cursorY, 0);
+        assertFalse(inFrame);
+        for (Object bad : new Object[]{-0.01, 1.1, "0", true, JSONObject.NULL}) {
+            ws.receive.onMessage(ws, report.put("y", bad).toString());
+        }
+        ws.receive.onMessage(ws, report.put("y", 1).put("embedded", "false").toString());
+        ws.receive.onMessage(ws, report.put("embedded", true).put("x", -1).toString());
+        assertEquals(1, cursors);
+        assertEquals(0, closures);
+        ws.receive.onMessage(ws, "{\"type\":\"mobile_wss\"}");
+        ws.receive.onMessage(ws, STREAM);
+        ws.receive.onMessage(ws, report.put("x", 0).toString());
+        assertEquals(2, cursors);
+        assertEquals(0, cursorX, 0);
+        assertEquals(1, cursorY, 0);
+        assertTrue(inFrame);
+        assertTrue(ws.packets.isEmpty());
+        session.close();
+        ws.receive.onMessage(ws, report.toString());
+        assertEquals(2, cursors);
     }
 
     @Test public void invalidOfferFallsBackOnceWithoutReauthOrArbitraryUdp() throws Exception {

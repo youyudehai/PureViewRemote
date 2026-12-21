@@ -1,7 +1,7 @@
 """Shared product identity for the app, portable package and Windows resources."""
 
 PRODUCT_NAME = "PureView Remote"
-VERSION = "2.4"
+VERSION = "2.5"
 # Public identifier for the desktop and Android OAuth clients. No app secret.
 MICROSOFT_CLIENT_ID = "ab64d775-7820-4051-ab0b-bf7dfb721a63"
 
