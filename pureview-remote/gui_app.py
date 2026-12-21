@@ -741,19 +741,24 @@ class PureViewGUI:
         self.var_target_id.trace_add("write", self._target_changed)
         methods = Surface(pad, fill=INPUT_BG, radius=9, edge=None)
         methods.pack(fill="x", pady=(p(12), p(9)))
-        methods.columnconfigure((0, 1), weight=1, uniform="method")
+        methods.columnconfigure((0, 1, 2), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
         self._methods = {}
-        for i, (key, label) in enumerate((("code", "授权码"), ("password", "连接密码 · 无人值守"))):
+        for i, (key, label) in enumerate((("code", "授权码"), ("password", "连接密码"), ("account", "同账号"))):
             btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=5)
             btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._methods[key] = btn
+        credentials = tk.Frame(pad, bg=CARD)
+        credentials.pack(fill="x")
+        credentials.columnconfigure(0, weight=1)
+        self._manual_fields = tk.Frame(credentials, bg=CARD)
+        self._manual_fields.grid(row=0, column=0, sticky="ew")
         self.var_target_pin = tk.StringVar()
-        self.entry_target_pin = self._entry(pad, self.var_target_pin, secret=True)
+        self.entry_target_pin = self._entry(self._manual_fields, self.var_target_pin, secret=True)
         self.entry_target_pin.bind("<Return>", lambda _e: self._on_connect_click())
         self.var_remember = tk.BooleanVar(value=False)
         self.chk_remember = tk.Checkbutton(
-            pad,
+            self._manual_fields,
             variable=self.var_remember,
             bg=CARD,
             fg=MUTED,
@@ -766,6 +771,15 @@ class PureViewGUI:
             cursor="hand2",
         )
         self.chk_remember.pack(anchor="w", pady=(p(7), p(9)))
+        self._account_card = Surface(credentials, fill=INPUT_BG, radius=9, edge=None)
+        self._account_card.grid(row=0, column=0, sticky="ew", pady=(0, p(9)))
+        icon(self._account_card, "cloud", size=22).pack(side="left", padx=p(12))
+        self._action(self._account_card, "我的设备", lambda: self._devices().show(),
+                     fg=ACCENT, pixels=29, padx=8).pack(side="right", padx=p(10))
+        copy = tk.Frame(self._account_card, bg=INPUT_BG)
+        copy.pack(side="left", fill="x", expand=True, pady=p(13))
+        self._caption(copy, "自动验证同一微软账号", bold=True, fg=TEXT).pack(anchor="w")
+        self._caption(copy, "被控端需开启「同账号免输码」", size=8).pack(anchor="w", pady=(p(4), 0))
         self._change_login_method()
 
         sizing = tk.Frame(pad, bg=CARD)
@@ -1174,11 +1188,40 @@ class PureViewGUI:
         if mode != self.var_method.get():
             self.var_method.set(mode)
             self._change_login_method()
+            if self.client_tunnel is None:
+                self._method_hint()
+
+    def _method_hint(self):
+        mode = self.var_method.get()
+        if mode == "account":
+            text = ("点击「连接电脑」验证同一微软账号。" if self.var_target_id.get().strip()
+                    else "请选择同步设备，或输入已同步的设备码。")
+        else:
+            text = "请输入被控端设置的连接密码。" if mode == "password" else "请输入被控端显示的授权码。"
+            self.entry_target_pin.focus_set()
+        self.lbl_client_status.configure(text=text, fg=themed(self.root, MUTED))
+
+    def _select_device_method(self, did, mode):
+        # A synchronized device supplies only the target. Saved secrets belong
+        # to the explicit local history action, never an account fallback.
+        self.var_method.set(mode)
+        self._change_login_method()
+        self.var_target_id.set(format_device_id(did))
+        self._method_hint()
 
     def _change_login_method(self) -> None:
+        center = getattr(self, "_device_center", None)
+        if center and center.connecting:
+            center.cancel_connection()
         self._saved_selection = None
         self.var_target_pin.set("")
         self.var_remember.set(False)
+        if self.var_method.get() == "account":
+            self._manual_fields.grid_remove()
+            self._account_card.grid()
+        else:
+            self._account_card.grid_remove()
+            self._manual_fields.grid()
         for key, btn in self._methods.items():
             selected = key == self.var_method.get()
             btn.style(fill="#2a3e65" if selected else INPUT_BG, fg=TEXT if selected else MUTED)
@@ -1186,12 +1229,18 @@ class PureViewGUI:
 
     def _target_changed(self, *_):
         raw = self.var_target_id.get().strip()
+        center = getattr(self, "_device_center", None)
+        if center and center.connecting and normalize_device_id(raw) != center.connecting[0]:
+            center.cancel_connection()
         if self._saved_selection and self._saved_selection != (normalize_device_id(raw), self.var_method.get()):
             # A recalled credential must never follow an edited ID or pasted endpoint.
             self._saved_selection = None
             self.var_target_pin.set("")
             self.var_remember.set(False)
-        if "." in raw or ":" in raw:
+        if self.var_method.get() == "account":
+            self.var_remember.set(False)
+            self.chk_remember.configure(state="disabled")
+        elif "." in raw or ":" in raw:
             self.var_remember.set(False)
             self.chk_remember.configure(state="disabled", text="使用设备码连接时可加密保存凭据")
         else:
@@ -1332,36 +1381,39 @@ class PureViewGUI:
 
     def _synced_row(self, row, center, did, name):
         p = self._px
-        entry = center._recent(did)
-        kind = "密码" if entry["method"] == "password" else "授权码"
-        hint = "本机已存" + kind if entry.get("protected_credential") else "连接时验证"
-        if center.state.mode == "account_graph":
-            hint = "优先同账号连接"
-        self._action(row, "连接", lambda: center._connect(did), symbol="arrow", fill="#283b70",
-                     fg=ACCENT, pixels=29, padx=9).pack(side="right", padx=p(8))
+        detail = format_device_id(did)
+        provider = center.state.mode
+        if provider == "account_graph":
+            center.connection_buttons(row, did)
+        else:
+            entry = center._recent(did)
+            kind = "密码" if entry["method"] == "password" else "授权码"
+            detail += "   ·   " + ("本机已存" + kind if entry.get("protected_credential") else "连接时验证")
+            self._action(row, "连接", lambda: center._connect(did), symbol="arrow", fill="#283b70",
+                         fg=ACCENT, pixels=29, padx=9).pack(side="right", padx=p(8))
         pc = icon(row, "screen", size=18)
         pc.pack(side="left", padx=(p(13), p(10)))
         labels = tk.Frame(row, bg=row["bg"])
         labels.pack(side="left", fill="x", expand=True, pady=p(5))
         title = self._caption(labels, name, size=10, bold=True, fg=TEXT, anchor="w", width=1)
         title.pack(fill="x")
-        details = self._caption(labels, f"{format_device_id(did)}   ·   {hint}", size=8, anchor="w", width=1)
+        details = self._caption(labels, detail, size=8, anchor="w", width=1)
         details.pack(fill="x")
 
-        def fill(_):
-            if did in center.state.items and did != self.config.device_id:
-                if center.state.mode == "account_graph":
+        def select(_, connect=False):
+            if provider == center.state.mode and did in center.state.items and did != self.config.device_id:
+                if connect:
+                    center._connect(did)
+                elif provider == "account_graph":
                     if not self.client_tunnel and not center.connecting:
-                        self._change_login_method()
-                        self.var_target_id.set(format_device_id(did))
-                        self._account_status("点击连接可自动验证同一微软账号。")
+                        self._select_device_method(did, "account")
                 else:
                     self._on_recent_select(center._recent(did))
 
         for target in (row, pc, labels, title, details):
             target.configure(cursor="hand2")
-            target.bind("<Button-1>", fill)
-            target.bind("<Double-Button-1>", lambda _: center._connect(did))
+            target.bind("<Button-1>", select)
+            target.bind("<Double-Button-1>", lambda event: select(event, connect=True))
 
     def _on_recent_select(self, item: dict, *, connect=False) -> None:
         if self.client_tunnel is not None:
@@ -1438,19 +1490,27 @@ class PureViewGUI:
 
     def _prepare_account(self, did):
         self._pending_history = None
-        self._change_login_method()
-        self.var_target_id.set(format_device_id(did))
+        self._select_device_method(did, "account")
         self._account_status("正在验证同一微软账号，等待被控电脑响应…")
         self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
 
     def _on_connect_click(self) -> None:
         center = getattr(self, "_device_center", None)
         if center and center.connecting:
-            center.connecting[1].set()
-            self._account_status("正在取消同账号连接…")
+            center.cancel_connection()
             return
         if self.client_tunnel is not None:
             self._disconnect_client()
+            return
+
+        if self.var_method.get() == "account":
+            did = device_history.device_id(self.var_target_id.get().strip())
+            if not center or center.state.mode != "account_graph":
+                self._account_status("请先在「我的设备」登录微软账号，或改选连接密码、授权码。")
+            elif not did or did == self.config.device_id or did not in center.state.items:
+                self._account_status("请从同步设备中选择另一台电脑，或改选连接密码、授权码。")
+            else:
+                center._connect(did)
             return
 
         self._try_parse_token_into_fields(self.var_target_id.get().strip())
@@ -1470,10 +1530,6 @@ class PureViewGUI:
             messagebox.showwarning(
                 "设备码", "这是本机设备码，请输入被控电脑左侧显示的设备码。", parent=self.root
             )
-            return
-        if (not code and center and center.state.mode == "account_graph"
-                and not is_direct_addr and did in center.state.items):
-            center._connect(did)
             return
         if use_password and not _strong_password(code):
             messagebox.showwarning(

@@ -27,6 +27,8 @@ import java.util.Locale;
 final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteSession.Listener,
         VideoPlayer.Listener, TouchController.Listener {
     private final MainActivity ui;
+    private final SessionPreferences defaults;
+    private boolean presetConsidered;
     // pc is absent only during a first-time manual certificate preview.
     private Pairing pc;
     private final DeviceCode firstContact;
@@ -61,6 +63,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     ControlScreen(MainActivity ui, Pairing pc, DeviceCode firstContact) {
         if ((pc == null) == (firstContact == null)) throw new IllegalArgumentException();
         this.ui = ui;
+        defaults = SessionPreferences.read(ui);
         this.pc = pc;
         this.firstContact = firstContact;
         input = new TouchController(this);
@@ -83,7 +86,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     void open(FrameLayout root, String method, String secret) {
         LinearLayout page = ui.stack(true);
-        page.setKeepScreenOn(true);
+        page.setKeepScreenOn(defaults.awake);
         LinearLayout bar = ui.stack(false);
         bar.setPadding(ui.dp(14), ui.dp(3), ui.dp(6), ui.dp(3));
         ui.share(bar, title);
@@ -259,6 +262,34 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             metadata = stream;
             current.configure(stream);
         }
+        active(this::applyPreset);
+    }
+
+    // Decide once per connection. Stream reconfiguration, rotation, reconnect
+    // of the video transport and decoder retries must not undo manual changes.
+    private void applyPreset() {
+        if (presetConsidered || socket == null || metadata == null) return;
+        presetConsidered = true;
+        if (!defaults.needsPreset()) return;
+        if (video.runtime.optInt("viewer_count", -1) != 1) {
+            Toast.makeText(ui, "未确认独享画面，保留当前画质与操作方式。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (defaults.trackpad) {
+            trackpad = true;
+            pointer.setText("触控板");
+            input.setTrackpad(true);
+        }
+        if (defaults.quality != Mode.ORIGINAL) changeQuality(defaults.quality, true);
+        else applyPresetCursor();
+    }
+
+    private void applyPresetCursor() {
+        if (trackpad && socket != null && video.runtime.optInt("viewer_count") == 1
+                && !video.config.optBoolean("draw_mouse")) {
+            try { socket.sendJson(MobileQuality.settings().put("mobile_preset", true).put("draw_mouse", true)); }
+            catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
     }
 
     @Override public void onVideo(byte[] packet) {
@@ -334,7 +365,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         metrics = fps + " FPS · RTT " + latency + "\n丢帧 " + loss + " · 收帧到解码 " + decoding;
         String summary = sourceTitle() + " · " + fps + " FPS · RTT " + latency
                 + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now);
-        title.setText(summary);
+        if (defaults.stats) title.setText(summary);
         refreshHdr();
         if (selected == Mode.SMART) {
             int rate = adaptive.sample(now, elapsed, count, gaps, updates, rtt, delay,
@@ -403,6 +434,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void togglePointer() {
+        presetConsidered = true;
         if (zoomMode) zoom(false);
         trackpad = !trackpad;
         input.setTrackpad(trackpad);
@@ -478,15 +510,16 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             presets[i] = (selected == choices[i] ? "✓ " : "") + choices[i].title;
         }
         ui.present(new AlertDialog.Builder(ui).setTitle("临时画质 · 同机观看者共享")
-                .setItems(presets, (d, which) -> changeQuality(choices[which]))
+                .setItems(presets, (d, which) -> changeQuality(choices[which], false))
                 .setNegativeButton("取消", null).create());
     }
 
-    private void changeQuality(Mode mode) {
+    private void changeQuality(Mode mode, boolean preset) {
+        presetConsidered = true;
         if (socket == null || player == null) return;
         int ticket = ++qualityTicket;
         if (mode == Mode.RESYNC || mode == Mode.ORIGINAL) {
-            apply(mode, null);
+            apply(mode, null, false);
             return;
         }
         JSONObject display = video.runtime.optJSONObject("monitor");
@@ -498,6 +531,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             h = display.optInt("height");
         }
         if (w < 2 || h < 2) {
+            if (preset) applyPresetCursor();
             Toast.makeText(ui, "正在等待电脑报告画面尺寸，请稍后重试。", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -505,19 +539,21 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         player.choose(mode, w, h, original.optString("codec", "hevc"),
                 original.optInt("bitrate_mbps", 15), plan -> {
                     if (!ui.active(this) || ticket != qualityTicket || socket == null) return;
+                    if (preset && video.runtime.optInt("viewer_count") != 1) return;
                     if (plan == null) {
+                        if (preset) applyPresetCursor();
                         Toast.makeText(ui, "手机未报告该尺寸和帧率的硬解能力，请尝试较低档位或兼容模式。", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    apply(mode, plan);
+                    apply(mode, plan, preset);
                 });
     }
 
-    private void apply(Mode mode, MobileQuality plan) {
+    private void apply(Mode mode, MobileQuality plan, boolean preset) {
         if (socket == null) return;
         try {
             // Manually retry the decoder even if the PC sees no settings change.
-            boolean retry = mode == Mode.RESYNC || status.isShown();
+            boolean retry = !preset && (mode == Mode.RESYNC || status.isShown());
             if (retry) {
                 synchronized (decoderLock) {
                     if (metadata != null && player != null) player.configure(metadata, true);
@@ -528,6 +564,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 JSONObject patch = mode == Mode.ORIGINAL
                         ? MobileQuality.restore(initialVideo, trackpad)
                         : plan.patch(trackpad || !socket.isUdpVideo());
+                if (preset) patch.put("mobile_preset", true);
                 selected = mode;
                 adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"));
                 socket.sendJson(patch);

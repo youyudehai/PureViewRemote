@@ -1,0 +1,34 @@
+package io.pureview.remote;
+
+import org.junit.Test;
+import static org.junit.Assert.*;
+import static io.pureview.remote.MobileQuality.Mode;
+import static io.pureview.remote.SessionPreferences.Theme;
+
+public class SessionPreferencesTest {
+    @Test public void originalDefaultsDoNotRequestAnEncoderChange() {
+        SessionPreferences defaults = SessionPreferences.DEFAULTS;
+        assertEquals(Mode.ORIGINAL, defaults.quality);
+        assertFalse(defaults.needsPreset());
+        assertFalse(defaults.trackpad);
+        assertTrue(defaults.stats);
+        assertTrue(defaults.awake);
+    }
+
+    @Test public void systemAndManualColorsAreIndependentFromPlayback() {
+        for (boolean night : new boolean[]{true, false}) {
+            assertEquals(!night, SessionPreferences.DEFAULTS.light(night));
+            assertTrue(new SessionPreferences(Theme.LIGHT, Mode.SMART, true, false, false).light(night));
+            assertFalse(new SessionPreferences(Theme.DARK, Mode.UHD, false, true, false).light(night));
+        }
+    }
+
+    @Test public void resyncIsNeverAppliedAsAStartupPreset() {
+        for (Mode mode : Mode.values()) {
+            SessionPreferences p = new SessionPreferences(Theme.DARK, mode, false, false, false);
+            assertEquals(mode == Mode.RESYNC ? Mode.ORIGINAL : mode, p.quality);
+            assertEquals(mode != Mode.ORIGINAL && mode != Mode.RESYNC, p.needsPreset());
+        }
+        assertTrue(new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, false, false).needsPreset());
+    }
+}

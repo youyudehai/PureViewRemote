@@ -62,6 +62,77 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         data = json.dumps({"type": "set_video", **updates}).encode()
         await self.udp._handle_ctrl_json(self.client, data)
 
+    def only_phone(self, mobile=None):
+        self.udp.clients.clear()
+        ws = AsyncMock()
+        session = server.ClientSession(ws, "127.0.0.1", mobile=mobile)
+        self.host.clients[ws] = session
+        return session
+
+    async def test_mobile_preset_over_wss_only_changes_temporary_quality_and_cursor(self):
+        phone = self.only_phone()
+        saved = replace(self.cfg.video)
+        before = self.path.read_bytes()
+        self.video.config = replace(saved, chroma="444", auto_bitrate=True, gop_seconds=3,
+                                    hdr_mode="sdr", monitor_index=2, capture_backend="ddagrab")
+        quality = dict(codec="hevc", chroma="420", width=1280, height=720, fps=30,
+                       bitrate_mbps=4, draw_mouse=True, gop_seconds=1, auto_bitrate=False)
+        expected = replace(self.video.config, **quality)
+        request = dict(type="set_video", mobile_preset=True, persist=True, **quality,
+                       hdr_mode="off", monitor_index=0, capture_backend="testsrc", preset="hq")
+        self.assertFalse(self.video.hot_bitrate)
+        await self.host._handle_json_message(phone, json.dumps(request), phone.ws)
+        self.video.restart.assert_awaited_once_with(expected)
+        self.assertEqual(self.video.config, expected)
+        self.assertEqual(self.cfg.video, saved)
+        self.assertEqual(self.host._base_fps, saved.fps)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.host.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        self.assertEqual(self.video.config, saved)
+
+    async def test_mobile_udp_cursor_preset_does_not_relax_auto_rate_guards(self):
+        phone = self.only_phone(mobile=Mock(ready=True))
+        saved = replace(self.cfg.video)
+        request = dict(type="set_video", mobile_preset=True, draw_mouse=True, hdr_mode="sdr")
+        self.assertFalse(self.video.hot_bitrate)
+        await self.host._handle_json_message(phone, json.dumps(request), phone.ws)
+        self.assertEqual(self.video.config, replace(saved, draw_mouse=True))
+        self.assertEqual(self.cfg.video, saved)
+        for extra in (dict(mobile_auto=True, bitrate_mbps=6, draw_mouse=False),
+                      dict(draw_mouse="false", monitor_index=5)):
+            await self.host._handle_json_message(phone, json.dumps({**request, **extra}), phone.ws)
+        self.video.restart.assert_awaited_once()
+        self.assertEqual(self.video.config, replace(saved, draw_mouse=True))
+
+    async def test_mobile_preset_rechecks_session_and_viewers_after_waiting_for_encoder(self):
+        phone = self.only_phone()
+        raw = '{"type":"set_video","mobile_preset":true,"fps":30,"persist":true}'
+        saved = replace(self.video.config)
+        for change in ("native", "web", "replaced"):
+            with self.subTest(change=change):
+                async with self.host._pipeline_lock:
+                    pending = asyncio.create_task(self.host._handle_json_message(phone, raw, phone.ws))
+                    await asyncio.sleep(0)
+                    self.assertFalse(pending.done())
+                    if change == "native":
+                        self.udp.clients[self.client.addr] = self.client
+                    else:
+                        ws = phone.ws if change == "replaced" else AsyncMock()
+                        self.host.clients[ws] = server.ClientSession(ws, "127.0.0.1")
+                await pending
+                self.video.restart.assert_not_awaited()
+                self.assertEqual(self.video.config, saved)
+                self.assertEqual(self.cfg.video, saved)
+                self.udp.clients.clear()
+                self.host.clients.clear()
+                self.host.clients[phone.ws] = phone
+        # An explicit manual change still follows the existing shared controls.
+        self.udp.clients[self.client.addr] = self.client
+        await self.host._handle_json_message(phone, '{"type":"set_video","fps":30}', phone.ws)
+        self.assertEqual(self.video.config.fps, 30)
+        self.assertEqual(AppConfig.load(self.path).video.fps, 30)
+
     async def test_only_monitor_changes_clear_the_selected_conversion(self):
         await self.host.apply_video_settings({"hdr_mode": "sdr"}, persist=False)
         await self.host.apply_video_settings({"fps": 30, "monitor_index": 0})

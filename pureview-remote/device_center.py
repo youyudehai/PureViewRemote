@@ -96,16 +96,23 @@ class DeviceCenter:
                 self.poll = self.root.after(90, finish)
                 return
             self.busy = False
+            if job == "account_connect" and not self.connecting:
+                # A manual attempt may already be in progress. A cancelled
+                # account worker cannot replace it or overwrite its status.
+                error = None
             previous = self.state
             self.state = self.service.state
             self.monitor.update(self.service)
             if previous.items != self.state.items or previous.mode != self.state.mode:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
-            if job == "access" and not error:
-                self.progress = value or ("同账号免输码已开启。其他设备可在同步列表中连接本机。"
-                                          if self.state.access_epoch else "同账号免输码已关闭。")
-            if job == "account_connect":
+            if job == "access":
+                if error:
+                    self.error += " 连接密码和授权码不受影响。"
+                else:
+                    self.progress = value or ("已开启同账号免输码。连接密码和授权码仍可使用。"
+                                              if self.state.access_epoch else "同账号免输码已关闭。")
+            if job == "account_connect" and self.connecting:
                 self._complete_connection(value, error)
             if job == "preview_transfer" and not error:
                 if origin and origin is self.window and self._confirm_transfer(value):
@@ -459,7 +466,7 @@ class DeviceCenter:
                                    pixels=42, bold=True, size=10, symbol="arrow")
         self.submit.pack(fill="x", pady=(p(14), 0))
         if account:
-            self.caption(second, "微软登录后可在被控端开启同账号免输码，也可使用连接密码。", fg=BLUE,
+            self.caption(second, "可在被控端开启同账号免输码，连接密码和授权码仍可使用。", fg=BLUE,
                          wraplength=p(510), justify="left").pack(anchor="w", pady=(p(10), 0))
 
     def _submit(self):
@@ -514,6 +521,8 @@ class DeviceCenter:
             self._button(actions, "关闭同账号免输码" if state.access_epoch else "开启同账号免输码",
                          self._toggle_access, fg=_OK if state.access_epoch else BLUE,
                          fill=SOFT, padx=9).pack(side="left", padx=p(4))
+            self.caption(top, "同账号免输码可与连接密码、授权码同时使用。", size=8,
+                         fg=SECONDARY).pack(anchor="w", pady=(p(8), 0))
         self._button(actions, "断开同步", self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
         self._button(actions, "切换同步方式", lambda: self._unlink(switch=True),
                      fill=CARD, fg=BLUE).pack(side="right")
@@ -579,16 +588,18 @@ class DeviceCenter:
             local = did == self.did
             if local:
                 self.caption(row, "本机", fg=_OK, bold=True).pack(side="right", padx=p(24))
+            elif self.state.mode == "account_graph":
+                self.connection_buttons(row, did)
             else:
                 self.action(row, "连接", partial(self._connect, did), symbol="arrow", fill="#283b70",
                             fg=BLUE, bold=True).pack(side="right", padx=p(3))
             labels = tk.Frame(row, bg=CARD)
             labels.pack(side="left", expand=True, fill="x", pady=p(9))
             self.caption(labels, name, size=11, bold=True, fg=INK, anchor="w").pack(fill="x")
-            saved = self._recent(did).get("protected_credential")
-            hint = "" if local else "   ·   本机已保存凭据" if saved else "   ·   连接时验证"
-            if not local and self.state.mode == "account_graph":
-                hint = "   ·   优先同账号连接"
+            hint = ""
+            if not local and self.state.mode != "account_graph":
+                saved = self._recent(did).get("protected_credential")
+                hint = "   ·   本机已保存凭据" if saved else "   ·   连接时验证"
             self.caption(labels, format_device_id(did) + hint, anchor="w").pack(fill="x", pady=(p(3), 0))
         if len(items) > 4:
             nav = tk.Frame(self.rows, bg=BG)
@@ -608,6 +619,33 @@ class DeviceCenter:
         return next((row for row in self.app.config.recent_devices if row["device_id"] == did),
                     {"device_id": did, "method": "password"})
 
+    def connection_buttons(self, row, did):
+        """Same actions on the home tab and in the full Microsoft device list."""
+        self.action(row, "同账号", partial(self.select_graph_method, did, "account"), symbol="arrow", fill="#283b70",
+                    fg=BLUE, pixels=29, padx=8, bold=True).pack(side="right", padx=self.p(6))
+        for mode, label in (("password", "连接密码"), ("code", "授权码")):
+            self.action(row, label, partial(self.select_graph_method, did, mode), fill=row["bg"], fg=BLUE,
+                        pixels=29, padx=6).pack(side="right")
+
+    def select_graph_method(self, did, mode):
+        if self.state.mode != "account_graph" or did == self.did or did not in self.state.items:
+            return
+        if mode == "account":
+            self._connect(did)
+            return
+        if self.app.client_tunnel is not None:
+            messagebox.showinfo("正在连接", "请先断开当前连接。", parent=self.window)
+            return
+        self.close()
+        self.app._select_device_method(did, mode)
+
+    def cancel_connection(self):
+        if self.connecting:
+            self.connecting[1].set()
+            self.connecting = None
+            self.app._reset_client()
+            self.app._account_status("已取消同账号连接。")
+
     def _connect(self, did):
         if did == self.did or did not in self.state.items:
             return
@@ -622,8 +660,8 @@ class DeviceCenter:
                 return
             self.close()
             cancel = threading.Event()
-            self.connecting = (did, cancel)
             self.app._prepare_account(did)
+            self.connecting = (did, cancel)
             self._run("account_connect", partial(account_host.connect, self.service, did, cancel),
                       "正在通过微软账号验证目标电脑…")
             return
@@ -637,15 +675,15 @@ class DeviceCenter:
         if cancel.is_set():
             self.app._account_status("已取消同账号连接。")
         elif error:
-            self.app._account_status(str(error))
+            self.app._account_status(f"{error} 可改选连接密码或授权码。")
         elif self.state.mode != "account_graph" or did not in self.state.items:
             self.app._account_status("账号或设备列表已更改，请重试。")
         elif result is None:
-            self.app._on_recent_select(self._recent(did), connect=True)
-            if self.app.client_tunnel is None:
-                self.app._account_status("请在对方「我的设备」开启同账号免输码，或输入远控凭据。")
+            self.app._account_status("对方未开启同账号免输码。可改选连接密码或授权码。")
         elif result.did == did:
             self.app._start_tunnel(did, "", False, account=result)
+        else:
+            self.app._account_status("设备码不匹配，请刷新同步设备后重试。")
 
     def _rename(self, did):
         old = self.state.items.get(did)
@@ -756,6 +794,7 @@ class DeviceCenter:
         prompt = (f"允许登录 {initial.account} 的 PureView 设备直接控制这台电脑？\n\n"
                   "每次连接通过 OneDrive 应用专属目录自动验证，不再输入授权码，也不需要本机确认。"
                   "请确保目录未共享，并为微软账号启用双重验证。\n\n"
+                  "连接密码和授权码仍可使用，原有确认规则不变。"
                   "服务运行时会定期检查请求。可随时在这里关闭。"
                   if enable else "关闭后将立即撤销同账号授权，断开此类连接。其他连接方式不受影响。")
         if not messagebox.askyesno(title, prompt, parent=self.window, default="no"):

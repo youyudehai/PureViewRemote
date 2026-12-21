@@ -347,13 +347,116 @@ class DeviceCenterTests(unittest.TestCase):
 
     def test_account_connect_does_not_silently_downgrade_after_bad_metadata(self):
         from cloud_errors import UserSyncError
-        from cloud_sync import Snapshot
         g, dc = self.gui, self.center
         dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
-        with patch("account_host.connect", side_effect=UserSyncError("拒绝共享目录")), \
+        with patch("account_host.connect", side_effect=UserSyncError("拒绝共享目录 [AC-SHARE]")), \
                 patch.object(g, "_on_recent_select") as previous:
             dc._connect(OTHER)
             self.drain()
-            self.assertIn("拒绝共享目录", g.lbl_client_status.cget("text"))
+            for text in ("AC-SHARE", "连接密码", "授权码"):
+                self.assertIn(text, g.lbl_client_status.cget("text"))
             self.assertFalse(dc.connecting)
             previous.assert_not_called()
+
+    def test_manual_options_from_both_graph_lists_only_prefill_the_target(self):
+        g, dc = self.gui, self.center
+        dc.started = True
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        g.config.recent_devices = [dict(device_id=OTHER, method="password", protected_credential="opaque")]
+        g._refresh_recent_list()
+        with patch("account_host.connect") as auto, patch.object(g.config, "recall_device") as recall, \
+                patch.object(self.module, "EasyTierClientTunnel") as start, \
+                patch.object(self.module.messagebox, "showwarning") as warn:
+            for mode, label, secret in (("password", "连接密码", "Test-p4ssword-912"), ("code", "授权码", "123456")):
+                g._methods["account"].invoke()
+                g.var_target_pin.set("old")
+                g.var_remember.set(True)
+                if mode == "code":
+                    dc.show()
+                    g.root.update()
+                    row = dc.rows.winfo_children()[1]
+                else:
+                    row = g._recent_box.winfo_children()[0]
+                actions = {w._text: w for w in row.winfo_children() if isinstance(w, self.module.Action)}
+                self.assertTrue({"同账号", "授权码", "连接密码"} <= actions.keys())
+                actions[label].invoke()
+                g.root.update()
+                self.assertIsNone(dc.window)
+                self.assertEqual(g.var_target_id.get(), "8765 4321")
+                self.assertEqual(g.var_method.get(), mode)
+                self.assertTrue(g._manual_fields.winfo_ismapped())
+                self.assertEqual(g.var_target_pin.get(), "")
+                self.assertFalse(g.var_remember.get())
+                g.btn_connect.invoke()
+                warn.assert_called_once()
+                start.assert_not_called()
+                g.var_target_pin.set(secret)
+                g.btn_connect.invoke()
+                start.assert_called_once()
+                params = start.call_args.kwargs
+                self.assertEqual((params["auth_code"], params["password_mode"]), (secret, mode == "password"))
+                self.assertNotIn("account_seed", params)
+                g._reset_client()
+                start.reset_mock()
+                warn.reset_mock()
+            auto.assert_not_called()
+            recall.assert_not_called()
+
+    def test_account_only_for_synced_targets_and_missing_grant_keeps_saved_password_private(self):
+        g, dc = self.gui, self.center
+        g.config.recent_devices = [dict(device_id=OTHER, method="password", protected_credential="opaque")]
+        with patch("account_host.connect", return_value=None) as auto, \
+                patch.object(g.config, "recall_device", return_value="stored-password") as recall, \
+                patch.object(self.module, "EasyTierClientTunnel") as start:
+            g._methods["account"].invoke()
+            g.var_target_id.set(OTHER)
+            g.btn_connect.invoke()
+            self.assertIn("登录微软账号", g.lbl_client_status.cget("text"))
+            dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+            for invalid in (FIRST, "44445555", "192.0.2.2"):
+                g.var_target_id.set(invalid)
+                g.btn_connect.invoke()
+            auto.assert_not_called()
+            g.var_target_id.set(OTHER)
+            g.btn_connect.invoke()
+            self.drain()
+            auto.assert_called_once()
+            self.assertTrue(g._account_card.winfo_ismapped())
+            for text in ("未开启", "连接密码", "授权码"):
+                self.assertIn(text, g.lbl_client_status.cget("text"))
+            g._methods["password"].invoke()
+            self.assertEqual(g.var_target_id.get(), "8765 4321")
+            self.assertEqual(g.var_target_pin.get(), "")
+            recall.assert_not_called()
+            start.assert_not_called()
+
+    def test_switch_to_manual_connection_ignores_late_account_result(self):
+        from account_access import Connection
+        g, dc = self.gui, self.center
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        grant = Connection(OTHER, 9555, "a"*64, "b"*24)
+        with patch("account_host.connect", return_value=grant), patch.object(self.module, "EasyTierClientTunnel") as start:
+            dc._connect(OTHER)
+            cancel = dc.connecting[1]
+            g._methods["code"].invoke()
+            self.assertTrue(cancel.is_set())
+            g.var_target_pin.set("123456")
+            g.btn_connect.invoke()
+            self.drain()
+            start.assert_called_once()
+            self.assertEqual(start.call_args.kwargs["auth_code"], "123456")
+            self.assertIs(g.client_tunnel, start.return_value)
+            self.assertEqual(g._pending_history, (OTHER, "code", ""))
+
+    def test_access_toggle_explains_alternatives_even_if_onedrive_fails(self):
+        from cloud_errors import UserSyncError
+        dc = self.center
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家"})
+        with patch("device_center.messagebox.askyesno", return_value=True) as prompt, \
+                patch.object(dc.service, "toggle_account_access", side_effect=UserSyncError("AC-SHARE")):
+            dc._toggle_access()
+            self.drain()
+            self.assertIn("AC-SHARE", dc.error)
+            for label in ("连接密码", "授权码"):
+                self.assertIn(label, prompt.call_args.args[1])
+                self.assertIn(label, dc.error)

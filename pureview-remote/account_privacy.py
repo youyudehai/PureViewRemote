@@ -5,8 +5,16 @@ from cloud_errors import UserSyncError
 import onedrive_graph as graph
 
 
-_UNKNOWN = "无法核实 OneDrive 访问权限，已停止同账号连接。（AC-ACL）"
-_SHARED = "请取消应用目录或连接文件的对外共享后再试。（AC-SHARE）"
+_GUID = re.compile(r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}")
+_CID = re.compile(r"[0-9A-Fa-f]{16}")
+
+
+def _unknown(target):
+    return UserSyncError(f"OneDrive {target}的权限信息不完整，已停止同账号连接。（AC-ACL）")
+
+
+def _shared(target, reason):
+    return UserSyncError(f"OneDrive {target}{reason}，已停止同账号连接。（AC-SHARE）")
 
 
 def _id(actor):
@@ -14,40 +22,50 @@ def _id(actor):
     return value if isinstance(value, str) and re.fullmatch(r"[!-~]{1,256}", value) else None
 
 
-def _recipient(principal, owner, app_id):
+def _recipient(principal, owner, app_id, target):
     if not isinstance(principal, dict) or len(principal) != 1:
-        raise UserSyncError(_UNKNOWN)
+        raise _unknown(target)
     if "user" in principal:
-        if not owner:
-            raise UserSyncError(_UNKNOWN)
-        if _id(principal["user"]) == owner:
+        user = _id(principal["user"])
+        if not owner or not user:
+            raise _unknown(target)
+        # Keep arbitrary identifiers opaque. Only hexadecimal CIDs and GUIDs
+        # have a fixed representation where case does not change the value.
+        if user == owner or ((_GUID.fullmatch(owner) or _CID.fullmatch(owner))
+                             and user.lower() == owner.lower()):
             return
-    if ("application" in principal and isinstance(app_id, str)
-            and re.fullmatch(r"[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}", app_id, re.I | re.ASCII)
-            and (_id(principal["application"]) or "").lower() == app_id.lower()):
-        return
-    raise UserSyncError(_SHARED)
+        raise _shared(target, "允许其他账号访问")
+    if "application" in principal:
+        application = _id(principal["application"])
+        if not application or not isinstance(app_id, str) or not _GUID.fullmatch(app_id):
+            raise _unknown(target)
+        if application.lower() == app_id.lower():
+            return
+        raise _shared(target, "允许其他应用访问")
+    raise _shared(target, "允许其他访问者访问")
 
 
-def _grant(grant, owner, app_id):
+def _grant(grant, owner, app_id, target):
     if not isinstance(grant, dict):
-        raise UserSyncError(_UNKNOWN)
-    if grant.get("link") is not None or grant.get("invitation") is not None:
-        raise UserSyncError(_SHARED)
+        raise _unknown(target)
+    if grant.get("link") is not None:
+        raise _shared(target, "存在共享链接")
+    if grant.get("invitation") is not None:
+        raise _shared(target, "存在共享邀请")
     roles = grant.get("roles")
     if not isinstance(roles, list) or not roles or any(r not in ("owner", "read", "write") for r in roles):
-        raise UserSyncError(_UNKNOWN)
+        raise _unknown(target)
     recipients = [grant[k] for k in ("grantedTo", "grantedToV2") if grant.get(k) is not None]
     for key in ("grantedToIdentities", "grantedToIdentitiesV2"):
         group = grant.get(key)
         if group is not None:
             if not isinstance(group, list) or not group:
-                raise UserSyncError(_UNKNOWN)
+                raise _unknown(target)
             recipients.extend(group)
     if not recipients:
-        raise UserSyncError(_UNKNOWN)
+        raise _unknown(target)
     for actor in recipients:
-        _recipient(actor, owner, app_id)
+        _recipient(actor, owner, app_id, target)
 
 
 def verify(item, app_id, session, token):
@@ -56,16 +74,23 @@ def verify(item, app_id, session, token):
     facet = item.get("shared")
     if facet is None:
         return
+    target = "应用目录" if isinstance(item.get("folder"), dict) else "授权文件"
     if not isinstance(facet, dict):
-        raise UserSyncError(_UNKNOWN)
-    if facet.get("scope") not in (None, "users"):
-        raise UserSyncError(_SHARED)
+        raise _unknown(target)
+    # Graph has deprecated shared.scope. A new or empty string still requires
+    # a complete permissions check, and never establishes privacy by itself.
+    scope = facet.get("scope")
+    if scope is not None:
+        if not isinstance(scope, str):
+            raise _unknown(target)
+        if scope.strip().lower() in ("anonymous", "organization"):
+            raise _shared(target, "已设为公开或组织范围")
     owner = None
     if facet.get("owner") is not None:
         identity = facet["owner"]
         owner = _id(identity.get("user")) if isinstance(identity, dict) else None
         if not owner:
-            raise UserSyncError(_UNKNOWN)
+            raise _unknown(target)
     # Neither the folder creator nor the most recent writer establishes ownership.
     url = graph._ITEMS + graph._id(item) + "/permissions"
     try:
@@ -73,19 +98,19 @@ def verify(item, app_id, session, token):
                              "Accept-Encoding": "identity", "Cache-Control": "no-cache"},
                              timeout=(5, 12), stream=True, allow_redirects=False) as response:
             if response.status_code != 200:
-                raise UserSyncError(_UNKNOWN)
+                raise _unknown(target)
             data = bytearray()
             for chunk in response.iter_content(8192):
                 if len(data) + len(chunk) > 32768:
-                    raise UserSyncError(_UNKNOWN)
+                    raise _unknown(target)
                 data.extend(chunk)
             page = graph._json(data)
     except Exception:
-        raise UserSyncError(_UNKNOWN) from None
+        raise _unknown(target) from None
     entries = page.get("value")
     if (not isinstance(entries, list) or page.get("@odata.nextLink") is not None
             or "@odata.count" in page and (type(page["@odata.count"]) is not int
                                           or page["@odata.count"] != len(entries))):
-        raise UserSyncError(_UNKNOWN)
+        raise _unknown(target)
     for grant in entries:
-        _grant(grant, owner, app_id)
+        _grant(grant, owner, app_id, target)

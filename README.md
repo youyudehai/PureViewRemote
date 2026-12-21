@@ -2,18 +2,22 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
 
-## v2.3.1 · 打开手机就能看到电脑
+## v2.3.2 · 同一台电脑，三种连接方式
 
-安卓首页将同步设备和本机配对合并为一份列表。点卡片即可连接，点「⋯」可选择手动验证。设备插画在手机本地生成，列表不显示实时在线状态。底部的「手动连接」提供设备码、扫码和粘贴入口，「账号设置」管理登录和文件来源。
+在被控电脑同时设置连接密码和同账号免输码，授权码仍然可用。Windows 主页可以切换三种方式。安卓点同步设备卡片优先使用同账号，点「⋯」直接选用连接密码或授权码。OneDrive 拒绝免输码时可手动改选，程序不会自动尝试其他凭据。
+
+手机端的设备、手动连接和账号信息使用统一配色。首页右上角的[设置](android/README.md#手机设置)可以选择主题、默认画质、操作方式、保持亮屏和性能数据显示。
+
+安卓首页将同步设备和本机配对合并为一份列表。点卡片即可连接，点「⋯」可选择手动验证。设备插画在手机本地生成，列表不显示实时在线状态。底部的「手动连接」提供设备码、扫码和粘贴入口，「账号信息」管理登录和文件来源。
 
 ### 同账号免输码
 
 1. 更新两端。被控电脑使用应用内微软登录，在「我的设备」点 **开启同账号免输码**，核对账号后确认一次。
-2. 控制端使用同一微软个人账号、相同应用 ID 和应用专属目录。Windows 在主页「同步设备」点 **连接**，安卓点首页标有「同账号连接」的卡片。无需输入远控密码、授权码或再次确认。
+2. 控制端使用同一微软个人账号、相同应用 ID 和应用专属目录。Windows 在主页「同步设备」点 **同账号**，安卓点首页标有「同账号连接」的卡片。无需输入远控密码、授权码或再次确认。
 3. 在被控端点 **关闭同账号免输码** 即可撤销。请启用微软两步验证，不要共享应用目录。普通同步文件夹、密钥模式和手动导入的设备不提供此权限。
 
 OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共享标记会核实访问权限，无法核实或存在外部共享时仍会停止连接。[设置、撤销和排查](pureview-remote/ONEDRIVE.md#同账号免输码)
@@ -42,7 +46,7 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.3.1 和 Windows v2.3.1 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.3.2 和 Windows v2.3.2 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -143,13 +147,13 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.3.2`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.3.2`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.3.3`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.3.3`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.3.2
-git push origin refs/tags/v2.3.2
+git tag v2.3.3
+git push origin refs/tags/v2.3.3
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

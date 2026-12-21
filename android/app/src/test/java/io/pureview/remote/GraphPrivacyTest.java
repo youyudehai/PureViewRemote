@@ -13,8 +13,8 @@ import static org.junit.Assert.*;
 public final class GraphPrivacyTest {
     private static final String APP = "aaaaaaaa-1234-4321-abcd-123456789abc";
     private static final String PRIVATE = "synthetic_private_value";
-    private static final String UNKNOWN = "无法核实 OneDrive 访问权限，已停止同账号连接。（AC-ACL）";
-    private static final String SHARED = "请取消应用目录或连接文件的对外共享后再试。（AC-SHARE）";
+    private static final String UNKNOWN = "的权限信息不完整，已停止同账号连接。（AC-ACL）";
+    private static final String OTHER_USER = shared("允许其他账号访问");
     private static final GraphPrivacy.Loader NO_REQUEST = url -> {
         throw new AssertionError("Unexpected permission request");
     };
@@ -36,11 +36,17 @@ public final class GraphPrivacyTest {
         return new JSONObject().put("value", new JSONArray(grants)).put("@odata.count", grants.length);
     }
 
+    private static String shared(String reason) {
+        return reason + "，已停止同账号连接。（AC-SHARE）";
+    }
+
     private static void rejected(String message, JSONObject item, GraphPrivacy.Loader loader) {
         GraphDirectory.SyncError error = assertThrows(GraphDirectory.SyncError.class,
                 () -> GraphPrivacy.verify(item, APP, loader));
-        assertEquals(message, error.getMessage());
+        assertEquals("OneDrive " + (item.has("folder") ? "应用目录" : "授权文件") + message, error.getMessage());
         assertFalse(error.getMessage().contains(PRIVATE));
+        assertFalse(error.getMessage().contains(APP));
+        assertFalse(error.getMessage().contains("alice"));
         assertNull(error.getCause());
     }
 
@@ -50,11 +56,53 @@ public final class GraphPrivacyTest {
         for (String field : new String[]{"remoteItem", "deleted"}) {
             rejected(UNKNOWN, item().put(field, new JSONObject()), NO_REQUEST);
         }
-        for (String scope : new String[]{"anonymous", "organization"}) {
-            rejected(SHARED, item().put("shared", new JSONObject().put("scope", scope)), NO_REQUEST);
+        for (String scope : new String[]{"anonymous", "organization", " \tANonyMous ", "\u3000OrGaNiZaTion\n"}) {
+            JSONObject value = item().put("shared", new JSONObject().put("scope", scope));
+            rejected(shared("已设为公开或组织范围"), value, NO_REQUEST);
+            rejected(shared("已设为公开或组织范围"), value.put("folder", new JSONObject()), NO_REQUEST);
+        }
+        for (Object scope : new Object[]{1, false, new JSONArray(), new JSONObject()}) {
+            rejected(UNKNOWN, item().put("shared", new JSONObject().put("scope", scope)), NO_REQUEST);
         }
         rejected(UNKNOWN, item().put("shared", PRIVATE), NO_REQUEST);
         rejected(UNKNOWN, item().put("id", "../" + PRIVATE), NO_REQUEST);
+    }
+
+    @Test public void deprecatedScopeNeverSubstitutesForCompletePermissions() throws Exception {
+        for (Object scope : new Object[]{JSONObject.NULL, "", " \t ", PRIVATE, "users", "unknownFutureValue"}) {
+            JSONObject source = item();
+            source.getJSONObject("shared").put("scope", scope);
+            JSONObject owner = grant("owner", actor("user", "alice"));
+            JSONObject app = grant("write", actor("application", APP));
+            for (JSONObject result : new JSONObject[]{page(), page(owner), page(owner, app), page(app)}) {
+                List<String> requests = new ArrayList<>();
+                GraphPrivacy.verify(source, APP, url -> {
+                    requests.add(url);
+                    return result;
+                });
+                assertEquals(List.of(GraphDirectory.ITEMS + "item!1/permissions"), requests);
+            }
+            rejected(OTHER_USER, source, url -> page(owner, grant("read", actor("user", PRIVATE))));
+            rejected(UNKNOWN, source, url -> page(owner).put("@odata.nextLink", PRIVATE));
+            rejected(UNKNOWN, source.put("folder", new JSONObject()), url -> { throw new IOException(PRIVATE); });
+        }
+    }
+
+    @Test public void comparesOnlyCanonicalHexOwnerIdsWithoutRegardToCase() throws Exception {
+        for (String owner : new String[]{"abcdef0123456789", "db982c8a-6c21-4eae-9a0b-aac7387cff31"}) {
+            JSONObject source = item();
+            source.getJSONObject("shared").put("owner", actor("user", owner));
+            GraphPrivacy.verify(source, APP, url -> page(grant("read", actor("user", owner.toUpperCase(java.util.Locale.ROOT)))));
+            rejected(OTHER_USER, source, url -> page(grant("read", actor("user", "0" + owner))));
+        }
+        for (String owner : new String[]{"alice", "abcde0123456789", "abcdef01234567890", "zbcdef0123456789",
+                "db982c8a6c214eae9a0baac7387cff31", "{db982c8a-6c21-4eae-9a0b-aac7387cff31}"}) {
+            JSONObject source = item();
+            source.getJSONObject("shared").put("owner", actor("user", owner));
+            GraphPrivacy.verify(source, APP, url -> page(grant("owner", actor("user", owner))));
+            String other = owner.toUpperCase(java.util.Locale.ROOT);
+            rejected(OTHER_USER, source, url -> page(grant("owner", actor("user", other))));
+        }
     }
 
     @Test public void acceptsOnlyCompleteOwnerAndAppOrEmptyPermissions() throws Exception {
@@ -72,9 +120,11 @@ public final class GraphPrivacyTest {
     }
 
     @Test public void rejectsGuestOtherAppUnknownActorAndUnverifiedOwner() throws Exception {
-        for (JSONObject actor : new JSONObject[]{actor("user", PRIVATE), actor("guest", PRIVATE),
-                actor("group", PRIVATE), actor("application", "bbbbbbbb-1234-4321-abcd-123456789abc")}) {
-            rejected(SHARED, item(), url -> page(grant("owner", actor)));
+        rejected(OTHER_USER, item(), url -> page(grant("owner", actor("user", PRIVATE))));
+        rejected(shared("允许其他应用访问"), item(),
+                url -> page(grant("write", actor("application", "bbbbbbbb-1234-4321-abcd-123456789abc"))));
+        for (String type : new String[]{"guest", "group", PRIVATE}) {
+            rejected(shared("允许其他访问者访问"), item(), url -> page(grant("owner", actor(type, PRIVATE))));
         }
         JSONObject noOwner = item().put("shared", new JSONObject()).put("createdBy", actor("user", "alice"))
                 .put("lastModifiedBy", actor("user", "alice"));
@@ -86,14 +136,15 @@ public final class GraphPrivacyTest {
     @Test public void checksEveryRecipientAndEveryGrantIncludingLegacyFields() throws Exception {
         JSONObject allowed = grant("read", actor("user", "alice"));
         JSONObject extra = actor("user", PRIVATE);
-        rejected(SHARED, item(), url -> page(allowed, grant("read", extra)));
-        rejected(SHARED, item(), url -> page(grant("read", extra).put("grantedTo", actor("user", "alice"))));
+        rejected(OTHER_USER, item(), url -> page(allowed, grant("read", extra)));
+        rejected(OTHER_USER, item(), url -> page(grant("read", extra).put("grantedTo", actor("user", "alice"))));
         for (String field : new String[]{"grantedToIdentities", "grantedToIdentitiesV2"}) {
             JSONArray identities = new JSONArray().put(actor("application", APP)).put(extra);
-            rejected(SHARED, item(), url -> page(grant("read", actor("user", "alice")).put(field, identities)));
+            rejected(OTHER_USER, item(), url -> page(grant("read", actor("user", "alice")).put(field, identities)));
         }
         for (String field : new String[]{"invitation", "link"}) {
-            rejected(SHARED, item(), url -> page(grant("write", actor("user", "alice"))
+            String reason = shared(field.equals("invitation") ? "存在共享邀请" : "存在共享链接");
+            rejected(reason, item(), url -> page(grant("write", actor("user", "alice"))
                     .put(field, new JSONObject().put("value", PRIVATE))));
         }
     }

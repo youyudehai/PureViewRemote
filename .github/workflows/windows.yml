@@ -395,6 +395,24 @@ jobs:
           [使用步骤与错误码](https://github.com/youyudehai/PureViewRemote/blob/v2.3.1/pureview-remote/ONEDRIVE.md#同账号免输码)
           NOTES
           fi
+          if [[ "$TAG" == "v2.3.2" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 三种连接方式可同时启用
+
+          - Windows 主页可选同账号、连接密码或授权码。手机点设备卡片优先同账号，点「⋯」可分别选择三种方式。同账号连接未完成时可主动改用另两种方式，不会自动提交其他凭据。
+          - 被控电脑在「我的设备」开启同账号免输码。需要使用密码时另行设置连接密码。授权码继续有效，按被控电脑的规则确认。两端请使用同一微软个人账号及应用专属目录。
+          - 改进 OneDrive 权限识别，未知的旧版共享范围会核对实际权限。AC-SHARE 会注明目录或文件与阻止原因。存在外部共享或无法核实权限时仍暂停免输码，密码和授权码可用。
+
+          ### 手机外观和常用设置
+
+          - 设备、手动连接和账号信息统一配色。点首页右上角齿轮选择跟随系统、浅色或深色，设置默认画质、直接触控或触控板、屏幕常亮、性能数据显示。
+          - 默认保持原画。手机的连接偏好在下次独享画面时生效，不修改电脑桌面分辨率。HDR 转换仍需手动开启。
+          - 请先从托盘退出旧版并替换 EXE，手机覆盖安装 APK。Windows EXE 未签名，请核对校验值。已做模拟 OneDrive 和 Android 15 离线测试，未用真实微软账号跨网联测。
+
+          [安卓界面与使用说明](https://github.com/youyudehai/PureViewRemote/blob/v2.3.2/android/README.md) · [同账号授权与排查](https://github.com/youyudehai/PureViewRemote/blob/v2.3.2/pureview-remote/ONEDRIVE.md#同账号免输码)
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

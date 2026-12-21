@@ -1,8 +1,10 @@
-# PureView Remote · Windows v2.3.1
+# PureView Remote · Windows v2.3.2
 
-[下载 Windows x64 EXE · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.1/PureViewRemote.apk) · [Windows v2.3.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3.1)
+[下载 Windows x64 EXE · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.apk) · [Windows v2.3.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3.2)
 
-**同账号免输码** 需要两端升级到 v2.3.1 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端从「同步设备」连接，手机在首页点击标有「同账号连接」的设备卡片。[设置和撤销](ONEDRIVE.md#同账号免输码)
+**三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，免输码验证失败不会触发自动重试其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
+
+**同账号免输码** 需要两端升级到 v2.3.2 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端在「同步设备」选「同账号」，手机在首页点击标有「同账号连接」的设备卡片。[设置和撤销](ONEDRIVE.md#同账号免输码)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 

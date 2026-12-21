@@ -105,6 +105,26 @@ class HomeDeviceTests(unittest.TestCase):
         self.action().invoke()
         g._on_connect_click.assert_called_once()
 
+    def test_microsoft_device_defaults_to_account_and_cannot_fall_back_to_local_history(self):
+        g = self.gui
+        g.config.recent_devices = [dict(device_id=FIRST, method="password", protected_credential="opaque")]
+        self.snapshot({FIRST: "工作站"}, mode="account_graph")
+        g.var_target_pin.set("old-pin")
+        row = g._recent_box.winfo_children()[0]
+        row.event_generate("<Button-1>", x=4, y=4)
+        self.assertEqual(g.var_target_id.get(), "1111 2222")
+        self.assertEqual(g.var_method.get(), "account")
+        self.assertEqual(g.var_target_pin.get(), "")
+        with patch.object(self.center, "_connect") as connect:
+            self.action("同账号").invoke()
+            connect.assert_called_once_with(FIRST)
+        self.center.state = Snapshot("shared", "other", {FIRST: "工作站"})
+        self.action("同账号").invoke()
+        self.action("授权码").invoke()
+        self.assertEqual(g.var_method.get(), "account")
+        g.config.recall_device.assert_not_called()
+        g._on_connect_click.assert_not_called()
+
     def test_late_refresh_respects_selection_and_keeps_pages_independent(self):
         g = self.gui
         g.config.recent_devices = [dict(device_id=did, method="password") for did in (THIRD, SECOND, FIRST)]

@@ -17,6 +17,7 @@ import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -38,6 +39,8 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
+import static io.pureview.remote.HomeDevice.Method;
+
 public final class MainActivity extends Activity {
     static final int BG = 0xff0b101c, PANEL = 0xff151e32, SURFACE = 0xff202e4b;
     static final int WHITE = 0xffedf2ff, FADED = 0xffadbcd8, MINT = 0xff72e9ce;
@@ -55,6 +58,9 @@ public final class MainActivity extends Activity {
     private EditText secret;
     private ControlScreen control;
     private DeviceHome devices;
+    private HomeTheme theme;
+    private HomeDevice manualOrigin, pendingAccount;
+    private AlertDialog deviceChooser;
     private boolean resumed;
     private AccountPanel directory;
     private TextView status;
@@ -71,6 +77,7 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
+        theme = HomeTheme.of(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT >= 35) {
@@ -104,6 +111,37 @@ public final class MainActivity extends Activity {
         setIntent(new Intent(this, MainActivity.class));
         if (control != null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false;
         return directory.redirect(callback);
+    }
+
+    HomeTheme theme() { return theme; }
+
+    void openSettings() {
+        if (devices != null && control == null) RemoteSettings.show(this);
+    }
+
+    void themeChanged() {
+        HomeTheme next = HomeTheme.of(this);
+        boolean changed = theme.light != next.light;
+        theme = next;
+        if (!changed || control != null) return;
+        if (devices != null) {
+            home(status.getVisibility() == View.VISIBLE ? status.getText().toString() : "");
+        } else {
+            // Never persist credentials to restore a form across theme changes.
+            if (deviceIdField != null) {
+                draftId = deviceIdField.getText().toString();
+                draftPort = portField.getText().toString();
+            }
+            draftMethod = method;
+            char[] text = new char[secret.length()];
+            secret.getText().getChars(0, text.length, text, 0);
+            try {
+                manual();
+                secret.setText(text, 0, text.length);
+            } finally {
+                java.util.Arrays.fill(text, (char)0);
+            }
+        }
     }
 
     int dp(int n) { return Math.round(getResources().getDisplayMetrics().density * n); }
@@ -163,15 +201,18 @@ public final class MainActivity extends Activity {
     }
 
     EditText field(String hint, boolean hidden, int limit) {
-        EditText box = new EditText(this);
+        boolean remote = control != null;
+        EditText box = new EditText(remote ? this : new ContextThemeWrapper(this, theme.dialogTheme));
         box.setInputType(InputType.TYPE_CLASS_TEXT | (hidden
                 ? InputType.TYPE_TEXT_VARIATION_PASSWORD
                 : InputType.TYPE_TEXT_FLAG_MULTI_LINE));
         box.setHint(hint);
-        box.setHintTextColor(FADED);
-        box.setTextColor(WHITE);
+        box.setHintTextColor(remote ? FADED : theme.muted);
+        box.setTextColor(remote ? WHITE : theme.ink);
         box.setTextSize(16);
-        box.setBackground(shape(BG, 12));
+        GradientDrawable boxShape = shape(remote ? BG : theme.background, 12);
+        if (!remote) boxShape.setStroke(dp(1), theme.edge);
+        box.setBackground(boxShape);
         box.setPadding(dp(14), dp(14), dp(14), dp(14));
         box.setSaveEnabled(false);
         box.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -210,6 +251,7 @@ public final class MainActivity extends Activity {
     private void home(String message) {
         clearForm();
         target = null;
+        manualOrigin = pendingAccount = null;
         draftId = draftPort = "";
         draftMethod = "pin";
         if (root.getWindowToken() != null)
@@ -236,44 +278,45 @@ public final class MainActivity extends Activity {
 
     @Override public void onConfigurationChanged(Configuration next) {
         super.onConfigurationChanged(next);
-        if (devices != null && devices.light == ((next.uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES)) home("");
+        themeChanged();
     }
 
     private void manual() {
         clearForm();
         devices = null;
         root.removeAllViews();
-        surface(BG, false);
+        surface(theme.background, theme.light);
         ScrollView scroll = new ScrollView(this);
         root.addView(scroll, FILL, FILL);
         LinearLayout body = stack(true);
         body.setPadding(dp(22), dp(28), dp(22), dp(20));
         scroll.addView(body, new FrameLayout.LayoutParams(FILL, WRAP));
         LinearLayout brand = stack(false);
-        brand.addView(button("‹  返回", SURFACE, BLUE, () -> home("")));
-        TextView title = label("手动连接", 22, WHITE, true);
+        brand.addView(button("‹  返回", theme.tint, theme.accent, () -> home("")));
+        TextView title = label("手动连接", 22, theme.ink, true);
         title.setGravity(Gravity.END);
         share(brand, title);
         add(body, brand, 0);
 
-        status = label("", 14, WARN, false);
+        status = label("", 14, theme.warning, false);
         status.setVisibility(View.GONE);
         add(body, status, 10);
 
         LinearLayout card = stack(true);
         card.setPadding(dp(18), dp(15), dp(18), dp(18));
-        card.setBackground(shape(PANEL, 22));
+        GradientDrawable border = shape(theme.paper, 22);
+        border.setStroke(dp(1), theme.edge);
+        card.setBackground(border);
         add(body, card, 15);
         if (target == null) {
             LinearLayout line = stack(false);
-            share(line, label("配对码连接", 18, WHITE, true));
+            share(line, label("配对码连接", 18, theme.ink, true));
             portField = field("电脑端口，默认 8443", false, 5);
             portField.setSingleLine(true);
             portField.setInputType(InputType.TYPE_CLASS_NUMBER);
             portField.setText(draftPort);
             portField.setVisibility(draftPort.isEmpty() ? View.GONE : View.VISIBLE);
-            TextView portButton = button(draftPort.isEmpty() ? "端口设置" : "使用默认", PANEL, BLUE, null);
+            TextView portButton = button(draftPort.isEmpty() ? "端口设置" : "使用默认", theme.paper, theme.accent, null);
             portButton.setOnClickListener(view -> {
                 boolean visible = portField.getVisibility() == View.VISIBLE;
                 if (visible) {
@@ -296,14 +339,13 @@ public final class MainActivity extends Activity {
             add(card, portField, 8);
         } else {
             LinearLayout head = stack(false);
-            share(head, label(target.mesh ? "跨网  ·  EasyTier" : "局域网  ·  Wi-Fi", 14, MINT, true));
+            share(head, label(target.mesh ? "跨网  ·  EasyTier" : "局域网  ·  Wi-Fi", 14, theme.accent, true));
             if (known(target.deviceId) != null)
-                head.addView(button("移除", PANEL, FADED, () -> remove(target)));
+                head.addView(button("移除", theme.paper, theme.muted, () -> remove(target)));
             add(card, head, 0);
-            String id = target.deviceId;
-            if (id.length() == 8) id = id.substring(0, 4) + " " + id.substring(4);
-            add(card, label(id, 24, WHITE, true), 0);
-            add(card, label("请核对电脑设备码。", 13, FADED, false), 4);
+            String id = HomeDevice.displayId(target.deviceId);
+            add(card, label(id, 24, theme.ink, true), 0);
+            add(card, label("请核对电脑设备码。", 13, theme.muted, false), 4);
         }
         LinearLayout modes = stack(false);
         add(card, modes, 14);
@@ -316,14 +358,14 @@ public final class MainActivity extends Activity {
             return true;
         });
         add(card, secret, 10);
-        showModes(modes, target == null ? draftMethod : target.token.isEmpty() ? "password" : "token");
-        add(card, button("连接电脑   →", PRIMARY, WHITE, this::startControl), 12);
-        if (target != null) add(body, button("使用配对码连接其他电脑", SURFACE, MINT, () -> fromDeviceId("")), 10);
+        showModes(modes, draftMethod);
+        add(card, button("连接电脑   →", theme.primary, 0xffffffff, this::startControl), 12);
+        if (target != null) add(body, button("使用配对码连接其他电脑", theme.tint, theme.accent, () -> fromDeviceId("")), 10);
         LinearLayout pair = stack(false);
-        share(pair, button("扫码配对", SURFACE, WHITE, this::scan));
-        share(pair, button("粘贴链接或令牌", SURFACE, BLUE, this::paste));
+        share(pair, button("扫码配对", theme.tint, theme.ink, this::scan));
+        share(pair, button("粘贴链接或令牌", theme.tint, theme.accent, this::paste));
         add(body, pair, 10);
-        add(body, label("仅在本机保存设备码、地址和证书指纹。不会保存连接密码或授权码。", 13, FADED, false), 12);
+        add(body, label("仅在本机保存设备码、地址和证书指纹。不会保存连接密码或授权码。", 13, theme.muted, false), 12);
     }
 
     private void showModes(LinearLayout row, String selected) {
@@ -341,7 +383,7 @@ public final class MainActivity extends Activity {
 
     private void mode(LinearLayout row, String key, String title) {
         boolean active = key.equals(method);
-        TextView v = button(title, active ? 0xff30457a : PANEL, active ? WHITE : FADED,
+        TextView v = button(title, active ? theme.tint : theme.paper, active ? theme.accent : theme.muted,
                 () -> {
                     if (key.equals(method)) return;
                     status.setVisibility(View.GONE);
@@ -402,6 +444,7 @@ public final class MainActivity extends Activity {
 
     void fromDeviceId(String id) {
         if (control != null) return;
+        manualOrigin = null;
         target = null;
         draftId = id;
         draftPort = "";
@@ -416,13 +459,45 @@ public final class MainActivity extends Activity {
             notice("电脑证书已变更。请向机主核实，更换证书后需移除旧配对才能重新配对。");
             return;
         }
+        manualOrigin = null;
         target = pc;
+        draftMethod = pc.token.isEmpty() ? "password" : "token";
         manual();
+    }
+
+    void prepareManual(HomeDevice device, Method choice, Pairing verified) {
+        if (!atHome() || choice == Method.ACCOUNT || !device.offers(choice)) return;
+        manualOrigin = device.synced == null ? null : device;
+        target = verified;
+        draftId = device.id;
+        draftPort = verified == null ? device.suggestedPort() : "";
+        draftMethod = choice.form();
+        manual();
+        secret.requestFocus();
+    }
+
+    /** Legacy alphanumeric IDs cannot be resolved by the numeric device-code form. */
+    void confirmLegacyPairing(HomeDevice device, Method choice, Pairing pc) {
+        if (!atHome() || !directory.validOrigin(device)) return;
+        String code = CertificatePreview.safetyCode(pc.pin);
+        AlertDialog check = new AlertDialog.Builder(this, theme.dialogTheme).setTitle("首次连接 · 核对电脑身份")
+                .setMessage("请在电脑端打开「扫码 → 手机流量 · 内置组网」，逐组核对安全码。无法核实时请取消。\n\n" + code)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("安全码一致，继续", (d, i) -> {
+                    if (d == deviceChooser && atHome() && directory.validOrigin(device))
+                        prepareManual(device, choice, pc);
+                }).create();
+        deviceChooser = check;
+        present(check);
+    }
+
+    boolean atHome() {
+        return devices != null && control == null && resumed && !isFinishing() && !isDestroyed();
     }
 
     /** Only called for a freshly verified, host-issued grant. Do not put the
      * credentials in the manual form, preferences or pairing history. */
-    void fromAccount(Pairing pc, String seed, String meshSecret) {
+    void fromAccount(HomeDevice device, Pairing pc, String seed, String meshSecret) {
         if (control != null || isFinishing() || isDestroyed()) return;
         if (!resumed) {
             notice("已停止后台连接，请在「我的设备」重新选择电脑。");
@@ -439,6 +514,11 @@ public final class MainActivity extends Activity {
             notice("电脑证书与已配对记录不一致，已停止账号连接。请先核实电脑身份。");
             return;
         }
+        if (!device.id.equals(pc.deviceId) || !directory.validOrigin(device)) {
+            notice("设备列表已更新，请重新选择电脑。");
+            return;
+        }
+        pendingAccount = device;
         openControl(pc, null, "account", grant);
     }
 
@@ -447,6 +527,7 @@ public final class MainActivity extends Activity {
     }
 
     void remember(Pairing pc) {
+        pendingAccount = null;
         recent.remember(pc);
         saveRecent();
         target = recent.known(pc.deviceId);
@@ -454,7 +535,7 @@ public final class MainActivity extends Activity {
     }
 
     private void remove(Pairing pc) {
-        present(new AlertDialog.Builder(this).setTitle("移除 " + pc.deviceId + "？")
+        present(new AlertDialog.Builder(this, theme.dialogTheme).setTitle("移除 " + pc.deviceId + "？")
                 .setMessage("仅清除本机保存的地址和证书指纹，已同步的电脑仍会显示。再次连接前请核对电脑身份。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("移除", (d, i) -> {
@@ -465,29 +546,61 @@ public final class MainActivity extends Activity {
     }
 
     void deviceOptions(HomeDevice device) {
-        if (devices == null || control != null) return;
+        showMethods(device, null);
+    }
+
+    void accountUnavailable(HomeDevice device, String message) {
+        directoryMessage(message);
+        if (device.offers(Method.PIN) && directory.validOrigin(device)) showMethods(device, message);
+    }
+
+    private void showMethods(HomeDevice device, String error) {
+        if (!atHome() || deviceChooser != null) return;
+        if (device.synced != null && !directory.currentRow(device)) {
+            directoryMessage("登录状态已更改，请刷新设备列表。");
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
         LinearLayout options = stack(true);
-        options.setPadding(dp(20), 0, dp(20), dp(10));
-        add(options, label(HomeDevice.displayId(device.id), 15, FADED, false), 6);
-        if (device.account) {
-            add(options, button("手动连接", SURFACE, WHITE, () -> {
-                dismissDialog();
-                directory.choose(device, true);
-            }), 12);
+        options.setPadding(dp(20), 0, dp(20), dp(12));
+        scroll.addView(options);
+        boolean retry = error != null;
+        AlertDialog chooser = new AlertDialog.Builder(this, theme.dialogTheme)
+                .setTitle(retry ? "同账号连接未完成" : device.name).setView(scroll)
+                .setNegativeButton("关闭", null).create();
+        String id = HomeDevice.displayId(device.id);
+        add(options, label(retry ? device.name + "  ·  " + id : id, 15, theme.muted, false), 6);
+        if (retry) add(options, label(error, 14, theme.warning, false), 10);
+        if (device.conflict) add(options, label("电脑证书指纹已变更。请先核实电脑身份，再移除旧配对。", 14, theme.warning, false), 10);
+        for (Method choice : Method.values()) {
+            if (!device.offers(choice) || (retry && choice == Method.ACCOUNT)) continue;
+            boolean primary = !retry && choice == device.preferred();
+            String title = retry ? "改用" + choice.label : choice.label;
+            add(options, button(title, primary ? theme.primary : theme.tint,
+                    primary ? 0xffffffff : theme.accent, () -> {
+                if (!atHome() || !chooser.isShowing() || deviceChooser != chooser) return;
+                chooser.dismiss();
+                directory.choose(device, choice);
+            }), 10);
         }
         Pairing saved = known(device.id);
-        if (saved != null) {
-            add(options, button("移除本机配对", SURFACE, WARN, () -> {
-                dismissDialog();
+        if (!retry && saved != null) {
+            add(options, button("移除本机配对", theme.paper, theme.warning, () -> {
+                if (!atHome() || !chooser.isShowing() || deviceChooser != chooser) return;
+                chooser.dismiss();
                 remove(saved);
-            }), 12);
+            }), 10);
         }
-        present(new AlertDialog.Builder(this).setTitle(device.name).setView(options)
-                .setNegativeButton("关闭", null).create());
+        deviceChooser = chooser;
+        present(chooser);
     }
 
     private void startControl() {
-        if (control != null) return;
+        if (control != null || secret == null || !resumed) return;
+        if (manualOrigin != null && !directory.validOrigin(manualOrigin)) {
+            home("登录状态或设备信息已更改，请重新选择电脑。");
+            return;
+        }
         status.setVisibility(View.GONE);
         Pairing pc = target;
         DeviceCode firstContact = null;
@@ -526,6 +639,7 @@ public final class MainActivity extends Activity {
         clearForm();
         devices = null;
         target = null;
+        manualOrigin = null;
         draftId = draftPort = "";
         surface(BG, false);
         root.removeAllViews();
@@ -539,7 +653,12 @@ public final class MainActivity extends Activity {
         control = null;
         if (dialog != null) dialog.dismiss();
         page.close();
+        HomeDevice failed = pendingAccount;
         home(reason);
+        if (failed != null && resumed && reason != null && (reason.startsWith("账号授权无效")
+                || reason.startsWith("同账号验证通过，但跨网连接失败") || reason.startsWith("无法连接电脑"))) {
+            accountUnavailable(failed, reason);
+        }
     }
 
     private static void secure(Window window, boolean protect) {
@@ -565,6 +684,7 @@ public final class MainActivity extends Activity {
         dialog = window;
         privateDialog = sensitive;
         window.setOnDismissListener(d -> {
+            if (deviceChooser == window) deviceChooser = null;
             if (dialog != window) return;
             dialog = null;
             privateDialog = false;
@@ -572,6 +692,12 @@ public final class MainActivity extends Activity {
         });
         refreshScreenProtection();
         window.show();
+        if (control == null) {
+            for (int id : new int[]{AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEUTRAL}) {
+                TextView button = window.getButton(id);
+                if (button != null) button.setTextColor(theme.accent);
+            }
+        }
     }
 
     void dismissDialog() { if (dialog != null) dialog.dismiss(); }
@@ -582,7 +708,7 @@ public final class MainActivity extends Activity {
                 getAssets().open("easytier.txt"), StandardCharsets.UTF_8))) {
             for (String line; (line = r.readLine()) != null;) text.append(line).append('\n');
         } catch (IOException missing) { text.append("https://github.com/EasyTier/EasyTier"); }
-        present(new AlertDialog.Builder(this).setTitle("EasyTier").setMessage(text)
+        present(new AlertDialog.Builder(this, theme.dialogTheme).setTitle("EasyTier").setMessage(text)
                 .setPositiveButton("关闭", null).create());
     }
 
@@ -596,6 +722,8 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         directory.resumed();
+        if (manualOrigin != null && !directory.validOrigin(manualOrigin))
+            home("登录状态或设备信息已更改，请重新选择电脑。");
     }
 
     @Override protected void onPause() {
@@ -606,6 +734,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         directory.stopped();
+        if (deviceChooser != null) deviceChooser.dismiss();
         disconnect(control, "已在进入后台时断开连接。");
         if (secret != null) secret.setText("");
         super.onStop();

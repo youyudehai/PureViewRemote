@@ -161,6 +161,47 @@ class MailboxTests(unittest.TestCase):
                 self.assertEqual(self.request.call_count, 2)
                 self.check(1, "GET", FILE + "/permissions")
 
+    def test_scope_hints_still_require_full_permissions_and_preserve_opaque_ids(self):
+        for hint in ("", "  ", None, "Users", "futureValue"):
+            for owner in ("A123B456789AB12E", APP_ID):
+                person = {"user": {"id": owner}}
+                facet = {"scope": hint, "owner": person}
+                own = {"roles": ["owner"], "grantedToV2": {"user": {"id": owner.swapcase()}}}
+                self.request.reset_mock()
+                self.request.side_effect = [info(shared=facet), reply({"value": [own]}), reply(OPEN.encode())]
+                self.assertEqual(self.box.read(), (OPEN, ONE))
+                self.check(1, "GET", FILE + "/permissions")
+                self.request.side_effect = [info(shared=facet), reply({"value": [own, OWNER]})]
+                with self.assertRaisesRegex(UserSyncError, "授权文件允许其他账号访问.*AC-SHARE"):
+                    self.box.read()
+            self.request.side_effect = [info(shared={"scope": hint}), reply(status=403)]
+            with self.assertRaisesRegex(UserSyncError, "授权文件.*AC-ACL"):
+                self.box.read()
+        self.request.side_effect = [info(shared=dict(SHARED, owner={"user": {"id": "OWNER"}})),
+                                    reply({"value": [OWNER]})]
+        with self.assertRaisesRegex(UserSyncError, "其他账号.*AC-SHARE"):
+            self.box.read()
+
+    def test_help_identifies_offending_item_and_reason_without_secrets(self):
+        for scope in (" ANONYMOUS", "Organization\n", [], 123):
+            self.request.reset_mock()
+            self.request.side_effect = [reply({"id": FOLDER, "folder": {}, "shared": {"scope": scope}})]
+            code = "AC-SHARE" if isinstance(scope, str) else "AC-ACL"
+            with self.assertRaisesRegex(UserSyncError, f"应用目录.*{code}"):
+                self.box.verify_root()
+            self.assertEqual(self.request.call_count, 1)
+        self.box.app_id = APP_ID
+        for grant, reason in (({"link": {"webUrl": DOWNLOAD}}, "共享链接"),
+                              ({"invitation": {"email": TOKEN}}, "共享邀请"),
+                              ({"roles": ["read"], "grantedTo": APP}, "其他应用"),
+                              ({"roles": ["read"], "grantedTo": {"group": {"id": TOKEN}}}, "其他访问者")):
+            self.request.side_effect = [reply({"id": FOLDER, "folder": {}, "shared": SHARED}),
+                                        reply({"value": [grant]})]
+            with self.assertRaisesRegex(UserSyncError, f"应用目录.*{reason}.*AC-SHARE") as error:
+                self.box.verify_root()
+            self.assertNotIn(TOKEN, str(error.exception))
+            self.assertNotIn("fake-never-show", str(error.exception))
+
     def test_local_invalid_inputs_never_start_oauth_or_graph(self):
         for did, folder in (("did1", FOLDER), ("abc/def", FOLDER), ("A"*33, FOLDER), ("PV1234", FOLDER),
                             ("ABCD", "../x"), ("1234", ""), ("1234", "a?x")):

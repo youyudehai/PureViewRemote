@@ -1,7 +1,6 @@
 package io.pureview.remote;
 
 import android.content.res.ColorStateList;
-import android.content.res.Configuration;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -37,16 +36,16 @@ final class DeviceHome extends LinearLayout {
         super(ui);
         this.ui = ui;
         this.directory = directory;
-        light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                != Configuration.UI_MODE_NIGHT_YES;
-        background = light ? 0xfff5f7fc : BG;
-        paper = light ? 0xffffffff : PANEL;
-        ink = light ? 0xff162342 : WHITE;
-        muted = light ? 0xff586886 : FADED;
-        accent = light ? 0xff364fcc : BLUE;
-        tint = light ? 0xffe7edff : SURFACE;
-        edge = light ? 0xffe5eaf4 : SURFACE;
-        warning = light ? 0xffa44619 : WARN;
+        HomeTheme theme = ui.theme();
+        light = theme.light;
+        background = theme.background;
+        paper = theme.paper;
+        ink = theme.ink;
+        muted = theme.muted;
+        accent = theme.accent;
+        tint = theme.tint;
+        edge = theme.edge;
+        warning = theme.warning;
         setOrientation(VERTICAL);
         setBackgroundColor(background);
 
@@ -60,7 +59,7 @@ final class DeviceHome extends LinearLayout {
         addView(list, new LayoutParams(FILL, 0, 1));
 
         LinearLayout header = ui.stack(true);
-        header.setPadding(dp(4), dp(20), dp(4), dp(4));
+        header.setPadding(dp(4), dp(14), dp(4), dp(4));
         LinearLayout brand = ui.stack(false);
         ImageView logo = new ImageView(ui);
         logo.setImageResource(R.drawable.icon);
@@ -74,6 +73,14 @@ final class DeviceHome extends LinearLayout {
         ui.share(brand, name);
         source = ui.label("", 12, muted, false);
         brand.addView(source);
+        ImageView settings = new ImageView(ui);
+        settings.setImageDrawable(icon(R.drawable.home_settings, ink));
+        settings.setContentDescription("设置");
+        settings.setScaleType(ImageView.ScaleType.CENTER);
+        settings.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), ui.shape(background, 18), null));
+        settings.setOnClickListener(v -> ui.openSettings());
+        settings.setFocusable(true);
+        brand.addView(settings, dp(48), dp(48));
         ui.add(header, brand, 0);
 
         LinearLayout heading = ui.stack(false);
@@ -92,7 +99,7 @@ final class DeviceHome extends LinearLayout {
         refresh.setCompoundDrawablesWithIntrinsicBounds(icon(R.drawable.home_refresh, accent), null, null, null);
         refresh.setCompoundDrawablePadding(dp(5));
         heading.addView(refresh);
-        ui.add(header, heading, 21);
+        ui.add(header, heading, 15);
         status = ui.label("", 14, warning, false);
         status.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setVisibility(GONE);
@@ -114,7 +121,7 @@ final class DeviceHome extends LinearLayout {
             if (directory.waitingForLogin()) directory.show();
             else ui.fromDeviceId("");
         }));
-        ui.share(navigation, tab("账号设置", R.drawable.home_account, false, directory::show));
+        ui.share(navigation, tab("账号信息", R.drawable.home_account, false, directory::show));
         addView(navigation, FILL, WRAP);
     }
 
@@ -178,7 +185,7 @@ final class DeviceHome extends LinearLayout {
         } else footer.setPadding(dp(4), dp(6), dp(4), dp(8));
         if (!linked || directory.waitingForLogin()) {
             String action = directory.waitingForLogin() ? "继续微软登录" : "登录微软账号";
-            ui.add(footer, ui.button(action, empty ? PRIMARY : tint, empty ? WHITE : accent, directory::signIn), 20);
+            ui.add(footer, ui.button(action, empty ? ui.theme().primary : tint, empty ? WHITE : accent, directory::signIn), 20);
         }
         cards.notifyDataSetChanged();
     }
@@ -201,7 +208,7 @@ final class DeviceHome extends LinearLayout {
             GradientDrawable border = ui.shape(paper, 19);
             border.setStroke(dp(1), edge);
             row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), border, null));
-            row.setOnClickListener(v -> directory.choose(device, false));
+            row.setOnClickListener(v -> directory.choose(device, device.preferred()));
             row.setFocusable(true);
             row.addView(DeviceArt.create(ui, device.id), dp(84), dp(60));
             LinearLayout details = ui.stack(true);
@@ -218,7 +225,7 @@ final class DeviceHome extends LinearLayout {
             ui.share(row, details);
 
             LinearLayout actions = ui.stack(true);
-            if (device.account || device.paired) {
+            if (device.account || device.paired || device.offers(HomeDevice.Method.PIN)) {
                 TextView more = ui.button("", paper, muted, () -> ui.deviceOptions(device));
                 more.setContentDescription("更多 · " + device.name);
                 more.setGravity(Gravity.CENTER);
@@ -228,7 +235,7 @@ final class DeviceHome extends LinearLayout {
                 ui.add(actions, more, 0);
             }
             TextView connect = ui.button(device.conflict ? "核对" : "连接", tint, accent,
-                    () -> directory.choose(device, false));
+                    () -> directory.choose(device, device.preferred()));
             connect.setContentDescription(connect.getText() + " · " + device.name);
             connect.setTextSize(14);
             connect.setMinWidth(dp(56));

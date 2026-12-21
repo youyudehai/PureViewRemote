@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,7 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
-import static io.pureview.remote.MainActivity.*;
+import static io.pureview.remote.HomeDevice.Method;
 
 /** User-selected documents and Graph are independent sources, never implicitly mixed. */
 final class AccountPanel {
@@ -39,6 +40,7 @@ final class AccountPanel {
     private final MicrosoftLogin login;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private AlertDialog panel;
+    private HomeTheme theme;
     private LinearLayout body;
     private boolean busy, disposed, checkingRedirect;
     private String nextRedirect;
@@ -57,11 +59,12 @@ final class AccountPanel {
 
     private void ensurePanel() {
         if (open()) return;
+        theme = ui.theme();
         ScrollView scroll = new ScrollView(ui);
         body = ui.stack(true);
         body.setPadding(ui.dp(21), 0, ui.dp(21), ui.dp(18));
         scroll.addView(body);
-        panel = new AlertDialog.Builder(ui).setTitle("账号设置").setView(scroll)
+        panel = new AlertDialog.Builder(ui, theme.dialogTheme).setTitle("账号信息").setView(scroll)
                 .setNegativeButton("关闭", null).create();
         ui.present(panel);
     }
@@ -173,9 +176,9 @@ final class AccountPanel {
         if (!open()) return;
         panel.setTitle("等待微软登录");
         body.removeAllViews();
-        if (!note.isEmpty()) paragraph(note, WARN);
-        paragraph("请在浏览器完成验证。看到「打开应用」时，选择 PureView Remote。回到此处后会自动继续。", WHITE);
-        paragraph("如果浏览器没有返回授权结果，可改用 Chrome 或三星浏览器重新登录。新登录会替换上一次请求。", FADED);
+        if (!note.isEmpty()) paragraph(note, theme.warning);
+        paragraph("请在浏览器完成验证。看到「打开应用」时，选择 PureView Remote。回到此处后会自动继续。", theme.ink);
+        paragraph("如果浏览器没有返回授权结果，可改用 Chrome 或三星浏览器重新登录。新登录会替换上一次请求。", theme.muted);
         action("换个浏览器登录", () -> startBrowser(login::retryBrowser, true));
         action("取消本次登录", () -> stopWaiting("已取消本次微软登录。"));
     }
@@ -238,8 +241,8 @@ final class AccountPanel {
     }
 
     private void signInOptions() {
-        ui.add(body, ui.button("登录微软账号", PRIMARY, WHITE, this::signIn), 10);
-        paragraph("使用与电脑相同的个人微软账号。默认读取 OneDrive 应用专属目录，选择同账号连接时也会写入临时请求。", FADED);
+        ui.add(body, ui.button("登录微软账号", theme.primary, 0xffffffff, this::signIn), 10);
+        paragraph("使用与电脑相同的个人微软账号。默认读取 OneDrive 应用专属目录，选择同账号连接时也会写入临时请求。", theme.muted);
         action("高级登录设置", this::configure);
     }
 
@@ -248,7 +251,7 @@ final class AccountPanel {
     }
 
     private void action(String label, Runnable task) {
-        ui.add(body, ui.button(label, SURFACE, WHITE, task), 10);
+        ui.add(body, ui.button(label, theme.tint, theme.ink, task), 10);
     }
 
     // Only a successful Graph read of this exact app-folder session supplies a version.
@@ -277,19 +280,28 @@ final class AccountPanel {
             ui.directoryMessage(message);
             return;
         }
-        panel.setTitle("账号设置");
+        panel.setTitle("账号信息");
         body.removeAllViews();
         boolean online = login.enabled(), files = local.enabled();
-        if (!message.isEmpty()) paragraph(message, WARN);
+        if (!message.isEmpty()) paragraph(message, theme.warning);
+        LinearLayout profile = ui.stack(true);
+        profile.setBackground(ui.shape(theme.background, 16));
+        profile.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(14));
+        String state = !online ? "未登录" : validCatalog() ? "已登录" : "已保存登录信息";
+        ui.add(profile, ui.label("微软账号  ·  " + state, 17, theme.ink, true), 0);
+        String path = online ? login.appFolder() ? "OneDrive 应用专属目录" : "Windows 同步目录"
+                : files ? "已选 OneDrive 文件" : "未关联设备目录";
+        ui.add(profile, ui.label(path, 14, theme.muted, false), 5);
+        if (validCatalog()) ui.add(profile, ui.label("已同步 " + catalog.size() + " 台设备", 14, theme.accent, false), 5);
+        ui.add(body, profile, 8);
         if (online) {
-            paragraph("微软账号 · " + (login.appFolder() ? "应用专属目录" : "Windows 同步目录"), MINT);
-            if (login.appFolder()) paragraph("在电脑端「我的设备」开启同账号免输码后，点击设备即可连接。也可在设备的更多菜单中选择手动连接。", FADED);
+            if (login.appFolder()) paragraph("点设备可发起同账号连接。点「⋯」也可直接使用连接密码或授权码。", theme.muted);
             action("切换账号或高级登录设置", this::configure);
-            action("退出登录", this::remove);
+            ui.add(body, ui.button("退出登录", theme.background, theme.warning, this::remove), 10);
         } else {
             signInOptions();
             if (files) {
-                paragraph("已关联 OneDrive 文件。新增电脑后请重新选择全部设备文件。", FADED);
+                paragraph("已关联 OneDrive 文件。新增电脑后请重新选择全部设备文件。", theme.muted);
                 action("重新选择文件", this::pick);
                 action("取消关联", this::remove);
             } else fileOption();
@@ -302,7 +314,7 @@ final class AccountPanel {
 
     private void fileOption() {
         action("选择 OneDrive 文件  ·  免注册", this::pick);
-        paragraph("在系统文件选择器中打开已登录的 OneDrive，进入 PureView Remote - Account，选中全部 .pvlist 和 .pvlink 文件。找不到 OneDrive 时，可先下载到手机。", FADED);
+        paragraph("在系统文件选择器中打开已登录的 OneDrive，进入 PureView Remote - Account，选中全部 .pvlist 和 .pvlink 文件。找不到 OneDrive 时，可先下载到手机。", theme.muted);
     }
 
     enum Destination {
@@ -317,50 +329,62 @@ final class AccountPanel {
         return id != null && id.matches("[0-9]{8}") ? Destination.CODE : Destination.PAIR;
     }
 
-    void choose(HomeDevice row, boolean manual) {
-        if (disposed || open()) return;
+    /** An open chooser or manual form cannot outlive its corresponding device list. */
+    boolean currentRow(HomeDevice row) {
+        return !disposed && !login.waiting() && row.synced != null && validCatalog()
+                && catalog.contains(row.synced);
+    }
+
+    boolean validOrigin(HomeDevice row) {
+        return currentRow(row)
+                && destination(row.id, ui.known(row.id), row.synced.pairing) != Destination.CONFLICT;
+    }
+
+    void choose(HomeDevice row, Method choice) {
+        if (disposed || open() || !ui.atHome()) return;
         if (busy && (!loading || row.synced != null)) {
             ui.directoryMessage("正在同步设备，请稍后再连接。");
             return;
         }
         if (login.waiting()) { show(); return; }
         DeviceList.Device device = row.synced;
-        if (device == null) {
-            Pairing local = ui.known(row.id);
-            if (local != null) ui.fromDirectory(local);
-            return;
-        }
-        if (!validCatalog() || !catalog.contains(device)) {
+        Pairing known = ui.known(row.id);
+        if (device != null && (!validCatalog() || !catalog.contains(device))) {
             clearCatalog();
             ui.directoryMessage("登录状态已更改，请刷新设备列表。");
             return;
         }
-        Pairing known = ui.known(device.id), cloud = device.pairing;
-        Destination route = destination(device.id, known, cloud);
-        if (route == Destination.CONFLICT) {
+        Pairing cloud = device == null ? null : device.pairing;
+        if (row.conflict || destination(row.id, known, cloud) == Destination.CONFLICT) {
             ui.directoryMessage("电脑证书指纹已变更。请先在电脑旁核对身份，再移除旧配对并重新扫码。");
-        } else if (!manual && row.account) {
-            if (!current(catalogVersion)) {
+            return;
+        }
+        if (row.paired != (known != null) || !row.offers(choice)) {
+            ui.directoryMessage("请先核对电脑身份并扫码配对，或刷新设备列表。");
+            return;
+        }
+        if (choice == Method.ACCOUNT) {
+            if (device == null || !current(catalogVersion)) {
                 clearCatalog();
                 ui.directoryMessage("登录状态已更改，请刷新设备列表。");
                 return;
             }
             ensurePanel();
-            connection = new Connection(device, catalogVersion);
+            connection = new Connection(row, catalogVersion);
             connection.start();
-        } else if (route == Destination.PAIRED) {
-            ui.fromDirectory(cloud == null ? known : cloud);
-        } else if (route == Destination.CODE) {
-            ui.fromDeviceId(device.id);
-        } else {
-            ui.directoryMessage("请在电脑端「我的设备」同步手机配对后刷新，或选择手动连接并扫码。");
+            return;
         }
+        // No Microsoft request on either manual path. An unfamiliar numeric
+        // device takes the existing first-contact certificate preview route.
+        if (known != null || row.id.matches("[0-9]{8}")) ui.prepareManual(row, choice, known);
+        else if (cloud != null) ui.confirmLegacyPairing(row, choice, cloud);
     }
 
     /** A request belongs to a single visible panel and a single encrypted login.
      * Dismissing it must also invalidate late OAuth and Graph callbacks. */
     private final class Connection implements View.OnAttachStateChangeListener {
         private static final String SIGN_IN = "登录状态已更改或过期，请重新登录并刷新设备列表。";
+        private final HomeDevice row;
         private final DeviceList.Device device;
         private final Pairing known;
         private final LinearLayout owner = body;
@@ -369,8 +393,9 @@ final class AccountPanel {
         private volatile boolean cancelled;
         private Future<?> task;
 
-        Connection(DeviceList.Device device, String version) {
-            this.device = device;
+        Connection(HomeDevice row, String version) {
+            this.row = row;
+            this.device = row.synced;
             this.known = ui.known(device.id);
             this.version = version;
         }
@@ -433,8 +458,10 @@ final class AccountPanel {
             if (!current(version)) {
                 clearCatalog();
                 ui.directoryMessage(SIGN_IN);
-            } else if (grant == null) ui.directoryMessage(message);
-            else ui.fromAccount(grant.pc, grant.seed, grant.meshSecret);
+            } else if (!validOrigin(row)) {
+                ui.directoryMessage("登录状态或电脑证书已更改，请重新核对设备。");
+            } else if (grant == null) ui.accountUnavailable(row, message);
+            else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret);
         }
 
         void cancel() {
@@ -463,16 +490,16 @@ final class AccountPanel {
         String saved = login.clientId();
         String preferred = MicrosoftLogin.preferredClientId(saved, BuildConfig.MICROSOFT_CLIENT_ID);
         boolean online = login.enabled();
-        paragraph("请在系统浏览器的微软页面完成登录。更改应用或目录后需重新授权。", FADED);
+        paragraph("请在系统浏览器的微软页面完成登录。更改应用或目录后需重新授权。", theme.muted);
         if (preferred.isEmpty()) {
-            paragraph("此版本尚未配置登录。首次使用需在 Microsoft Entra 注册支持个人账号的应用，添加 Android 平台并填写下方公开 ID。无需客户端密钥。", WARN);
+            paragraph("此版本尚未配置登录。首次使用需在 Microsoft Entra 注册支持个人账号的应用，添加 Android 平台并填写下方公开 ID。无需客户端密钥。", theme.warning);
             if (!online) fileOption();
             registration();
         } else {
             paragraph(MicrosoftLogin.validClientId(saved) ? "已填入上次使用的公开客户端 ID 和目录。"
-                    : "已填入内置客户端 ID。使用应用专属目录时，电脑端应登录同一应用。", MINT);
+                    : "已填入内置客户端 ID。使用应用专属目录时，电脑端应登录同一应用。", theme.accent);
         }
-        paragraph("应用程序（客户端）ID", WHITE);
+        paragraph("应用程序（客户端）ID", theme.ink);
         EditText id = ui.field("请粘贴公开客户端 ID", false, 64);
         id.setSingleLine(true);
         id.setText(preferred);
@@ -483,7 +510,7 @@ final class AccountPanel {
         directory.addView(app);
         directory.addView(normal);
         ui.add(body, directory, 12);
-        TextView hint = ui.label("", 14, FADED, false);
+        TextView hint = ui.label("", 14, theme.muted, false);
         directory.setOnCheckedChangeListener((group, selected) -> hint.setText(app.isChecked()
                 ? "适合 Windows 应用内登录，需要相同的应用 ID。手机读取设备文件，选择同账号连接时会写入临时请求。"
                 : "适合 Windows 自动识别的同步目录。微软的 Files.Read 授权可读取整个网盘，本应用仅访问 PureView Remote - Account。若只想授权指定文件，请用免注册方式。"));
@@ -495,10 +522,11 @@ final class AccountPanel {
                 app.setChecked(true);
             });
         }
-        CheckBox confirm = new CheckBox(ui);
+        CheckBox confirm = new CheckBox(panel.getContext());
+        confirm.setButtonTintList(ColorStateList.valueOf(theme.accent));
         if (online) {
             confirm.setText("确认在新账号授权并成功读取目录后替换本机登录。取消或失败将保留原账号。");
-            confirm.setTextColor(WHITE);
+            confirm.setTextColor(theme.ink);
             ui.add(body, confirm, 10);
         }
         Consumer<MicrosoftLogin.Prompt> start = prompt -> {
@@ -514,20 +542,20 @@ final class AccountPanel {
             }
             authorize(clientId, app.isChecked(), prompt);
         };
-        ui.add(body, ui.button("继续前往微软", PRIMARY, WHITE,
+        ui.add(body, ui.button("继续前往微软", theme.primary, 0xffffffff,
                 () -> start.accept(MicrosoftLogin.Prompt.CHOOSE)), 14);
         action("用其他账号登录", () -> start.accept(MicrosoftLogin.Prompt.SIGN_IN));
         if (!preferred.isEmpty()) {
             if (!online) fileOption();
             registration();
         }
-        action("返回账号设置", this::show);
+        action("返回账号信息", this::show);
     }
 
     private void registration() {
         paragraph("注册时选择「身份验证 → 添加平台 → Android」。\n包名  " + ui.getPackageName()
                 + "\n签名哈希  " + ui.getString(R.string.login_signature)
-                + "\n在应用概述中复制「应用程序（客户端）ID」。请仅使用自己的应用或受信任的 PureView 配置。", FADED);
+                + "\n在应用概述中复制「应用程序（客户端）ID」。请仅使用自己的应用或受信任的 PureView 配置。", theme.muted);
         action("打开 Microsoft Entra 应用注册", () -> {
             try {
                 ui.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
@@ -537,9 +565,9 @@ final class AccountPanel {
             }
         });
         LinearLayout copy = ui.stack(false);
-        ui.share(copy, ui.button("复制签名哈希", SURFACE, BLUE,
+        ui.share(copy, ui.button("复制签名哈希", theme.tint, theme.accent,
                 () -> copyPublic("签名哈希", ui.getString(R.string.login_signature))));
-        ui.share(copy, ui.button("复制回调地址", SURFACE, BLUE,
+        ui.share(copy, ui.button("复制回调地址", theme.tint, theme.accent,
                 () -> copyPublic("回调地址", login.redirectUri().toString())));
         ui.add(body, copy, 8);
     }
@@ -554,11 +582,12 @@ final class AccountPanel {
     }
 
     private RadioButton option(String text) {
-        RadioButton button = new RadioButton(ui);
+        RadioButton button = new RadioButton(panel.getContext());
+        button.setButtonTintList(ColorStateList.valueOf(theme.accent));
         button.setMinHeight(ui.dp(48));
         button.setId(android.view.View.generateViewId());
         button.setText(text);
-        button.setTextColor(WHITE);
+        button.setTextColor(theme.ink);
         return button;
     }
 
@@ -567,9 +596,9 @@ final class AccountPanel {
     private void progress(String message) {
         busy = true;
         if (!open()) return;
-        panel.setTitle(connection == null ? "账号设置" : "同账号连接");
+        panel.setTitle(connection == null ? "账号信息" : "同账号连接");
         body.removeAllViews();
-        paragraph(message, BLUE);
+        paragraph(message, theme.accent);
     }
 
     private <T> void background(Callable<T> job, Consumer<T> done, String failure) {
@@ -589,12 +618,12 @@ final class AccountPanel {
         boolean online = login.enabled();
         panel.setTitle(online ? "退出微软账号？" : "取消文件关联？");
         if (online) {
-            paragraph("将清除本机保存的微软登录凭据。你可以保留公开客户端 ID 和目录选项，方便下次登录。", FADED);
-            if (local.enabled()) paragraph("原先选择的本地文件仍可从「我的设备」访问。", FADED);
+            paragraph("将清除本机保存的微软登录凭据。你可以保留公开客户端 ID 和目录选项，方便下次登录。", theme.muted);
+            if (local.enabled()) paragraph("原先选择的本地文件仍可从「我的设备」访问。", theme.muted);
             action("退出并保留公开配置", () -> removeSource(true, true));
             action("退出并清除登录配置", () -> removeSource(true, false));
         } else {
-            paragraph("仅移除本应用的文件读取权限。OneDrive 文件不会被删除。", FADED);
+            paragraph("仅移除本应用的文件读取权限。OneDrive 文件不会被删除。", theme.muted);
             action("确认取消关联", () -> removeSource(false, false));
         }
         action("取消", this::show);
