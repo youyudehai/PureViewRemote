@@ -1,10 +1,10 @@
-# PureView Remote · Windows v2.3.2
+# PureView Remote · Windows v2.4
 
-[下载 Windows x64 EXE · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.apk) · [Windows v2.3.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.3.2)
+[下载 Windows x64 EXE · v2.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.4/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.4/PureViewRemote.apk) · [Windows v2.4 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.4)
 
-**三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，免输码验证失败不会触发自动重试其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
+**三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，同账号验证失败时不会自动提交其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
 
-**同账号免输码** 需要两端升级到 v2.3.2 并使用应用内微软登录。在被控电脑打开「我的设备 → 开启同账号免输码」。控制端在「同步设备」选「同账号」，手机在首页点击标有「同账号连接」的设备卡片。[设置和撤销](ONEDRIVE.md#同账号免输码)
+**升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.4，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
@@ -89,7 +89,7 @@ v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账�
 
 账号列表中的设备名称、设备码和变更记录是明文 JSON，依赖 OneDrive 账号及文件权限保护。请开启两步验证并避免共享该目录。密钥列表使用客户端加密。两种列表相互独立，均可搜索、重命名、移除或选择目标连接。「最近连接」及记住的凭据只保存在本机，「长期授权」由被控端管理。
 
-**在外使用新电脑前**，先让被控电脑启用账号同步，确认 OneDrive 完成上传，再[开启无人值守](#连接密码与无人值守)。新电脑首次连接时核对设备码，选择「连接密码 · 无人值守」并输入预设密码。列表不显示实时在线状态，授予同步权限不会授予远控权限。
+**如需在外使用独立连接密码**，可预先[开启无人值守](#连接密码与无人值守)。新电脑首次连接时核对设备码，选择「连接密码 · 无人值守」并输入预设密码。列表不显示实时在线状态。使用共享目录或手动导入列表仍需远控凭据。
 
 从 v1.6 升级会保留原加密列表。可在已解锁该列表的电脑上主动转为账号同步。[同步设置、迁移与隐私说明](ONEDRIVE.md) · [维护者的 Entra 配置与验证](ONEDRIVE.md#client-id)
 

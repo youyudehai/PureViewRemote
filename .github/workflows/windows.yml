@@ -413,6 +413,25 @@ jobs:
           [安卓界面与使用说明](https://github.com/youyudehai/PureViewRemote/blob/v2.3.2/android/README.md) · [同账号授权与排查](https://github.com/youyudehai/PureViewRemote/blob/v2.3.2/pureview-remote/ONEDRIVE.md#同账号免输码)
           NOTES
           fi
+          if [[ "$TAG" == "v2.4" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### 同一微软账号默认可以连接
+
+          **升级会改变已登录电脑的访问权限。** 使用应用内微软个人账号登录并运行被控服务后，登录同一账号的其他设备可以直接控制本机。此变化也适用于升级前已登录的电脑。请只在可信设备上登录，启用微软两步验证。暂停服务或在被控电脑的「我的设备」点「退出账号」即可停止同账号访问。收至托盘会继续运行。
+
+          - 两端请一起升级。从 Windows 系统托盘退出旧版，替换 EXE，确认被控服务运行。手机覆盖安装 APK。两端在 PureView 内登录同一微软个人账号，使用同一应用专属目录，选同步设备即可连接。
+          - OneDrive 目录返回共享链接时不再直接报 AC-SHARE。程序通过微软核对账号和每次请求的写入者，身份不符或无法核实时停止。共享链接或设备列表本身不能授权。应用可能创建并尝试清理一个只含随机字符的临时校验文件。
+          - 连接密码与授权码均保留。Windows 在右侧切换方式，手机点设备卡片的「⋯」。仅使用同步文件夹、密钥或导入文件时仍需远控凭据。
+
+          ### 安卓端常驻底栏和个人资料
+
+          - 「设备」「手动连接」「账号信息」共用常驻底栏。账号信息改为独立页面。点头像可选图或恢复默认，点昵称旁的铅笔可改名。资料只保存在本机，切换微软账号后仍保留，不会修改微软资料。
+          - Windows EXE 未签名，请核对下方校验值。已做模拟 OneDrive 双机连接和 Android 15 离线测试，未使用真实微软账号跨网联测。
+
+          [安卓界面与操作](https://github.com/youyudehai/PureViewRemote/blob/v2.4/android/README.md) · [同账号连接与权限说明](https://github.com/youyudehai/PureViewRemote/blob/v2.4/pureview-remote/ONEDRIVE.md#同账号连接)
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

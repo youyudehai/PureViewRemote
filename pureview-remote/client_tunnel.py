@@ -667,7 +667,7 @@ class EasyTierClientTunnel:
         if saw_host:
             reason = f"组网已发现对端，但 UDP {self.remote_udp_port} 未响应。请检查被控服务和两端端口设置。"
         elif saw_node and self._account_mode:
-            reason = "节点已连接，未找到被控电脑。请确认对方已开启同账号连接，并检查两端节点设置。"
+            reason = "节点已连接，未找到被控电脑。请确认被控服务正在运行，并检查两端节点设置。"
         elif saw_node:
             method = "连接密码" if self.password_mode else "授权码"
             reason = f"节点已连接，未找到被控电脑。请核对设备码、{method}、被控服务和两端节点设置。"

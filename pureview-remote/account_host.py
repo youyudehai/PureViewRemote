@@ -1,4 +1,6 @@
-"""Runtime-only grants for explicitly enabled Microsoft account connections."""
+"""Runtime grants bound to one running server and a verified personal Microsoft login."""
+from dataclasses import dataclass, field
+import secrets
 import threading
 import time
 
@@ -23,6 +25,18 @@ class Grants:
             self._epoch = epoch
             self._pending.clear()
             self._active.clear()
+
+    def current(self, epoch):
+        with self._lock:
+            return self._epoch == epoch
+
+    def revoke(self, epoch):
+        # A worker finishing after a restart must not clear the new server's grants.
+        with self._lock:
+            if self._epoch == epoch:
+                self._epoch = None
+                self._pending.clear()
+                self._active.clear()
 
     def issue(self, epoch, public):
         with self._lock:
@@ -53,45 +67,48 @@ class Grants:
             self._pending.pop(key, None)
 
 
+class _Changed(UserSyncError):
+    """The local login or its device membership is no longer valid."""
+
+
 class LiveAccount:
     """Independent MSAL session per worker. A cached address book never grants access."""
 
-    def __init__(self, service, target, epoch=""):
+    def __init__(self, service, target):
         from cloud_sync import LocalProfile, SyncService
 
         self.target = target
         self.service = SyncService(service.did, LocalProfile(service.local.path))
         self.service.load()
-        data = self.service._data
-        if (not data or data["mode"] != "account_graph" or not data.get("identity")
-                or (self.service.state.access_epoch != epoch and target == service.did)
-                or target not in self.service.state.items or not service._data
-                or data["writer"] != service._data["writer"]):
-            raise UserSyncError("请先使用同一微软账号登录并刷新设备列表。")
-        self.store, self.login = self.service._open(data)
+        if (not self.service.graph_login or self.service.graph_login != service.graph_login
+                or target not in self.service.state.items):
+            raise _Changed("请先使用同一微软账号登录并刷新设备列表。")
+        self.store, self.login = self.service._open(self.service._data)
+        self.folder = ""
 
     def current(self):
+        from cloud_directory import devices
         local = self.service.local.read()
-        if not local or any(local.get(k) != self.service._data.get(k) for k in (
-                "writer", "mode", "identity", "location", "access_host", "access_epoch", "access_folder", "access_file")):
-            raise UserSyncError("微软账号或同账号授权已变化，请刷新设备列表。")
+        if (not local or any(local.get(k) != self.service._data.get(k) for k in (
+                "writer", "mode", "identity", "location")) or not local.get("cache")
+                or self.target not in devices(local["records"])):
+            raise _Changed("微软账号或设备已变化，请刷新设备列表。")
+        return local
 
     def check(self):
         from cloud_directory import account_merge, devices
         self.current()
-        data = self.service._data
         files = self.store.read_all()
+        data = self.current()
         if (not set(data["sources"]).issubset(files) or self.login.home_id != data["identity"]
-                or self.target not in devices(account_merge(files))
-                or self.target == self.service.did and self.store._folder != data["access_folder"]):
-            raise UserSyncError("无法核实本机与目标设备的账号目录，请刷新列表。")
-        self.current()
+                or self.target not in devices(account_merge(files)) or not self.store._folder
+                or self.folder and self.store._folder != self.folder):
+            raise _Changed("无法核实本机与目标设备的账号目录，请刷新列表。")
+        self.folder = self.store._folder
 
-    def mailbox(self, folder):
+    def mailbox(self):
         from account_mailbox import Mailbox
-        box = Mailbox(self.login.token, self.target, folder)
-        box.app_id = self.service._data["location"]
-        return box
+        return Mailbox(self.login.token, self.target, self.folder)
 
 
 def connect(service, did, cancel):
@@ -100,70 +117,143 @@ def connect(service, did, cancel):
         raise UserSyncError("不能连接本机。")
     account = LiveAccount(service, did)
     account.check()
-    result = request(account.mailbox(account.store._folder), did, cancel)
+    result = request(account.mailbox(), did, cancel)
     account.current()
     return result
 
 
+@dataclass(repr=False)
+class _Run:
+    """Never persist an epoch, file ID, or the association with this server."""
+    login: tuple
+    server: object
+    epoch: str = field(default_factory=lambda: secrets.token_hex(16))
+    stop: threading.Event = field(default_factory=threading.Event)
+    folder: str = ""
+    file_id: str = ""
+    tag: str = ""
+    ready: bool = False
+    warning: str = ""
+
+
 class Monitor:
-    """One conditional metadata poll per interval, only while opted in and serving."""
+    """Check the app folder off Tk while a signed-in host is serving."""
 
     def __init__(self, app):
         self.app = app
         self.grants = app.config.account_grants = Grants()
-        self.epoch = ""
-        self.warning = ""
-        self.stop = threading.Event()
+        self._run = None
+
+    @property
+    def epoch(self):
+        return self._run.epoch if self._run else ""
+
+    @property
+    def warning(self):
+        return self._run.warning if self._run else ""
+
+    @property
+    def ready(self):
+        return bool(self._run and self._run.ready)
 
     def update(self, service=None):
-        epoch = service.state.access_epoch if service else ""
-        if epoch == self.epoch:
-            return
-        self.stop.set()
-        self.epoch, self.warning = epoch, ""
-        self.grants.reset(epoch)
-        if epoch:
-            self.stop = threading.Event()
-            threading.Thread(target=self._run, args=(service, epoch, self.stop),
+        """Called by the UI on sync and host state changes. No disk or network I/O."""
+        host = getattr(self.app, "host", None)
+        server = host.server if host and host.running else None
+        login = (service.graph_login if server and service and service.did == self.app.config.device_id
+                 and service.did in service.state.items else None)
+        old = self._run
+        if old:
+            if old.server is server and old.login == login and self.grants.current(old.epoch):
+                return
+            old.stop.set()
+        run = self._run = _Run(login, server) if login else None
+        self.grants.reset(self.epoch)
+        if run:
+            threading.Thread(target=self._worker, args=(service, run),
                              name="Account-Access", daemon=True).start()
 
-    def _run(self, service, epoch, stop):
+    def _worker(self, service, run):
         import requests
         with requests.Session() as pool:
             pool.trust_env = False
-            self._poll(service, epoch, stop, pool)
+            self._poll(service, run, pool)
 
-    def _poll(self, service, epoch, stop, pool):
+    def _ensure_current(self, service, run):
+        host = self.app.host
+        if (run.stop.is_set() or not self.grants.current(run.epoch)
+                or not host.running or host.server is not run.server
+                or service.graph_login != run.login or service.did != self.app.config.device_id
+                or service.did not in service.state.items):
+            raise _Changed("被控服务或微软登录已变化。")
+
+    def _check_host(self, run):
+        from mobile_pairing import MobileRecord
+        cfg = self.app.config
+        if not cfg.easytier.no_tun or cfg.port >= 65535 or not cfg.pin:
+            raise UserSyncError("同账号连接需要默认免网卡组网和可用的相邻视频端口。")
+        MobileRecord.from_host(cfg, running=run.server.easytier.get_status().running)
+
+    def _open(self, service, run, pool):
+        from account_access import parse
+
+        self._check_host(run)
+        session = LiveAccount(service, service.did)
+        session.check()
+        if run.folder and session.folder != run.folder:
+            raise _Changed("OneDrive 应用目录已变化，请刷新设备列表。")
+        box = session.mailbox()
+        box.pool = pool
+        if run.file_id:
+            box.file_id = run.file_id
+        box.verify_root()
+        self._ensure_current(service, run)
+        if not run.file_id:
+            # Never process a request left by a previous server. A new epoch
+            # replaces only a recognized marker in the verified v2 namespace.
+            text, tag = box.read()
+            if (text, tag) != ("", ""):
+                parse(text)
+                if not tag:
+                    raise UserSyncError("无法核对 OneDrive 连接记录，请刷新后重试。")
+            session.current()
+            self._ensure_current(service, run)
+            saved = box.write("open|" + run.epoch, tag)
+            if not saved or saved == tag or not box.file_id:
+                raise UserSyncError("无法确认同账号连接服务已就绪，请稍后重试。")
+            run.folder, run.file_id, run.tag = session.folder, box.file_id, saved
+        return session, box
+
+    def _poll(self, service, run, pool):
         from account_access import respond
 
         session = None
-        tag = ""
         delay = 0
-        while not stop.wait(delay):
-            delay = 8
-            host = getattr(self.app, "host", None)
-            if not host or not host.running:
-                continue
+        while not run.stop.wait(delay):
             try:
+                self._ensure_current(service, run)
                 if session is None:
-                    session = LiveAccount(service, service.did, epoch)
-                    box = session.mailbox(session.service._data["access_folder"])
-                    box.file_id = session.service._data["access_file"]
-                    box.pool = pool
+                    session, box = self._open(service, run, pool)
                 session.current()
-                item = box.read(tag)
-                if item and not stop.is_set():
+                item = box.read(run.tag)
+                if item:
                     def check():
                         session.check()
-                        if stop.is_set() or not host.running or not host.server:
-                            raise UserSyncError("被控服务未运行。")
-                    tag = respond(box, item, epoch, self.app.config, self.grants, check)
-                if not stop.is_set():
-                    self.warning = ""
+                        self._check_host(run)
+                        self._ensure_current(service, run)
+                    run.tag = respond(box, item, run.epoch, self.app.config, self.grants, check)
+                self._ensure_current(service, run)
+                run.ready, run.warning = True, ""
+                delay = 8
+            except _Changed as error:
+                self.grants.revoke(run.epoch)
+                run.ready, run.warning = False, str(error)
+                return
             except Exception as error:
-                if stop.is_set():
-                    return
+                # Keep the pinned identity and version across transient failures.
+                # Reopen the MSAL session from the latest local cache before retry.
                 session = None
                 safe = isinstance(error, UserSyncError)
-                self.warning = str(error) if safe else "无法检查同账号请求，请刷新微软登录。"
-                delay = max(15, min(86400, error.retry_after)) if safe else 30
+                run.ready = False
+                run.warning = str(error) if safe else "无法检查同账号请求，请刷新微软登录。"
+                delay = max(10, min(86400, error.retry_after)) if safe else 30

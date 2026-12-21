@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from access_keys import password_key, public_key_hex
 import account_host
 from cloud_errors import UserSyncError
-from cloud_sync import LocalProfile, SyncService
+from cloud_sync import LocalProfile, Snapshot, SyncService
 from config import AppConfig
 from tests import test_signed_access as transport
 from udp_proto import C_MOUSE_BTN, MAGIC, S_AUTH_OK
@@ -46,12 +46,10 @@ class Slot:
         return self.item[1]
 
     def delete(self, tag):
-        if tag != self.item[1]:
-            raise UserSyncError("conflict")
-        self.item = ("", "")
+        raise AssertionError("Service changes must not delete cloud files")
 
 
-class HostTests(unittest.TestCase):
+class GraphFixture:
     def setUp(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch("cloud_sync._dpapi", side_effect=lambda b, protect: b[::-1]))
@@ -73,24 +71,35 @@ class HostTests(unittest.TestCase):
         self.monitor = account_host.Monitor(self.app)
         self.addCleanup(self.monitor.update)
 
-    def test_real_worker_to_worker_request_and_offline_revocation(self):
+    def schedule(self):
+        with patch.object(threading.Thread, "start") as start:
+            self.monitor.update(self.a)
+            return start.called
+
+    def poll(self, iterations=1):
+        run = self.monitor._run
+        with patch.object(run.stop, "wait", side_effect=[False] * iterations + [True]) as wait:
+            self.monitor._poll(self.a, run, None)
+            return [call.args[0] for call in wait.call_args_list]
+
+
+class HostTests(GraphFixture, unittest.TestCase):
+    def test_existing_login_starts_in_background_and_stops_offline(self):
         self.assertIsNone(account_host.connect(self.b, HOME, threading.Event()))
-        self.assertFalse(self.a.state.access_epoch)
-        self.a.toggle_account_access(True, lambda: None)
-        self.a.load()
-        self.assertTrue(self.a.state.access_epoch)
-        # Wake on the first write to avoid depending on the real poll interval.
-        answers = []
-        def controller():
-            answers.append(account_host.connect(self.b, HOME, threading.Event()))
-        worker = threading.Thread(target=controller, daemon=True)
-        worker.start()
-        self.assertTrue(self.box.sent.wait(3))
+        self.a.load()  # Existing user, no stored epoch and no toggle.
+        first_poll, original = threading.Event(), self.box.read
+
+        def read(previous=""):
+            if previous:
+                first_poll.set()
+                self.box.sent.wait(4)
+            return original(previous)
+
+        self.box.read = read
         self.monitor.update(self.a)
-        worker.join(6)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(self.monitor.warning, "")
-        result, = answers
+        self.assertTrue(first_poll.wait(4))
+        result = account_host.connect(self.b, HOME, threading.Event())
+        self.assertTrue(self.monitor.ready, self.monitor.warning)
         self.assertEqual(result.did, HOME)
         public = public_key_hex(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(result.seed)))
         grants = self.app.config.account_grants
@@ -98,41 +107,113 @@ class HostTests(unittest.TestCase):
         self.assertTrue(grants.consume(public))
         self.assertFalse(grants.consume(public))
         self.assertTrue(grants.active(public))
-        self.monitor.update()
-        self.assertFalse(grants.active(public))
         self.mail.side_effect = OSError()
-        self.assertIn("已在本机关闭", self.a.toggle_account_access(False, lambda: None))
-        self.a.load()
-        self.assertFalse(self.a.state.access_epoch)
+        self.app.host.running = False
+        self.monitor.update(self.a)
+        self.assertFalse(self.monitor.epoch)
+        self.assertFalse(grants.active(public))
         for secret in (result.mesh, result.seed):
             self.assertNotIn(secret, repr(self.a.local.read()) + repr(self.b.local.read()) + repr(self.box.writes))
 
-    def test_switching_account_or_removing_host_cannot_restore_consent(self):
-        self.a.toggle_account_access(True, lambda: None)
-        actor = account_host.LiveAccount(self.a, HOME, self.a.state.access_epoch)
+    def test_new_login_and_each_service_restart_issue_distinct_runtime_markers(self):
+        self.app.host.running = False
+        self.assertFalse(self.schedule())
+        self.app.host.running = True
+        self.assertTrue(self.schedule())
+        self.assertFalse(self.monitor.ready)
+        self.assertFalse(self.box.writes)
+        self.poll()
+        first = self.monitor.epoch
+        self.assertEqual(self.box.writes, ["open|" + first])
+        self.assertTrue(self.monitor.ready)
+        self.assertFalse(self.schedule())  # A routine refresh does not rotate the epoch.
+        self.assertNotIn(first, repr(self.a.local.read()))
+        self.monitor.grants.issue(first, "pending")
+        self.app.host.server = Mock()
+        self.assertTrue(self.schedule())
+        self.assertFalse(self.monitor.grants.valid("pending"))
+        self.poll()
+        self.assertNotEqual(first, self.monitor.epoch)
+        self.assertEqual(self.box.writes[-1], "open|" + self.monitor.epoch)
+        with self.assertRaises(UserSyncError):
+            self.monitor.grants.issue(first, "stale")
+
+    def test_retire_v1_metadata_without_reusing_epoch_or_processing_old_request(self):
+        old = "ad" * 16
+        self.a.local.write(dict(self.a.local.read(), access_host=HOME, access_epoch=old,
+                                access_file="old", access_folder="App!123"))
+        self.a.load()
+        self.box.item = (f"ask|{old}|" + "ab"*32, '"old"')
+        self.schedule()
+        self.poll()
+        self.assertNotEqual(self.monitor.epoch, old)
+        self.assertEqual(self.box.writes, ["open|" + self.monitor.epoch])
+        self.assertEqual(self.monitor._run.file_id, "Doc!1")
+        self.a.refresh()
+        self.assertFalse(any(k.startswith("access_") for k in self.a.local.read()))
+
+    def test_removing_host_or_switching_account_revokes_local_access(self):
+        self.schedule()
+        self.poll()
+        first = self.monitor.epoch
+        actor = account_host.LiveAccount(self.a, HOME)
         actor.check()
         self.b.refresh(target=HOME, label=None)
         with self.assertRaises(UserSyncError):
             actor.check()
         self.a.refresh()
-        self.assertFalse(self.a.state.access_epoch)
+        self.assertFalse(self.schedule())
+        self.assertFalse(self.monitor.epoch)
         self.a.refresh(target=HOME, label="added again")
-        self.assertFalse(self.a.state.access_epoch)
+        self.assertTrue(self.schedule())
+        self.assertNotEqual(first, self.monitor.epoch)
+        self.monitor.grants.issue(self.monitor.epoch, "pending")
         self.a.unlink()
+        self.monitor.update(self.a)
+        self.assertFalse(self.monitor.grants.valid("pending"))
         with self.assertRaises(UserSyncError):
             actor.current()
 
-    def test_neither_cached_list_nor_non_graph_login_or_invalid_file_can_enable(self):
-        self.box.item = ("not-ours", '"one"')
+    def test_no_automatic_registration_from_directory_only_or_unlinked_profiles(self):
+        for mode in ("account_folder", "shared", "graph", "folder", ""):
+            self.a.state = Snapshot(mode=mode, items={HOME: "cached"})
+            self.assertFalse(self.schedule())
+            with self.assertRaises(UserSyncError):
+                account_host.LiveAccount(self.a, HOME)
+        self.a.load()
+        self.a.unlink()
+        self.assertFalse(self.schedule())
+        self.mail.assert_not_called()
         with self.assertRaises(UserSyncError):
-            self.a.toggle_account_access(True, lambda: None)
-        self.assertFalse(self.a.state.access_epoch)
+            account_host.connect(self.a, WORK, threading.Event())
+
+    def test_failed_cloud_check_retries_in_background_without_trusting_cache(self):
+        self.schedule()
+        with patch.object(self.store, "read_all",
+                          side_effect=[UserSyncError("busy", retry_after=37), self.records.copy()]):
+            self.assertEqual(self.poll(iterations=2), [0, 37, 8])
+        self.assertTrue(self.monitor.ready, self.monitor.warning)
+        self.assertEqual(self.box.writes, ["open|" + self.monitor.epoch])
+
+    def test_switched_account_during_registration_does_not_publish(self):
+        self.schedule()
+        with patch.object(self.box, "verify_root", side_effect=self.a.unlink):
+            self.poll()
+        self.assertFalse(self.monitor.ready)
         self.assertFalse(self.box.writes)
-        self.b.unlink()
         with self.assertRaises(UserSyncError):
-            account_host.connect(self.b, HOME, threading.Event())
-        with self.assertRaises(UserSyncError):
-            self.b.toggle_account_access(True, lambda: None)
+            self.monitor.grants.issue(self.monitor.epoch, "stale")
+
+    def test_no_overwrite_on_shared_root_or_unrecognized_file(self):
+        self.schedule()
+        with patch.object(self.box, "verify_root", side_effect=UserSyncError("AC-SHARE")):
+            self.poll()
+        self.assertFalse(self.monitor.ready)
+        self.assertFalse(self.box.writes)
+        self.box.item = ("not-ours", '"one"')
+        self.poll()
+        self.assertFalse(self.monitor.ready)
+        self.assertFalse(self.box.writes)
 
     def test_grant_expires_and_revocation_race_cannot_publish(self):
         grants = self.monitor.grants
@@ -147,7 +228,7 @@ class HostTests(unittest.TestCase):
             grants.issue("opt-in", "b")
 
 
-class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
+class CombinedAccessTests(GraphFixture, unittest.IsolatedAsyncioTestCase):
     """One real password setup, Graph enrollment and server for all three paths."""
     addr = ("127.0.0.1", 18001)
     password_request = {"proof_mode": "password"}
@@ -158,7 +239,6 @@ class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from tests.test_access_keys import gui_app
 
-        HostTests.setUp(self)
         self.cfg = self.app.config
         self.cfg.ensure_secrets()
         engine = gui_app._HostEngine.__new__(gui_app._HostEngine)
@@ -169,9 +249,6 @@ class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
             await engine._change_access_async(True, password=password)
         self.password = await asyncio.to_thread(password_key, password, HOME)
         self.pin = {"pin": self.cfg.pin}
-        self.a.toggle_account_access(True, lambda: None)
-        with patch.object(threading.Thread, "start"):  # Poll deterministically at each client request.
-            self.monitor.update(self.a)
         server = transport.server
         with (patch.object(server, "WindowsInputController"), patch.object(server, "EasyTierManager"),
               patch.object(server, "VideoEncoderPipeline"), patch.object(server, "AudioStreamer")):
@@ -185,12 +262,12 @@ class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
         self.udp = self.host.udp
         self.udp._send_json = Mock()
         self.addAsyncCleanup(self.udp.stop)
+        self.assertTrue(self.schedule())
+        self.poll()
+        self.assertTrue(self.monitor.ready, self.monitor.warning)
 
     def poll_once(self, _delay):
-        stop = Mock()
-        stop.wait.side_effect = [False, True]
-        stop.is_set.return_value = False
-        self.monitor._poll(self.a, self.monitor.epoch, stop, None)
+        self.poll()
         if self.monitor.warning:
             raise UserSyncError(self.monitor.warning)
         self.assertTrue(self.box.item[0].startswith("ok|"))
@@ -226,7 +303,7 @@ class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
         self.host.approval_callback.assert_awaited_once()
         self.assertCountEqual([c.grant.policy for c in self.udp.clients.values()],
                               ["account", "password", "approval"])
-        self.a.toggle_account_access(False, lambda: None)
+        self.a.unlink()
         self.monitor.update(self.a)
         for addr in list(self.udp.clients):
             self.udp.on_datagram(MAGIC + bytes([C_MOUSE_BTN, 1, 1]), addr)
@@ -243,7 +320,7 @@ class CombinedAccessTests(unittest.IsolatedAsyncioTestCase):
         cancel = Mock(is_set=Mock(return_value=False), wait=Mock(side_effect=fail_host_check))
         with self.assertRaisesRegex(UserSyncError, "Graph unavailable"):
             account_host.connect(self.b, HOME, cancel)
-        self.assertTrue(self.a.state.access_epoch)
+        self.assertTrue(self.monitor.epoch)
         self.assertTrue(self.box.item[0].startswith("ask|"))
         account = {"proof_mode": "account", "public_key": public_key_hex(self.password)}
         self.assertEqual(await self.ws_auth(account), ["auth_fail"])

@@ -161,6 +161,11 @@ class _HostEngine:
 
     async def _stop_locked(self) -> None:
         self.running = False
+        # Invalidate grants immediately, even if Tk has not yet processed
+        # the service state change or the server takes time to stop.
+        grants = getattr(self.config, "account_grants", None)
+        if grants is not None:
+            grants.reset()
         if self.server is not None:
             try:
                 await self.server.stop()
@@ -345,7 +350,7 @@ class PureViewGUI:
             self.root, ico_path, on_show=self._show_window, on_toggle=self._toggle_host,
             on_exit=self._quit, is_running=lambda: self.host.running,
             is_unattended=lambda: self.config.password_active or self.config.unattended_active
-            or bool(self.config.trusted_devices) or bool(self._devices().state.access_epoch),
+            or bool(self.config.trusted_devices) or bool(self._devices().monitor.epoch),
             on_unavailable=self._tray_unavailable,
         )
         if not self.tray.start():
@@ -662,6 +667,12 @@ class PureViewGUI:
         self.btn_password.grid(row=0, column=0, padx=(0, p(4)), sticky="ew")
         self.btn_trust = self._action(access, "长期授权", self._show_trust_list, pixels=34)
         self.btn_trust.grid(row=0, column=1, padx=(p(4), 0), sticky="ew")
+        self.lbl_account_access = self._caption(
+            access, "服务运行时，同一微软账号的其他设备可直接控制本机。\n暂停服务或在「我的设备」退出账号即可停止。",
+            size=8, fg=ACCENT, anchor="w", justify="left", wraplength=p(340),
+        )
+        self.lbl_account_access.grid(row=1, column=0, columnspan=2, pady=(p(8), 0), sticky="ew")
+        self.lbl_account_access.grid_remove()
         self._sync_access()
         tk.Frame(pad, bg=BORDER, height=1).pack(fill="x")
         quality = tk.Frame(pad, bg=CARD)
@@ -743,6 +754,7 @@ class PureViewGUI:
         methods.pack(fill="x", pady=(p(12), p(9)))
         methods.columnconfigure((0, 1, 2), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
+        self._graph_profile = self._manual_choice = False
         self._methods = {}
         for i, (key, label) in enumerate((("code", "授权码"), ("password", "连接密码"), ("account", "同账号"))):
             btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=5)
@@ -779,7 +791,7 @@ class PureViewGUI:
         copy = tk.Frame(self._account_card, bg=INPUT_BG)
         copy.pack(side="left", fill="x", expand=True, pady=p(13))
         self._caption(copy, "自动验证同一微软账号", bold=True, fg=TEXT).pack(anchor="w")
-        self._caption(copy, "被控端需开启「同账号免输码」", size=8).pack(anchor="w", pady=(p(4), 0))
+        self._caption(copy, "对方需登录同一账号并运行被控服务", size=8).pack(anchor="w", pady=(p(4), 0))
         self._change_login_method()
 
         sizing = tk.Frame(pad, bg=CARD)
@@ -886,8 +898,13 @@ class PureViewGUI:
         color = color_map.get(state, MUTED)
 
         def _update() -> None:
+            if self._exiting:
+                return
             self.lbl_host_status.configure(text=f"● {msg}", fg=themed(self.root, color))
             self.btn_host_toggle.style(text="暂停服务" if self.host.running else "启动服务")
+            center = getattr(self, "_device_center", None)
+            if center:
+                center.host_changed()
 
         self.root.after(0, _update)
 
@@ -1008,7 +1025,7 @@ class PureViewGUI:
         legacy = self.config.unattended_active
         password = self.config.password_active
         self.var_unattended.set(password or legacy)
-        self.chk_unattended.configure(text="随机码直连" if legacy else "无人值守")
+        self.chk_unattended.configure(text="随机码直连" if legacy else "密码无人值守")
         self.btn_password.style(text="更改连接密码" if password else "设置连接密码")
         self.btn_trust.style(text=f"长期授权 ({len(self.config.trusted_devices)})")
         for button in (self.btn_refresh, self.btn_custom):
@@ -1129,7 +1146,7 @@ class PureViewGUI:
             "设置连接密码后，持有密码的人可以直接控制本机。使用授权码的新设备仍需确认。\n\n继续设置？"
             if enable else
             "关闭后会断开当前连接、作废旧密码和授权码，清除全部长期授权。\n\n"
-            "是否关闭无人值守？"
+            "服务恢复后仍可使用同账号连接。是否关闭密码或随机码无人值守？"
         )
         if messagebox.askyesno("本机远程访问权限", prompt, default="no", parent=self.root):
             if enable:
@@ -1185,6 +1202,7 @@ class PureViewGUI:
 
     # ---------------- Client Actions ----------------
     def _select_method(self, mode):
+        self._manual_choice = mode != "account"
         if mode != self.var_method.get():
             self.var_method.set(mode)
             self._change_login_method()
@@ -1204,6 +1222,7 @@ class PureViewGUI:
     def _select_device_method(self, did, mode):
         # A synchronized device supplies only the target. Saved secrets belong
         # to the explicit local history action, never an account fallback.
+        self._manual_choice = mode != "account"
         self.var_method.set(mode)
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))
@@ -1293,6 +1312,21 @@ class PureViewGUI:
         # must not start a provider, read a profile or unlock local credentials.
         center = getattr(self, "_device_center", None)
         names = center.state.items if center else {}
+        signed_in = bool(center and center.state.mode == "account_graph")
+        if signed_in and self.config.device_id in names:
+            self.lbl_account_access.grid()
+        else:
+            self.lbl_account_access.grid_remove()
+        if signed_in != self._graph_profile:
+            self._graph_profile = signed_in
+            # An asynchronous profile load must not clear a manual login.
+            if (signed_in and not self._manual_choice and self.client_tunnel is None
+                    and not self.var_target_id.get() and not self.var_target_pin.get()):
+                self.var_method.set("account")
+                self._change_login_method()
+            elif not signed_in and self.var_method.get() == "account":
+                self.var_method.set("code")
+                self._change_login_method()
         remote = [did for did in names if did != self.config.device_id]
         # Prefer the first available sync snapshot, unless the user already
         # chose a tab or paged through their local history while it loaded.
@@ -1420,6 +1454,7 @@ class PureViewGUI:
             self._log_from_thread("请先断开当前连接")
             return
         did, method = item["device_id"], item["method"]
+        self._manual_choice = True
         self.var_method.set(method)
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))

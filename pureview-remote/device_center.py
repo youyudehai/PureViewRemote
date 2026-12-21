@@ -23,6 +23,8 @@ _HELP = "https://github.com/youyudehai/PureViewRemote/blob/main/pureview-remote/
 _RELEASES = "https://github.com/youyudehai/PureViewRemote/releases/latest"
 _WARN = "#eab963"
 _OK = "#59dcb1"
+_ACCOUNT_NOTICE = ("被控服务运行时，登录同一微软账号的其他设备可直接控制本机。\n"
+                   "暂停服务或退出账号即可停止。")
 
 
 def _perform(result, operation):
@@ -42,6 +44,8 @@ class DeviceCenter:
         self.did = app.config.device_id
         self.service = SyncService(self.did)
         self.monitor = account_host.Monitor(app)
+        self._last_server = None
+        self._monitor_warning = ""
         self.connecting = None
         self.state = Snapshot()
         self.window = self.timer = self.poll = None
@@ -73,6 +77,22 @@ class DeviceCenter:
             if timer:
                 self.root.after_cancel(timer)
         self.close()
+
+    def host_changed(self):
+        """Tk also receives periodic network reports for a running server."""
+        if self.stopped:
+            return
+        server = self.app.host.server if self.app.host.running else None
+        if server is None or server is not self._last_server:
+            self._last_server = server
+            if server is None:
+                self.monitor.update()
+            elif not self.busy:
+                # Pending profile operations refresh the monitor on completion.
+                # Never restart account access while signing out.
+                self.monitor.update(self.service)
+        if self._monitor_warning != self.monitor.warning:
+            self._status()
 
     def _run(self, job, operation, progress):
         if self.stopped or self.busy:
@@ -106,12 +126,6 @@ class DeviceCenter:
             if previous.items != self.state.items or previous.mode != self.state.mode:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
-            if job == "access":
-                if error:
-                    self.error += " 连接密码和授权码不受影响。"
-                else:
-                    self.progress = value or ("已开启同账号免输码。连接密码和授权码仍可使用。"
-                                              if self.state.access_epoch else "同账号免输码已关闭。")
             if job == "account_connect" and self.connecting:
                 self._complete_connection(value, error)
             if job == "preview_transfer" and not error:
@@ -146,7 +160,7 @@ class DeviceCenter:
                 self.refresh()
             elif self.state.mode:
                 delay = retry_delay(self.failures, error)
-                if job in ("mobile", "preview_transfer", "transfer", "access", "account_connect") and not delay:
+                if job in ("mobile", "preview_transfer", "transfer", "account_connect") and not delay:
                     delay = 180  # Only refresh the directory. Never retry a manual publication.
                 self.failures = self.failures + 1 if error else 0
                 if delay:
@@ -167,7 +181,7 @@ class DeviceCenter:
         if not messagebox.askyesno(
             "同步手机配对",
             "将本机设备码、虚拟地址、端口和 TLS 公钥指纹写入当前 OneDrive 账号目录。\n"
-            "不上传连接密码、授权码、配对令牌或组网密钥。安卓端连接时仍需验证。\n\n"
+            "配对文件不含连接密码、授权码、配对令牌或组网密钥。\n\n"
             "有目录读取权限的人可以查看这些信息，有写入权限的人可以替换文件。"
             "请勿共享此目录。断开同步不会删除配对文件。\n\n"
             "现在写入或更新本机配对文件吗？",
@@ -202,7 +216,8 @@ class DeviceCenter:
             f"原目录  {preview.source.account}\n目标账号  {preview.account}\n\n"
             f"将当前列表中的 {len(preview.additions)} 台电脑的设备码和名称补充到应用专属目录，"
             "保留目标中已有的名称和删除记录。请确认这是你自己的账号。\n\n"
-            "不会上传连接密码、授权或手机配对文件。原目录保留，本机此后使用新目录。继续吗？",
+            "不会上传连接密码、授权码或手机配对文件。原目录保留，本机此后使用新目录。\n\n"
+            f"{_ACCOUNT_NOTICE}继续吗？",
             parent=window, default="no",
         )
         return approved and self.window is window and not self.busy and not self.stopped
@@ -210,25 +225,29 @@ class DeviceCenter:
     def _status(self):
         active = bool(self.state.mode)
         source = ("账号同步" if self.state.uses_account else "密钥同步" if active else "设备同步")
-        status = ("检查中" if self.busy else "需处理" if self.error else
+        self._monitor_warning = self.monitor.warning
+        warning = self.error or self._monitor_warning
+        status = ("检查中" if self.busy else "需处理" if warning else
                   "目录已读取" if self.state.mode in ("folder", "account_folder", "shared")
                   else "已同步" if active else "未启用")
-        fg = _WARN if self.error else BLUE if self.busy else _OK if active else SECONDARY
+        fg = _WARN if warning else BLUE if self.busy else _OK if active else SECONDARY
         self.app.btn_sync.style(text=source + "  ·  " + status, fg=fg)
         self.app.btn_devices.style(text=f"我的设备  {len(self.state.items)}" if active else "我的设备")
         if not self.window:
             return
-        note = self.progress or self.error or self.monitor.warning
+        note = self.progress or warning
         if not note:
-            if not active:
-                note = "默认只同步设备码和名称。连接密码、授权码和私钥保留在本机。"
+            if not active and self.mode == "account_graph":
+                note = "同账号连接会在 OneDrive 写入临时验证请求。连接密码和授权码不上传。"
+            elif not active:
+                note = "设备列表仅含设备码和名称。连接密码和授权码保留在本机。"
             elif self.state.mode == "shared":
                 note = "密钥保护设备列表。文件传输由所选的共享文件夹或同步工具负责。"
             elif self.state.mode in ("folder", "account_folder"):
                 note = "上传和下载进度请查看 Windows 托盘中的 OneDrive。"
             else:
                 note = "仅访问应用文件夹。列表不代表设备实时在线。"
-        self.note.configure(text=note, fg=color(self.root, _WARN if self.error else SECONDARY))
+        self.note.configure(text=note, fg=color(self.root, _WARN if warning else SECONDARY))
         for button in self.controls:
             button.style(enabled=not self.busy)
         for widget in self.edits:
@@ -454,6 +473,9 @@ class DeviceCenter:
         if account:
             self.caption(second, "设备码和名称以明文保存在 OneDrive，由账号和目录权限保护。请勿共享该目录。",
                          wraplength=p(505), justify="left").pack(anchor="w", pady=(p(10), 0))
+            hint = (_ACCOUNT_NOTICE if self.mode == "account_graph"
+                    else "本机 OneDrive 目录仅同步设备列表，连接时请使用连接密码或授权码。")
+            self.caption(second, hint, fg=BLUE, wraplength=p(510), justify="left").pack(anchor="w", pady=(p(8), 0))
             text = "启用账号同步" if self.mode == "account_folder" else "登录微软账号并同步"
         elif shared and self.create:
             self.caption(second, "第一台电脑创建列表后，请保存同步密钥。").pack(anchor="w", pady=(p(10), 0))
@@ -465,9 +487,6 @@ class DeviceCenter:
         self.submit = self._button(second, text, self._submit, fill=PRIMARY, hover="#6579ff", fg="#fefeff",
                                    pixels=42, bold=True, size=10, symbol="arrow")
         self.submit.pack(fill="x", pady=(p(14), 0))
-        if account:
-            self.caption(second, "可在被控端开启同账号免输码，连接密码和授权码仍可使用。", fg=BLUE,
-                         wraplength=p(510), justify="left").pack(anchor="w", pady=(p(10), 0))
 
     def _submit(self):
         if self.mode == "account_folder":
@@ -517,13 +536,13 @@ class DeviceCenter:
                 self.action(actions, "设置连接密码", self._password, symbol="shield", fg=BLUE).pack(side="left")
         else:
             self._button(actions, "查看同步密钥", self._show_key, symbol="shield", fg=BLUE).pack(side="left")
-        if state.mode == "account_graph" and self.did in state.items:
-            self._button(actions, "关闭同账号免输码" if state.access_epoch else "开启同账号免输码",
-                         self._toggle_access, fg=_OK if state.access_epoch else BLUE,
-                         fill=SOFT, padx=9).pack(side="left", padx=p(4))
-            self.caption(top, "同账号免输码可与连接密码、授权码同时使用。", size=8,
-                         fg=SECONDARY).pack(anchor="w", pady=(p(8), 0))
-        self._button(actions, "断开同步", self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
+        if state.mode == "account_graph":
+            notice = (_ACCOUNT_NOTICE if self.did in state.items else
+                      "本机未加入列表。添加后，服务运行时同一微软账号的其他设备可直接控制本机。")
+            self.caption(top, notice, size=9, fg=BLUE, wraplength=p(505),
+                         justify="left").pack(anchor="w", pady=(p(8), 0))
+        unlink = "退出账号" if state.mode == "account_graph" else "断开同步"
+        self._button(actions, unlink, self._unlink, fill=CARD, fg=SECONDARY).pack(side="right")
         self._button(actions, "切换同步方式", lambda: self._unlink(switch=True),
                      fill=CARD, fg=BLUE).pack(side="right")
         if state.mode == "account_folder":
@@ -679,7 +698,7 @@ class DeviceCenter:
         elif self.state.mode != "account_graph" or did not in self.state.items:
             self.app._account_status("账号或设备列表已更改，请重试。")
         elif result is None:
-            self.app._account_status("对方未开启同账号免输码。可改选连接密码或授权码。")
+            self.app._account_status("请确认对方已更新、登录同一账号并运行被控服务。可改选连接密码或授权码。")
         elif result.did == did:
             self.app._start_tunnel(did, "", False, account=result)
         else:
@@ -693,8 +712,9 @@ class DeviceCenter:
             self._run("edit", partial(self.service.refresh, target=did, label=name.strip()), "正在保存设备名称…")
 
     def _remove(self, did):
+        warning = "移除后无法再通过同账号连接这台设备。" if self.state.mode == "account_graph" else ""
         if messagebox.askyesno("从列表移除", f"要从所有同步列表移除「{self.state.items[did]}」吗？\n"
-                              "该设备的同账号免输码将停用，其他授权和最近记录保留。", parent=self.window):
+                              f"{warning}其他授权和最近记录保留。", parent=self.window):
             self._run("edit", partial(self.service.refresh, target=did, label=None), "正在移除设备…")
 
     def _password(self):
@@ -705,10 +725,12 @@ class DeviceCenter:
         if not self.state.legacy:
             return
         confirmed = self.state
+        notice = _ACCOUNT_NOTICE + "\n\n" if confirmed.mode == "graph" else ""
         if messagebox.askyesno("转为账号同步",
                               f"将当前可见的 {len(self.state.items)} 台设备转入原 OneDrive 账号吗？\n"
                               f"{self.state.account}\n\n"
-                              "设备名称和设备码将以明文保存在账号目录中，请确认目录未共享。不会转移连接密码或远控权限。\n\n"
+                              "设备名称和设备码将以明文保存在账号目录中，请确认目录未共享。不会转移连接密码或授权码。\n\n"
+                              f"{notice}"
                               "已有的账号记录和移除标记会保留。原加密文件不变，请先备份原密钥。"
                               "切换后，本机将不再保存该密钥。", parent=self.window):
             if self.busy or self.state != confirmed:
@@ -717,11 +739,13 @@ class DeviceCenter:
             self._run("migrate", self.service.migrate_account, "正在核对原列表并转入账号同步…")
 
     def _unlink(self, *, switch=False):
-        title = "切换同步方式" if switch else "断开本机同步"
+        graph = self.state.mode == "account_graph"
+        title = "切换同步方式" if switch else "退出账号" if graph else "断开本机同步"
         warning = "" if self.state.uses_account else "若使用密钥，请先备份同步密钥。"
+        impact = "同账号设备将无法再直接控制本机。" if graph else ""
         extra = "之后可重新选择同步方式。两份列表独立保存。" if switch else ""
         if messagebox.askyesno(title, warning + "确认清除本机同步资料、登录缓存和离线列表吗？\n"
-                              "本机同账号免输码将关闭，原目录文件和其他授权保留。" + extra, parent=self.window):
+                              f"{impact}原目录文件和其他授权保留。" + extra, parent=self.window):
             self.monitor.update()
             self._run("switch" if switch else "unlink", self.service.unlink, "正在清除本机同步资料…")
 
@@ -776,7 +800,7 @@ class DeviceCenter:
                 anchor="w", pady=(p(11), 0))
         for line in ("远程窗口按 F8 调整画质、HDR 和连接线路。",
                      "主窗口点 × 可收至托盘。关闭远程画面会结束当前连接。",
-                     "账号同步免密钥，密钥同步免登录。远控权限单独验证。"):
+                     "同一微软账号可直接连接，也可使用连接密码或授权码。"):
             self.caption(body, line).pack(anchor="w", pady=(p(11), 0))
         tk.Frame(body, height=1, bg=LINE).pack(fill="x", pady=p(18))
         self.action(body, "同步指南", lambda: webbrowser.open(_HELP), symbol="cloud").pack(side="left")
@@ -784,36 +808,3 @@ class DeviceCenter:
         self.action(body, "关闭", box.destroy, fill=CARD, fg=BLUE).pack(side="right")
         box.bind("<Escape>", lambda _: box.destroy())
         apply_theme(box, self.app._theme)
-
-    def _toggle_access(self):
-        if self.busy or self.state.mode != "account_graph" or self.did not in self.state.items:
-            return
-        initial = self.state
-        enable = not initial.access_epoch
-        title = "开启同账号免输码" if enable else "关闭同账号免输码"
-        prompt = (f"允许登录 {initial.account} 的 PureView 设备直接控制这台电脑？\n\n"
-                  "每次连接通过 OneDrive 应用专属目录自动验证，不再输入授权码，也不需要本机确认。"
-                  "请确保目录未共享，并为微软账号启用双重验证。\n\n"
-                  "连接密码和授权码仍可使用，原有确认规则不变。"
-                  "服务运行时会定期检查请求。可随时在这里关闭。"
-                  if enable else "关闭后将立即撤销同账号授权，断开此类连接。其他连接方式不受影响。")
-        if not messagebox.askyesno(title, prompt, parent=self.window, default="no"):
-            return
-        if self.busy or self.state != initial:
-            return
-
-        def check():
-            from mobile_pairing import MobileRecord
-            host, cfg = self.app.host, self.app.config
-            if self.stopped or not host.running or not host.server or not cfg.easytier.no_tun:
-                raise UserSyncError("请先启动本机被控服务，使用默认免网卡组网。")
-            if host.server._has_any_client() or self.app._changing_access:
-                raise UserSyncError("请先断开所有远程连接，再在被控电脑本机开启。")
-            MobileRecord.from_host(cfg, running=host.server.easytier.get_status().running)
-            if cfg.port >= 65535:
-                raise UserSyncError("需要可用的相邻视频端口。")
-
-        if not enable:
-            self.monitor.update()
-        self._run("access", partial(self.service.toggle_account_access, enable, check),
-                  "正在开启同账号免输码…" if enable else "正在撤销同账号授权…")

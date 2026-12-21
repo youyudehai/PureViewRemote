@@ -73,14 +73,7 @@ final class DeviceHome extends LinearLayout {
         ui.share(brand, name);
         source = ui.label("", 12, muted, false);
         brand.addView(source);
-        ImageView settings = new ImageView(ui);
-        settings.setImageDrawable(icon(R.drawable.home_settings, ink));
-        settings.setContentDescription("设置");
-        settings.setScaleType(ImageView.ScaleType.CENTER);
-        settings.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), ui.shape(background, 18), null));
-        settings.setOnClickListener(v -> ui.openSettings());
-        settings.setFocusable(true);
-        brand.addView(settings, dp(48), dp(48));
+        ui.addSettingsButton(brand);
         ui.add(header, brand, 0);
 
         LinearLayout heading = ui.stack(false);
@@ -108,27 +101,6 @@ final class DeviceHome extends LinearLayout {
         footer = ui.stack(true);
         list.addFooterView(footer, null, false);
         list.setAdapter(cards);
-
-        View divider = new View(ui);
-        divider.setBackgroundColor(edge);
-        addView(divider, FILL, dp(1));
-        LinearLayout navigation = ui.stack(false);
-        navigation.setBackgroundColor(paper);
-        navigation.setPadding(dp(8), dp(6), dp(8), dp(7));
-        navigation.setBaselineAligned(false);
-        ui.share(navigation, tab("设备", R.drawable.home_devices, true, () -> list.smoothScrollToPosition(0)));
-        ui.share(navigation, tab("手动连接", R.drawable.home_manual, false, () -> {
-            if (directory.waitingForLogin()) directory.show();
-            else ui.fromDeviceId("");
-        }));
-        ui.share(navigation, tab("账号信息", R.drawable.home_account, false, directory::show));
-        addView(navigation, FILL, WRAP);
-    }
-
-    @Override protected void onMeasure(int width, int height) {
-        int limit = dp(680);
-        if (MeasureSpec.getSize(width) > limit) width = MeasureSpec.makeMeasureSpec(limit, MeasureSpec.EXACTLY);
-        super.onMeasure(width, height);
     }
 
     private int dp(int value) { return ui.dp(value); }
@@ -139,17 +111,6 @@ final class DeviceHome extends LinearLayout {
         Drawable drawable = ui.getDrawable(id).mutate();
         drawable.setTint(color);
         return drawable;
-    }
-
-    private TextView tab(String title, int image, boolean selected, Runnable click) {
-        int color = selected ? accent : muted;
-        TextView view = ui.button(title, paper, color, click);
-        view.setSelected(selected);
-        view.setTextSize(12);
-        view.setCompoundDrawablesWithIntrinsicBounds(null, icon(image, color), null, null);
-        view.setCompoundDrawablePadding(dp(4));
-        view.setPadding(dp(2), dp(7), dp(2), dp(6));
-        return view;
     }
 
     void display(RecentPairings recent) {

@@ -1,123 +1,79 @@
 package io.pureview.remote;
 
-import java.io.IOException;
 import java.util.Locale;
 import java.util.regex.Pattern;
-import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 import io.pureview.remote.GraphDirectory.SyncError;
 
-/** Check effective access on a personal app-folder item if Graph returns a shared facet. */
+/** Only Graph's user IDs establish authorship. Sharing status and display names never do. */
 final class GraphPrivacy {
     private static final Pattern GUID = Pattern.compile("[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}");
     private static final Pattern CID = Pattern.compile("[a-fA-F0-9]{16}");
-    // String.strip() is newer than our minimum Android version.
-    private static final Pattern PUBLIC = Pattern.compile("[\\s\\p{Z}\\u0085]*(?:anonymous|organization)[\\s\\p{Z}\\u0085]*");
-    private final String target;
+    private static final String INVALID = "无法核实 OneDrive 当前账号，请确认应用登录和文件写入权限。（AC-USER）";
+    private static final String MISMATCH = "授权文件的账号与当前微软账号不一致，已停止连接。（AC-AUTH）";
 
-    private GraphPrivacy(JSONObject item) {
-        target = item.optJSONObject("folder") == null ? "授权文件" : "应用目录";
+    private GraphPrivacy() {}
+
+    /** Called only on the authenticated /me/drive/special/approot response. */
+    static String rootOwner(JSONObject root) throws SyncError {
+        if (root.optJSONObject("folder") == null || !root.isNull("file")
+                || !root.isNull("remoteItem") || !root.isNull("deleted")) throw new SyncError(INVALID);
+        return owner(root);
     }
 
-    interface Loader {
-        JSONObject load(String url) throws IOException, JSONException;
+    /** Called only for a fresh file created by this login with fail-on-conflict and HTTP 201. */
+    static String probeWriter(JSONObject item) throws SyncError {
+        return inspect(item, null);
     }
 
-    private SyncError unknown() {
-        return new SyncError("OneDrive " + target + "的权限信息不完整，已停止同账号连接。（AC-ACL）");
+    /** False means a field is absent. Disagreements must fail even on partial responses. */
+    static boolean verified(JSONObject item, String expected) throws SyncError {
+        if (expected == null) throw new SyncError(INVALID);
+        return inspect(item, expected) != null;
     }
 
-    private SyncError shared(String reason) {
-        return new SyncError("OneDrive " + target + reason + "，已停止同账号连接。（AC-SHARE）");
+    private static String inspect(JSONObject item, String expected) throws SyncError {
+        if (!item.isNull("remoteItem") || !item.isNull("folder") || !item.isNull("deleted")) {
+            throw new SyncError(INVALID);
+        }
+        String creator = user(item, "createdBy");
+        String editor = user(item, "lastModifiedBy");
+        String claimed = owner(item);
+        String anchor = expected != null ? expected : creator != null ? creator : editor;
+        if (anchor != null && ((creator != null && !same(anchor, creator))
+                || (editor != null && !same(anchor, editor))
+                || (claimed != null && !same(anchor, claimed)))) throw new SyncError(MISMATCH);
+        return creator != null && editor != null ? creator : null;
     }
 
-    static void verify(JSONObject item, String appId, Loader loader) throws SyncError {
-        new GraphPrivacy(item).verifyItem(item, appId, loader);
+    // Only recognized hexadecimal identifiers are case-insensitive. Other IDs are opaque.
+    private static boolean same(String a, String b) {
+        return a.equals(b) || ((CID.matcher(a).matches() || GUID.matcher(a).matches()) && a.equalsIgnoreCase(b));
     }
 
-    private void verifyItem(JSONObject item, String appId, Loader loader) throws SyncError {
-        if (!item.isNull("deleted") || !item.isNull("remoteItem")) throw unknown();
-        if (item.isNull("shared")) return;
-        JSONObject facet = item.optJSONObject("shared");
-        if (facet == null) throw unknown();
-        // Graph deprecated scope. Unknown strings cannot establish either privacy or exposure.
-        if (!facet.isNull("scope")) {
-            Object scope = facet.opt("scope");
-            if (!(scope instanceof String)) throw unknown();
-            if (PUBLIC.matcher(((String) scope).toLowerCase(Locale.ROOT)).matches()) {
-                throw shared("已设为公开或组织范围");
-            }
-        }
-
-        // Do not infer ownership from the folder creator or the last writer.
-        String owner = null;
-        if (!facet.isNull("owner")) {
-            JSONObject set = facet.optJSONObject("owner");
-            owner = set == null ? null : id(set.optJSONObject("user"));
-            if (owner == null) throw unknown();
-        }
-        JSONObject page;
-        try {
-            page = loader.load(GraphDirectory.ITEMS + GraphDirectory.itemId(item) + "/permissions");
-        } catch (Exception malformed) {
-            throw unknown();
-        }
-        JSONArray list = page == null ? null : page.optJSONArray("value");
-        if (list == null || !page.isNull("@odata.nextLink")
-                || (page.has("@odata.count") && !Integer.valueOf(list.length()).equals(page.opt("@odata.count")))) {
-            throw unknown();
-        }
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject grant = list.optJSONObject(i);
-            if (grant == null) throw unknown();
-            if (!grant.isNull("link")) throw shared("存在共享链接");
-            if (!grant.isNull("invitation")) throw shared("存在共享邀请");
-            JSONArray roles = grant.optJSONArray("roles");
-            if (roles == null || roles.length() == 0) throw unknown();
-            for (int j = 0; j < roles.length(); j++) {
-                Object role = roles.opt(j);
-                if (!"owner".equals(role) && !"read".equals(role) && !"write".equals(role))
-                    throw unknown();
-            }
-            boolean seen = false;
-            for (String field : new String[]{"grantedTo", "grantedToV2"}) {
-                if (grant.isNull(field)) continue;
-                check(grant.optJSONObject(field), owner, appId);
-                seen = true;
-            }
-            for (String field : new String[]{"grantedToIdentities", "grantedToIdentitiesV2"}) {
-                if (grant.isNull(field)) continue;
-                JSONArray sets = grant.optJSONArray(field);
-                if (sets == null || sets.length() == 0) throw unknown();
-                for (int j = 0; j < sets.length(); j++) check(sets.optJSONObject(j), owner, appId);
-                seen = true;
-            }
-            if (!seen) throw unknown();
-        }
+    private static String owner(JSONObject item) throws SyncError {
+        if (item.isNull("shared")) return null;
+        JSONObject shared = item.optJSONObject("shared");
+        if (shared == null) throw new SyncError(INVALID);
+        return user(shared, "owner");
     }
 
-    private static String id(JSONObject actor) {
-        Object id = actor == null ? null : actor.opt("id");
-        return id instanceof String && ((String) id).matches("[!-~]{1,256}") ? (String) id : null;
-    }
-
-    private void check(JSONObject actors, String owner, String appId) throws SyncError {
-        if (actors == null || actors.length() != 1) throw unknown();
-        if (actors.has("user")) {
-            String user = id(actors.optJSONObject("user"));
-            if (owner == null || user == null) throw unknown();
-            // Only recognized hexadecimal identifiers are case-insensitive. Other IDs are opaque.
-            if (owner.equals(user) || ((CID.matcher(owner).matches() || GUID.matcher(owner).matches())
-                    && owner.equalsIgnoreCase(user))) return;
-            throw shared("允许其他账号访问");
-        }
-        if (actors.has("application")) {
-            String application = id(actors.optJSONObject("application"));
-            if (application == null || appId == null || !GUID.matcher(appId).matches()) throw unknown();
-            if (appId.equalsIgnoreCase(application)) return;
-            throw shared("允许其他应用访问");
-        }
-        throw shared("允许其他访问者访问");
+    private static String user(JSONObject metadata, String field) throws SyncError {
+        if (metadata.isNull(field)) return null;
+        JSONObject identity = metadata.optJSONObject(field);
+        if (identity == null) throw new SyncError(INVALID);
+        // Some Graph projections include just an application. It cannot identify its user.
+        if (identity.isNull("user")) return null;
+        JSONObject user = identity.optJSONObject("user");
+        if (user == null) throw new SyncError(INVALID);
+        if (user.isNull("id")) return null;
+        Object raw = user.opt("id");
+        if (!(raw instanceof String) || !((String) raw).matches("[!-~]{1,256}")) throw new SyncError(INVALID);
+        String value = (String) raw;
+        if (value.matches("[0-]+")) throw new SyncError(INVALID);
+        return switch (value.toLowerCase(Locale.ROOT)) {
+            case "anonymous", "unknown", "guest", "system", "none", "null" -> throw new SyncError(INVALID);
+            default -> value;
+        };
     }
 }

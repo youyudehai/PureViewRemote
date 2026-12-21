@@ -13,7 +13,7 @@ from cloud_errors import UserSyncError
 TOKEN = "fake-token-never-show"
 DRIVE = "https://graph.microsoft.com/v1.0/me/drive/"
 FOLDER = "A!1"
-NAME = "pvs1-12345678.pvaccess"
+NAME = "pvs2-12345678.pvaccess"
 PATH = DRIVE + "items/" + FOLDER + ":/" + NAME
 FILE = DRIVE + "items/A!2"
 DOWNLOAD = "https://my.microsoftpersonalcontent.com/test?sig=fake-never-show"
@@ -22,8 +22,6 @@ USER = {"user": {"id": "owner"}}
 APP = {"application": {"id": "app"}}
 APP_ID = "08c3bdae-68b4-44b9-a106-c2001ddb7acb"
 SHARED = {"scope": "users", "owner": USER}
-OWNER = {"roles": ["owner"], "grantedToV2": USER}
-APPLICATION = {"roles": ["write"], "grantedTo": {"application": {"id": APP_ID}}}
 EPOCH = "1" * 32
 OPEN = f"open|{EPOCH}"
 ASK = f"ask|{EPOCH}|" + "2" * 64
@@ -56,6 +54,7 @@ class MailboxTests(unittest.TestCase):
         self.request = self.enterContext(patch.object(requests.Session, "request", autospec=True))
         self.token = Mock(return_value=TOKEN)
         self.box = Mailbox(self.token, "12345678", FOLDER)
+        self.box._owner = "owner"  # Already verified for the transport-only tests.
 
     def check(self, index, verb, url):
         call = self.request.call_args_list[index]
@@ -73,134 +72,123 @@ class MailboxTests(unittest.TestCase):
             self.assertIsNone(call.kwargs.get("data"))
         return call.kwargs
 
-    def test_root_checked_against_live_approot_with_application_only_creator(self):
-        root = {"id": FOLDER, "folder": {}, "createdBy": APP, "lastModifiedBy": USER}
+    def verify(self, **overrides):
+        root = dict({"id": FOLDER, "folder": {}, "shared": SHARED, "createdBy": APP}, **overrides)
         self.request.side_effect = [reply(root)]
         self.box.verify_root()
+        self.check(-1, "GET", DRIVE + "special/approot")
+
+    def test_root_checked_against_live_approot_not_the_creator(self):
+        self.verify()
         self.assertEqual(self.request.call_count, 1)
-        self.check(0, "GET", DRIVE + "special/approot")
-        for bad in ({"id": "other"}, {"folder": None}, {"file": {}}, {"shared": {}},
-                    {"remoteItem": {}}, {"deleted": {}}):
-            with self.subTest(bad=bad):
-                self.request.reset_mock()
-                self.request.side_effect = [reply(dict(root, **bad)), reply(status=403)]
-                with self.assertRaises(UserSyncError):
-                    self.box.verify_root()
-                self.assertEqual(self.request.call_count, 2 if "shared" in bad else 1)
-                if "shared" in bad:
-                    self.check(1, "GET", DRIVE + "items/" + FOLDER + "/permissions")
+        for bad in ({"id": "other"}, {"folder": None}, {"file": {}},
+                    {"remoteItem": {}}, {"deleted": {}}, {"shared": False},
+                    {"shared": {"owner": {"user": {"id": "other"}}}}):
+            with self.subTest(bad=bad), self.assertRaises(UserSyncError):
+                self.verify(**bad)
 
-    def test_shared_facet_can_mean_only_the_owner_and_this_application(self):
-        self.assertEqual(self.box.app_id, "")
-        self.box.app_id = APP_ID
-        for facet, values in (({}, []), ({}, [APPLICATION]), (SHARED, [OWNER]),
-                              (SHARED, [OWNER, APPLICATION])):
-            with self.subTest(facet=facet, values=values):
-                root = {"id": FOLDER, "folder": {}, "shared": facet, "createdBy": APP}
-                acl = {"value": values, "@odata.count": len(values)}
-                self.request.reset_mock()
-                self.request.side_effect = [reply(root), reply(acl), info(ASK, shared=facet), reply(acl),
-                                            reply(ASK.encode())]
-                self.box.verify_root()
-                self.assertEqual(self.box.read(), (ASK, ONE))
-                self.assertEqual(self.request.call_count, 5)
-                self.check(0, "GET", DRIVE + "special/approot")
-                acl_headers = self.check(1, "GET", DRIVE + "items/" + FOLDER + "/permissions")["headers"]
-                self.assertEqual(acl_headers["Cache-Control"], "no-cache")
-                self.check(2, "GET", PATH)
-                self.check(3, "GET", FILE + "/permissions")
-                self.assertEqual(self.check(4, "GET", FILE + "/content")["headers"]["If-Match"], ONE)
-
-    def test_permissions_must_be_complete_and_exclude_outside_grants(self):
-        self.box.app_id = APP_ID
-        outsider = {"user": {"id": "someone-else"}}
-        denied = [
-            {}, {"value": None}, {"value": {}}, {"value": [], "@odata.nextLink": DOWNLOAD},
-            {"value": [OWNER], "@odata.count": 2}, {"value": [OWNER], "@odata.count": True},
-            {"value": [], "oversized": "x" * 32768},
-        ]
-        for permission in (
-            None, {}, {"roles": ["read"]}, dict(OWNER, roles=[]), dict(OWNER, roles=["admin"]),
-            dict(OWNER, link={"scope": "anonymous"}), dict(OWNER, invitation={}),
-            dict(OWNER, grantedToV2=outsider), dict(OWNER, grantedTo=outsider),
-            dict(OWNER, grantedToIdentitiesV2=[USER, outsider]), dict(OWNER, grantedToIdentities=[{}]),
-            dict(OWNER, grantedToV2={"group": {"id": "owner"}}),
-            dict(OWNER, grantedToV2={**USER, "group": {"id": "other"}}),
-            dict(APPLICATION, grantedTo={"application": {"id": "08c3bdae-68b4-44b9-a106-c2001ddb7acc"}}),
-        ):
-            denied.append({"value": [OWNER, permission]})
-        for response in [*(reply(body) for body in denied), reply({"error": TOKEN}, 403),
-                         reply(status=302, Location=DOWNLOAD), requests.Timeout(DOWNLOAD)]:
-            with self.subTest(response=response):
-                self.request.reset_mock()
-                self.request.side_effect = [info(shared=SHARED), response]
-                with self.assertRaises(UserSyncError) as caught:
-                    self.box.read()
-                self.assertEqual(self.request.call_count, 2)
-                self.check(1, "GET", FILE + "/permissions")
-                self.assertNotIn(TOKEN, str(caught.exception))
-                self.assertNotIn("fake-never-show", str(caught.exception))
-
-    def test_private_grants_require_an_explicit_owner_or_a_valid_configured_app_id(self):
-        for facet in (True, [], {"scope": "anonymous"}, {"scope": "organization"},
-                      {"owner": {"user": {"id": ""}}}, {"owner": {"group": {"id": "owner"}}}):
-            with self.subTest(facet=facet):
-                self.request.reset_mock()
-                self.request.side_effect = [info(shared=facet)]
-                with self.assertRaises(UserSyncError):
-                    self.box.read()
-                self.assertEqual(self.request.call_count, 1)
-        for facet, grant, app_id in (({}, OWNER, APP_ID), (SHARED, APPLICATION, ""),
-                                      (SHARED, dict(APPLICATION, grantedTo=APP), "app")):
-            with self.subTest(facet=facet, app_id=app_id):
-                self.box.app_id = app_id
-                self.request.reset_mock()
-                self.request.side_effect = [info(shared=facet), reply({"value": [grant]})]
-                with self.assertRaises(UserSyncError):
-                    self.box.read()
-                self.assertEqual(self.request.call_count, 2)
-                self.check(1, "GET", FILE + "/permissions")
-
-    def test_scope_hints_still_require_full_permissions_and_preserve_opaque_ids(self):
-        for hint in ("", "  ", None, "Users", "futureValue"):
-            for owner in ("A123B456789AB12E", APP_ID):
-                person = {"user": {"id": owner}}
-                facet = {"scope": hint, "owner": person}
-                own = {"roles": ["owner"], "grantedToV2": {"user": {"id": owner.swapcase()}}}
-                self.request.reset_mock()
-                self.request.side_effect = [info(shared=facet), reply({"value": [own]}), reply(OPEN.encode())]
-                self.assertEqual(self.box.read(), (OPEN, ONE))
-                self.check(1, "GET", FILE + "/permissions")
-                self.request.side_effect = [info(shared=facet), reply({"value": [own, OWNER]})]
-                with self.assertRaisesRegex(UserSyncError, "授权文件允许其他账号访问.*AC-SHARE"):
-                    self.box.read()
-            self.request.side_effect = [info(shared={"scope": hint}), reply(status=403)]
-            with self.assertRaisesRegex(UserSyncError, "授权文件.*AC-ACL"):
-                self.box.read()
-        self.request.side_effect = [info(shared=dict(SHARED, owner={"user": {"id": "OWNER"}})),
-                                    reply({"value": [OWNER]})]
-        with self.assertRaisesRegex(UserSyncError, "其他账号.*AC-SHARE"):
-            self.box.read()
-
-    def test_help_identifies_offending_item_and_reason_without_secrets(self):
-        for scope in (" ANONYMOUS", "Organization\n", [], 123):
+    def test_sharing_link_neither_blocks_nor_proves_a_connection(self):
+        for scope in ("users", "anonymous", "organization", "future", None):
             self.request.reset_mock()
-            self.request.side_effect = [reply({"id": FOLDER, "folder": {}, "shared": {"scope": scope}})]
-            code = "AC-SHARE" if isinstance(scope, str) else "AC-ACL"
-            with self.assertRaisesRegex(UserSyncError, f"应用目录.*{code}"):
+            self.verify(shared={"owner": USER, "scope": scope})
+            self.request.side_effect = [info(ASK, shared=dict(SHARED, scope=scope)), reply(ASK.encode())]
+            self.assertEqual(self.box.read(), (ASK, ONE))
+            self.assertEqual(self.request.call_count, 3)
+            self.check(1, "GET", PATH)
+            self.assertEqual(self.check(2, "GET", FILE + "/content")["headers"]["If-Match"], ONE)
+
+    def test_matching_file_actors_must_also_match_login(self):
+        for value in ("other", "OWNER", "Guest", "0", "unknown", "Anonymous", "system",
+                      "", "00000000-0000-0000-0000-000000000000", [], True):
+            guest = {"user": {"id": value, "displayName": "owner"}}
+            for fields in (dict(createdBy=guest, lastModifiedBy=guest),
+                           dict(lastModifiedBy=guest), dict(shared={"owner": guest})):
+                with self.subTest(value=value, fields=fields):
+                    self.request.reset_mock()
+                    self.request.side_effect = [info(ASK, **fields)]
+                    with self.assertRaisesRegex(UserSyncError, "AC-AUTH"):
+                        self.box.read()
+                    self.assertEqual(self.request.call_count, 1)
+
+    def test_only_hexadecimal_account_ids_ignore_case(self):
+        for value in ("A123B456789AB12E", APP_ID):
+            self.box = Mailbox(self.token, "12345678", FOLDER)
+            self.verify(shared={"owner": {"user": {"id": value}}})
+            person = {"user": {"id": value.swapcase()}}
+            self.request.side_effect = [info(createdBy=person, lastModifiedBy=person), reply(OPEN.encode())]
+            self.assertEqual(self.box.read(), (OPEN, ONE))
+
+    @staticmethod
+    def probe(**changes):
+        return dict({"id": "A!3", "name": "pvcheck-" + "1"*32 + ".tmp", "eTag": THREE,
+                     "file": {}, "size": 32, "parentReference": {"id": FOLDER},
+                     "createdBy": USER, "lastModifiedBy": USER}, **changes)
+
+    @patch("account_privacy.secrets.token_hex", return_value="1"*32)
+    def test_private_root_proves_identity_with_unique_create_and_exact_cleanup(self, random):
+        for sparse_receipt in (False, True):
+            self.box = Mailbox(self.token, "12345678", FOLDER)
+            self.request.reset_mock()
+            root = {"id": FOLDER, "folder": {}, "createdBy": APP, "lastModifiedBy": APP}
+            receipt = [reply({"id": "A!3"}, 201), reply(self.probe())] if sparse_receipt else [reply(self.probe(), 201)]
+            self.request.side_effect = [reply(root), *receipt, reply(status=204), reply(root), info(), reply(OPEN.encode())]
+            self.box.verify_root()
+            self.assertEqual(self.box._owner, "owner")
+            create = self.check(1, "PUT", DRIVE + "items/" + FOLDER + ":/" + self.probe()["name"] + ":/content")
+            self.assertIn("conflictBehavior=fail", self.request.call_args_list[1].args[2])
+            self.assertEqual(create["headers"]["If-None-Match"], "*")
+            self.assertEqual(create["data"], b"1" * 32)
+            if sparse_receipt:
+                self.check(2, "GET", DRIVE + "items/A!3")
+            self.assertEqual(self.check(-1, "DELETE", DRIVE + "items/A!3")["headers"]["If-Match"], THREE)
+            self.box.verify_root()
+            self.assertEqual(self.box.read(), (OPEN, ONE))
+            self.assertEqual(sum(c.args[1] == "PUT" for c in self.request.call_args_list), 1)
+
+    @patch("account_privacy.secrets.token_hex", return_value="1"*32)
+    def test_invalid_probe_never_confers_identity_or_deletes_other_data(self, random):
+        root = reply({"id": FOLDER, "folder": {}, "shared": {}})
+        other = {"user": {"id": "other"}}
+        for script in ([reply(self.probe())], [reply(status=412)], [reply(status=302, Location=DOWNLOAD)],
+                       [reply(self.probe(id=FOLDER), 201)], [reply(self.probe(remoteItem={}), 201)],
+                       [reply(self.probe(name=NAME), 201)], [reply(self.probe(size=34), 201)],
+                       [reply(self.probe(parentReference={"id": "another"}), 201)],
+                       [reply(self.probe(lastModifiedBy=other), 201)],
+                       [reply({"id": "A!3", "createdBy": other}, 201), reply(self.probe())],
+                       [reply({"id": "A!3", "eTag": ONE}, 201), reply(self.probe())],
+                       [reply({"id": "A!3"}, 201), reply(self.probe(createdBy=APP))]):
+            self.box = Mailbox(self.token, "12345678", FOLDER)
+            self.request.reset_mock()
+            self.request.side_effect = [root, *script]
+            with self.assertRaises(UserSyncError) as error:
                 self.box.verify_root()
-            self.assertEqual(self.request.call_count, 1)
-        self.box.app_id = APP_ID
-        for grant, reason in (({"link": {"webUrl": DOWNLOAD}}, "共享链接"),
-                              ({"invitation": {"email": TOKEN}}, "共享邀请"),
-                              ({"roles": ["read"], "grantedTo": APP}, "其他应用"),
-                              ({"roles": ["read"], "grantedTo": {"group": {"id": TOKEN}}}, "其他访问者")):
-            self.request.side_effect = [reply({"id": FOLDER, "folder": {}, "shared": SHARED}),
-                                        reply({"value": [grant]})]
-            with self.assertRaisesRegex(UserSyncError, f"应用目录.*{reason}.*AC-SHARE") as error:
-                self.box.verify_root()
+            self.assertIsNone(self.box._owner)
             self.assertNotIn(TOKEN, str(error.exception))
             self.assertNotIn("fake-never-show", str(error.exception))
+            self.assertNotIn("DELETE", [call.args[1] for call in self.request.call_args_list])
+
+    def test_fresh_mailbox_must_verify_live_user_before_read_or_create(self):
+        box = Mailbox(self.token, "12345678", FOLDER)
+        for action in (box.read, lambda: box.write(OPEN, "")):
+            with self.assertRaisesRegex(UserSyncError, "AC-AUTH"):
+                action()
+        self.request.assert_not_called()
+
+    def test_sparse_creator_may_only_be_completed_from_exact_version(self):
+        self.request.side_effect = [info(createdBy=APP), info(), reply(OPEN.encode())]
+        self.assertEqual(self.box.read(), (OPEN, ONE))
+        self.check(1, "GET", FILE)
+        for changed in (info(eTag=TWO), info(id="other"), info(size=1)):
+            self.request.side_effect = [info(createdBy=APP), changed]
+            with self.assertRaises(UserSyncError):
+                self.box.read()
+
+    def test_grant_version_rechecked_after_download(self):
+        for changed in (info(OK, eTag=TWO), info(OK, id="other"), info(OK, lastModifiedBy=APP),
+                        info(OK, lastModifiedBy={"user": {"id": "someone"}})):
+            self.request.side_effect = [info(OK), reply(OK.encode()), changed, changed]
+            with self.assertRaises(UserSyncError):
+                self.box.read()
 
     def test_local_invalid_inputs_never_start_oauth_or_graph(self):
         for did, folder in (("did1", FOLDER), ("abc/def", FOLDER), ("A"*33, FOLDER), ("PV1234", FOLDER),
@@ -281,9 +269,9 @@ class MailboxTests(unittest.TestCase):
                     before = OPEN if text == ASK else ASK
                     self.request.reset_mock()
                     self.request.side_effect = [info(before), sparse(text, **partial),
-                                                info(text, eTag=TWO), reply(text.encode())]
+                                                info(text, eTag=TWO), reply(text.encode()), info(text, eTag=TWO)]
                     self.assertEqual(self.box.write(text, ONE), TWO)
-                    self.assertEqual(self.request.call_count, 4)
+                    self.assertEqual(self.request.call_count, 4 + int(text == OK))
                     self.check(0, "GET", PATH)
                     write = self.check(1, "PUT", FILE + "/content")
                     self.assertEqual(write["headers"]["If-Match"], ONE)
@@ -298,17 +286,17 @@ class MailboxTests(unittest.TestCase):
             with self.subTest(partial=partial):
                 self.request.reset_mock()
                 self.request.side_effect = [info(), sparse(**partial), info(OK, eTag=THREE),
-                                            reply(OK.encode()), reply(status=304)]
+                                            reply(OK.encode()), info(OK, eTag=THREE), reply(status=304)]
                 cursor = self.box.write(ASK, ONE)
                 self.assertTrue(cursor)
                 self.assertNotIn(cursor, (ONE, THREE))
-                self.assertEqual(self.request.call_count, 4)
+                self.assertEqual(self.request.call_count, 5)
                 self.assertEqual(self.check(1, "PUT", FILE + "/content")["data"], ASK.encode())
                 self.assertEqual(self.check(3, "GET", FILE + "/content")["headers"]["If-Match"], THREE)
                 self.assertEqual(self.box.read(cursor), (OK, THREE))
-                self.assertEqual(self.request.call_count, 4)
+                self.assertEqual(self.request.call_count, 5)
                 self.assertIsNone(self.box.read(THREE))
-                self.assertEqual(self.check(4, "GET", PATH)["headers"]["If-None-Match"], THREE)
+                self.assertEqual(self.check(5, "GET", PATH)["headers"]["If-None-Match"], THREE)
 
     def test_sparse_receipt_cannot_override_conflicting_fields(self):
         for bad in ({"id": "different"}, {"id": FOLDER}, {"name": "other"},
@@ -329,14 +317,14 @@ class MailboxTests(unittest.TestCase):
             [sparse(), reply(status=302, Location=DOWNLOAD)],
             [sparse(), info(ASK, id="replaced", eTag=TWO)],
             [sparse(), info(ASK, parentReference={"id": "elsewhere"}, eTag=TWO)],
-            [sparse(), info(ASK, shared={}, eTag=TWO), reply(status=403)],
+            [sparse(), info(ASK, shared=False, eTag=TWO)],
             [sparse(), info(ASK, eTag=ONE)],
             [sparse(eTag=TWO), info(ASK, eTag=THREE), reply(ASK.encode())],
             [sparse(), info(ASK, eTag=TWO), reply(ASK[:-1].encode())],
             [sparse(), info(ASK, eTag=TWO), reply((ASK[:-1] + "a").encode())],
-            [sparse(), info(OK, eTag=THREE), reply(OK.replace(EPOCH, "9" * 32).encode())],
-            [sparse(), info(OK, eTag=THREE), reply(OK.replace("2" * 64, "a" * 64).encode())],
-            [sparse(eTag=TWO), info(OK, eTag=TWO), reply(OK.encode())],
+            [sparse(), info(OK, eTag=THREE), reply(OK.replace(EPOCH, "9" * 32).encode()), info(OK, eTag=THREE)],
+            [sparse(), info(OK, eTag=THREE), reply(OK.replace("2" * 64, "a" * 64).encode()), info(OK, eTag=THREE)],
+            [sparse(eTag=TWO), info(OK, eTag=TWO), reply(OK.encode()), info(OK, eTag=TWO)],
         ):
             with self.subTest(responses=responses):
                 self.request.reset_mock()
@@ -348,7 +336,7 @@ class MailboxTests(unittest.TestCase):
 
     def test_invalid_items_stale_versions_and_conflicts_stop_before_writes(self):
         for bad in ({"eTag": TWO}, {"id": FOLDER}, {"id": "../x"}, {"eTag": "*"}, {"file": None},
-                    {"eTag": None, "cTag": ONE}, {"folder": {}}, {"shared": {}}, {"remoteItem": {}},
+                    {"eTag": None, "cTag": ONE}, {"folder": {}}, {"shared": []}, {"remoteItem": {}},
                     {"deleted": {}}, {"parentReference": {"id": "other"}}, {"parentReference": None},
                     {"name": NAME.upper()}, {"lastModifiedBy": {"user": {"id": "other"}}}):
             for fn in (lambda: self.box.write(OK, ONE), lambda: self.box.delete(ONE)):
@@ -357,9 +345,7 @@ class MailboxTests(unittest.TestCase):
                     self.request.side_effect = [info(**bad), reply(status=403)]
                     with self.assertRaises(UserSyncError):
                         fn()
-                    self.assertEqual(self.request.call_count, 2 if "shared" in bad else 1)
-                    if "shared" in bad:
-                        self.check(1, "GET", FILE + "/permissions")
+                    self.assertEqual(self.request.call_count, 1)
         self.request.side_effect = [reply(status=409), info(), reply(status=412), info(), reply(status=412)]
         for fn in (lambda: self.box.write(OPEN, ""), lambda: self.box.write(OK, ONE), lambda: self.box.delete(ONE)):
             with self.assertRaises(UserSyncError) as conflict:
@@ -371,10 +357,10 @@ class MailboxTests(unittest.TestCase):
                     {"lastModifiedBy": {"user": {}}}):
             with self.subTest(bad=bad):
                 for text in (ASK, OK):
-                    self.request.side_effect = [info(text, **bad), reply(text.encode())]
+                    self.request.side_effect = [info(text, **bad), info(text, **bad)]
                     with self.assertRaisesRegex(UserSyncError, "同一微软用户"):
                         self.box.read()
-                self.request.side_effect = [info(ASK, **bad)]
+                self.request.side_effect = [info(ASK, **bad), info(ASK, **bad)]
                 with self.assertRaisesRegex(UserSyncError, "同一微软用户"):
                     self.box.write(OK, ONE)
 
@@ -392,11 +378,10 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaises(UserSyncError):
                 self.box.write(OPEN, ONE)
         self.request.reset_mock()
-        self.request.side_effect = [info(), info(shared={}, eTag=TWO), reply(status=403)]
+        self.request.side_effect = [info(), info(shared=False, eTag=TWO)]
         with self.assertRaises(UserSyncError):
             self.box.write(OPEN, ONE)
-        self.assertEqual(self.request.call_count, 3)
-        self.check(2, "GET", FILE + "/permissions")
+        self.assertEqual(self.request.call_count, 2)
 
     def test_no_redirected_mutations_or_leaked_urls(self):
         hop = reply(status=302, Location=DOWNLOAD)

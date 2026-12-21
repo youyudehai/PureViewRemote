@@ -136,6 +136,18 @@ class AccessChangeTests(unittest.IsolatedAsyncioTestCase):
         host.server.stop = AsyncMock()
         host.server._has_any_client.return_value = False
 
+    async def test_service_stop_revokes_account_grants_before_waiting_for_shutdown(self):
+        host = self.host
+        grants = host.config.account_grants = Mock()
+
+        async def check_shutdown():
+            self.assertFalse(host.running)
+            grants.reset.assert_called_once_with()
+
+        host.server.stop.side_effect = check_shutdown
+        await host._stop_locked()
+        self.assertIsNone(host.server)
+
     async def test_local_opt_in_rotates_keys_and_only_then_resumes(self):
         host, config, server = self.host, self.host.config, self.host.server
         old_pin, old_token, old_secret = config.pin, config.make_pair_token(), config.easytier.network_secret

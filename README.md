@@ -2,25 +2,31 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.3.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.3.2/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.4/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.4/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
 
-## v2.3.2 · 同一台电脑，三种连接方式
+## v2.4 · 登录同一微软账号，点设备即可连接
 
-在被控电脑同时设置连接密码和同账号免输码，授权码仍然可用。Windows 主页可以切换三种方式。安卓点同步设备卡片优先使用同账号，点「⋯」直接选用连接密码或授权码。OneDrive 拒绝免输码时可手动改选，程序不会自动尝试其他凭据。
+**升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
-手机端的设备、手动连接和账号信息使用统一配色。首页右上角的[设置](android/README.md#手机设置)可以选择主题、默认画质、操作方式、保持亮屏和性能数据显示。
+1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
+2. 另一台电脑或安卓手机也更新到 v2.4，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。点同步设备即可发起连接。软件在线核实账号，免输远控密码和授权码。网络仍按实际情况选择直连或中继。
+3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
-安卓首页将同步设备和本机配对合并为一份列表。点卡片即可连接，点「⋯」可选择手动验证。设备插画在手机本地生成，列表不显示实时在线状态。底部的「手动连接」提供设备码、扫码和粘贴入口，「账号信息」管理登录和文件来源。
+新版通过微软返回的账号身份核对每次请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
 
-### 同账号免输码
+### 安卓端
 
-1. 更新两端。被控电脑使用应用内微软登录，在「我的设备」点 **开启同账号免输码**，核对账号后确认一次。
-2. 控制端使用同一微软个人账号、相同应用 ID 和应用专属目录。Windows 在主页「同步设备」点 **同账号**，安卓点首页标有「同账号连接」的卡片。无需输入远控密码、授权码或再次确认。
-3. 在被控端点 **关闭同账号免输码** 即可撤销。请启用微软两步验证，不要共享应用目录。普通同步文件夹、密钥模式和手动导入的设备不提供此权限。
+「设备」「手动连接」「账号信息」共用常驻底栏。打开「账号信息」即可编辑本机昵称和头像、管理微软登录或选择 OneDrive 文件。头像和昵称仅保存在这部手机的应用内。点右上角齿轮调整[主题、默认画质和操作偏好](android/README.md#手机设置)。
 
-OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共享标记会核实访问权限，无法核实或存在外部共享时仍会停止连接。[设置、撤销和排查](pureview-remote/ONEDRIVE.md#同账号免输码)
+<p>
+  <img src="android/screenshots/home-light.png" width="230" alt="设备首页">
+  <img src="android/screenshots/manual.png" width="230" alt="手动连接">
+  <img src="android/screenshots/account-light.png" width="230" alt="账号信息">
+</p>
+
+以上为 Android 15 离线渲染的示例设备与账号。
 
 ## v2.2.1 · 安卓登录与截图
 
@@ -30,7 +36,7 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 
 ## v2.2 · Windows 和安卓共用微软登录配置
 
-**首次设置账号同步时，电脑和手机默认使用同一个 OneDrive 应用专属目录。** 两端内置公开客户端 ID `ab64d775-7820-4051-ab0b-bf7dfb721a63`，普通用户无需查找或填写 ID。登录通过系统浏览器中的微软官方页面完成。默认只同步设备列表。v2.3 起可单独开启同账号免输码。
+**首次设置账号同步时，电脑和手机默认使用同一个 OneDrive 应用专属目录。** 两端内置公开客户端 ID `ab64d775-7820-4051-ab0b-bf7dfb721a63`，普通用户无需查找或填写 ID。登录通过系统浏览器中的微软官方页面完成。v2.4 起，被控服务运行期间应用内登录默认支持同账号连接。
 
 **两端的微软登录回调已通过未登录状态下的检查。** 尚未用真实个人账号验证跨设备同步。也可继续使用设备码、扫码，或用已登录的 Windows OneDrive 目录配合手机选取文件。[维护者配置清单](pureview-remote/ONEDRIVE.md#client-id)
 
@@ -46,7 +52,7 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.3.2 和 Windows v2.3.2 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.4 和 Windows v2.4 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -97,9 +103,9 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 | 不想登录微软账号 | 选择「密钥同步」。两台电脑选取同一份共享文件夹或同步目录，第一台创建列表，第二台用密钥加入。 |
 | 已在用 v1.6 | 旧加密列表继续可用。希望用账号时，在已解锁列表的电脑上确认「转为账号同步」，也可以切换方式并重新添加设备。 |
 
-账号列表由 OneDrive 和文件权限保护，设备名称和设备码以明文 JSON 存储。请勿共享该目录。密钥列表则由客户端加密。**两种方式都不上传远控密码，也不授予远程访问权限。**
+账号列表由 OneDrive 和文件权限保护，设备名称和设备码以明文 JSON 存储。请勿共享该目录。密钥列表则由客户端加密。同步列表不含远控密码。仅通过应用内微软登录并完成在线身份验证的设备支持同账号连接。
 
-要在外面直接连接，请提前在被控电脑上[设置连接密码并开启无人值守](pureview-remote/README.md#连接密码与无人值守)，保持开机联网并运行被控服务。新电脑首次连接输入这个密码即可，无需被控端现场确认。[查看两种同步方式、旧版迁移和隐私说明](pureview-remote/ONEDRIVE.md)
+若使用本机目录或密钥方式，想在外面通过密码连接，请提前在被控电脑上[设置连接密码并开启无人值守](pureview-remote/README.md#连接密码与无人值守)，保持开机联网并运行被控服务。新电脑首次连接输入这个密码即可，无需被控端现场确认。[查看两种同步方式、旧版迁移和隐私说明](pureview-remote/ONEDRIVE.md)
 
 ## 自动选路兼顾画面流畅度
 
@@ -147,13 +153,13 @@ OneDrive 写入回执不全时会回读核实，避免误报共享。遇到共�
 
 ## 发布新版本
 
-先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.3.3`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.3.3`，再点击 **Run workflow**。留空只做构建检查。
+先更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.4.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.4.1`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.3.3
-git push origin refs/tags/v2.3.3
+git tag v2.4.1
+git push origin refs/tags/v2.4.1
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立的发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

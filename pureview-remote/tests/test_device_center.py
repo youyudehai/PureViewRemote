@@ -64,6 +64,17 @@ class DeviceCenterTests(unittest.TestCase):
         self.gui.root.update()
         self.assertFalse(self.center.busy)
 
+    def assert_account_notice(self):
+        def labels(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, self.module.tk.Label):
+                    yield child["text"]
+                yield from labels(child)
+        text = " ".join(labels(self.center.body))
+        for phrase in ("同一微软账号", "直接控制本机", "暂停服务", "退出账号"):
+            self.assertIn(phrase, text)
+        self.assertFalse(any("同账号" in button._text for button in self.center.controls))
+
     def test_setup_refresh_read_other_writer_and_disconnect(self):
         g, dc = self.gui, self.center
         dc.start()
@@ -247,6 +258,7 @@ class DeviceCenterTests(unittest.TestCase):
         g.btn_devices.invoke()
         self.drain()
         self.assertEqual(dc.mode, "account_graph")
+        self.assert_account_notice()
         self.roots.assert_not_called()
         self.assertFalse(dc.advanced)
         self.assertEqual(dc.app_id.get(), MICROSOFT_CLIENT_ID)
@@ -275,6 +287,7 @@ class DeviceCenterTests(unittest.TestCase):
                 next(b for b in dc.controls if b._text == "迁移到微软登录").invoke()
                 self.drain()
                 self.assertIn(preview.account, confirm.call_args.args[1])
+                self.assertIn("直接控制本机", confirm.call_args.args[1])
                 self.assertEqual(confirm.call_args.kwargs["default"], "no")
                 if approved:
                     transfer.assert_called_once_with(preview)
@@ -324,7 +337,8 @@ class DeviceCenterTests(unittest.TestCase):
         dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
         dc.show()
         g.root.update()
-        self.assertIn("开启同账号免输码", [b._text for b in dc.controls])
+        self.assert_account_notice()
+        self.assertIn("退出账号", [b._text for b in dc.controls])
         grant = Connection(OTHER, 9555, "a"*64, "b"*24)
         with patch.object(self.module, "EasyTierClientTunnel") as start, \
                 patch("account_host.connect", return_value=grant), patch.object(g.config, "recall_device") as recall:
@@ -422,7 +436,7 @@ class DeviceCenterTests(unittest.TestCase):
             self.drain()
             auto.assert_called_once()
             self.assertTrue(g._account_card.winfo_ismapped())
-            for text in ("未开启", "连接密码", "授权码"):
+            for text in ("登录同一账号", "被控服务", "连接密码", "授权码"):
                 self.assertIn(text, g.lbl_client_status.cget("text"))
             g._methods["password"].invoke()
             self.assertEqual(g.var_target_id.get(), "8765 4321")
@@ -448,15 +462,60 @@ class DeviceCenterTests(unittest.TestCase):
             self.assertIs(g.client_tunnel, start.return_value)
             self.assertEqual(g._pending_history, (OTHER, "code", ""))
 
-    def test_access_toggle_explains_alternatives_even_if_onedrive_fails(self):
-        from cloud_errors import UserSyncError
-        dc = self.center
-        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家"})
-        with patch("device_center.messagebox.askyesno", return_value=True) as prompt, \
-                patch.object(dc.service, "toggle_account_access", side_effect=UserSyncError("AC-SHARE")):
-            dc._toggle_access()
+    def test_existing_login_discloses_account_access_and_sign_out_stops_monitor(self):
+        g, dc = self.gui, self.center
+        def load():
+            dc.service.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+
+        def unlink():
+            dc.service.state = Snapshot()
+
+        with patch.object(dc.service, "load", side_effect=load), patch.object(dc.service, "refresh"), \
+                patch.object(dc.monitor, "update") as monitor, patch.object(dc.service, "unlink", side_effect=unlink), \
+                patch("device_center.messagebox.askyesno", return_value=True) as prompt:
+            dc.start()
             self.drain()
-            self.assertIn("AC-SHARE", dc.error)
-            for label in ("连接密码", "授权码"):
-                self.assertIn(label, prompt.call_args.args[1])
-                self.assertIn(label, dc.error)
+            prompt.assert_not_called()
+            monitor.assert_called_with(dc.service)
+            self.assertEqual(g.var_method.get(), "account")
+            self.assertTrue(g.lbl_account_access.winfo_ismapped())
+            for text in ("同一微软账号", "直接控制本机", "暂停服务", "退出账号"):
+                self.assertIn(text, g.lbl_account_access["text"])
+            dc.show()
+            self.assert_account_notice()
+            next(b for b in dc.controls if b._text == "退出账号").invoke()
+            monitor.assert_called_with()
+            self.drain()
+            self.assertFalse(g.lbl_account_access.winfo_ismapped())
+            self.assertEqual(g.var_method.get(), "code")
+
+    def test_host_status_updates_monitor_without_resuming_after_unlink_or_exit(self):
+        g, dc = self.gui, self.center
+        with patch.object(dc.monitor, "update") as monitor:
+            g.host.running = True
+            g._host_state_from_thread("online", "就绪")
+            g.root.update()
+            g._host_state_from_thread("online", "网络正常")
+            g.root.update()
+            monitor.assert_called_once_with(dc.service)
+            g.host.server = Mock()
+            g._host_state_from_thread("online", "重启完成")
+            g.root.update()
+            self.assertEqual(monitor.call_count, 2)
+            with patch.object(dc, "monitor", warning="需重新登录"):
+                g._host_state_from_thread("online", "网络正常")
+                g.root.update()
+                self.assertIn("需处理", g.btn_sync._text)
+            g.host.running = False
+            g._host_state_from_thread("offline", "暂停")
+            g.root.update()
+            monitor.assert_called_with()
+            monitor.reset_mock()
+            g.host.running = True
+            dc.busy = True
+            g._host_state_from_thread("online", "就绪")
+            g.root.update()
+            dc.busy, dc.stopped = False, True
+            g._host_state_from_thread("online", "就绪")
+            g.root.update()
+            monitor.assert_not_called()

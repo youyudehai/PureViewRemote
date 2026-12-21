@@ -3,6 +3,7 @@ package io.pureview.remote;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.regex.Pattern;
 import okhttp3.Call;
 import okhttp3.MediaType;
@@ -17,16 +18,15 @@ import static io.pureview.remote.GraphDirectory.ITEMS;
 import io.pureview.remote.GraphDirectory.Entry;
 import io.pureview.remote.GraphDirectory.SyncError;
 
-/** One connection attempt on a worker thread. Only the host may create the file. */
+/** One connection attempt on a worker thread. Only the host creates its authorization file. */
 final class AccountMailbox implements AccountAccess.Mailbox {
-    private static final String UNAVAILABLE = "请先在被控电脑的「我的设备」中开启同账号免输码。";
+    private static final String UNAVAILABLE = "请更新两端，登录同一微软个人账号，并保持电脑的被控服务运行。";
     private static final String CHANGED = "同账号连接请求已变更，请重新连接。";
     private static final String INVALID = "OneDrive 返回的同账号连接信息不完整或格式异常，请重新连接。";
-    private static final String IDENTITY = "无法确认连接文件由同一微软账号创建和修改，已停止连接。";
+    private static final String IDENTITY = "无法核实 OneDrive 文件的创建者和修改者，已停止同账号连接。";
     private static final String LOGIN = "请重新登录同一个人微软账号，并授权应用专属目录。";
     private static final String NETWORK = "无法连接 OneDrive，请检查网络后重试。";
-    private static final String ROOT = DRIVE + "special/approot?$select=id,folder,shared,file,remoteItem,deleted,"
-            + "createdBy,lastModifiedBy";
+    private static final String ROOT = DRIVE + "special/approot?$select=id,folder,shared,file,remoteItem,deleted";
     private static final String FIELDS = "?$select=id,name,file,size,eTag,parentReference,folder,shared,"
             + "remoteItem,deleted,createdBy,lastModifiedBy";
     private static final int MAX_METADATA = 32 * 1024;
@@ -35,7 +35,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     // Local cursor only. Unlike a Graph eTag it is unquoted, and never goes over HTTP.
     private static final String READY = "reply-ready";
     private final Call.Factory client;
-    private final String token, name, appId;
+    private final String token, name;
     private String folder, itemId, version, epoch, owner;
     private String stage = "AC-INIT";
     private Item pending;
@@ -50,24 +50,15 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     }
 
     AccountMailbox(String token, String did) throws IOException {
-        this(token, did, BuildConfig.MICROSOFT_CLIENT_ID);
-    }
-
-    AccountMailbox(String token, String did, String appId) throws IOException {
-        this(token, did, appId, GraphDirectory.client());
+        this(token, did, GraphDirectory.client());
     }
 
     AccountMailbox(String token, String did, Call.Factory client) throws IOException {
-        this(token, did, BuildConfig.MICROSOFT_CLIENT_ID, client);
-    }
-
-    AccountMailbox(String token, String did, String appId, Call.Factory client) throws IOException {
         if (token == null || token.length() > 65536 || !token.matches("[!-~]+")) throw failure(LOGIN);
         if (did == null || !did.matches("(?!PV)[A-Z0-9]{4,32}")) throw failure(INVALID);
         this.client = client;
         this.token = token;
-        this.appId = appId;
-        name = "pvs1-" + did + ".pvaccess";
+        name = "pvs2-" + did + ".pvaccess";
     }
 
     private AccountAccess.Failure failure(String safeMessage) {
@@ -89,13 +80,9 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             if (folder == null) {
                 stage = "AC-ROOT";
                 JSONObject root = metadata(request(ROOT), false);
-                if (root.optJSONObject("folder") == null || !root.isNull("file")) {
-                    throw new SyncError(INVALID);
-                }
                 String id = GraphDirectory.itemId(root);
-                // Graph may attribute the app folder itself to the creating application.
-                // Its creator is not the identity that authorized a connection.
-                checkPrivacy(root);
+                String account = GraphPrivacy.rootOwner(root);
+                owner = account != null ? account : probe(id);
                 folder = id;
             }
             stage = submitted ? "AC-POLL" : "AC-FILE";
@@ -103,7 +90,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             if (item == null) return null;
             Entry file = validate(item);
             if (file.tag.equals(previous)) return null;
-            return download(item, file);
+            return download(file);
         } catch (SyncError | AccountAccess.Failure safe) {
             throw failure(safe.getMessage());
         } catch (IOException network) {
@@ -119,23 +106,13 @@ final class AccountMailbox implements AccountAccess.Mailbox {
         return metadata(query, !previous.isEmpty());
     }
 
-    private Item download(JSONObject item, Entry file) throws IOException, JSONException {
+    private Item download(Entry file) throws IOException, JSONException {
         stage = "AC-CONTENT";
         String text = new String(GraphDirectory.download(client, token, file), StandardCharsets.US_ASCII);
         String[] marker = AccountAccess.marker(text);
         if (epoch != null && !epoch.equals(marker[1])) throw new SyncError(CHANGED);
-        if (submitted && marker[0].equals("ok")) {
-            stage = "AC-AUTH";
-            if (item.isNull("createdBy") || item.isNull("lastModifiedBy")) {
-                // A projected response can omit the actor. Check the same version by ID once.
-                item = metadata(request(ITEMS + file.id), false);
-                Entry complete = validate(item);
-                if (!complete.tag.equals(file.tag) || complete.size != file.size) throw new SyncError(CHANGED);
-            }
-            if (user(item, "createdBy") == null || user(item, "lastModifiedBy") == null) {
-                throw new SyncError(IDENTITY);
-            }
-        }
+        // A preauthenticated CDN redirect may outlive the Graph version it described.
+        if (marker[0].equals("ok")) recheck(file);
         epoch = marker[1];
         itemId = file.id;
         version = file.tag;
@@ -155,9 +132,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
                     MediaType.get("application/octet-stream"));
             Request.Builder put = request(ITEMS + itemId + "/content").header("If-Match", version).put(body);
             JSONObject receipt = metadata(put, false);
-            JSONObject parent = receipt.optJSONObject("parentReference");
-            if (receipt.isNull("eTag") || parent == null || parent.isNull("id") || !receipt.has("size")
-                    || !receipt.has("file") || !receipt.has("name")) return confirm(receipt, text);
+            if (abbreviated(receipt)) return confirm(receipt, text);
             Entry saved = validate(receipt);
             if (saved.size != text.length() || saved.tag.equals(version)) throw new SyncError(CHANGED);
             version = saved.tag;
@@ -174,21 +149,10 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     // Graph's documented 201 for replacing content can omit parentReference and eTag.
     // Check every supplied field first, then read the original path once. Never repeat a PUT.
     private String confirm(JSONObject receipt, String ask) throws IOException, JSONException {
-        Object size = receipt.opt("size");
-        String tag = receipt.isNull("eTag") ? null : receipt.getString("eTag");
-        if (!itemId.equals(GraphDirectory.itemId(receipt)) || !receipt.isNull("folder")
-                || (receipt.has("name") && !name.equals(receipt.opt("name")))
-                || (!receipt.isNull("shared") && !receipt.has("name"))
-                || (receipt.has("file") && receipt.optJSONObject("file") == null)
-                || (receipt.has("size") && (!(size instanceof Integer || size instanceof Long)
-                    || ((Number) size).longValue() != ask.length()))
-                || (!receipt.isNull("parentReference") && !receipt.getJSONObject("parentReference").isNull("id")
-                    && !folder.equals(receipt.getJSONObject("parentReference").opt("id")))
-                || (tag != null && (!tag.matches("\"[!#-~]{1,512}\"") || tag.equals(version)))) {
-            throw new SyncError(CHANGED);
-        }
-        checkActors(receipt);
-        checkPrivacy(receipt);
+        if (!itemId.equals(GraphDirectory.itemId(receipt))) throw new SyncError(CHANGED);
+        String tag = checkReceipt(receipt, folder, name, ask.length());
+        if (version.equals(tag)) throw new SyncError(CHANGED);
+        GraphPrivacy.verified(receipt, owner); // The readback below must supply any missing actors.
         stage = "AC-CHECK";
         JSONObject item = lookup("");
         Entry file = validate(item);
@@ -196,56 +160,94 @@ final class AccountMailbox implements AccountAccess.Mailbox {
         if (file.size == ask.length()) {
             if (tag != null && !tag.equals(file.tag)) throw new SyncError(CHANGED);
             // Two concurrent asks have the exact same size. Only accept this attempt's bytes.
-            if (!download(item, file).text.equals(ask)) throw new SyncError(CHANGED);
+            if (!download(file).text.equals(ask)) throw new SyncError(CHANGED);
             return version;
         }
         // The PC may already have replaced our ask with its encrypted response.
         // Buffer the verified item instead of making its version the next conditional GET.
         if (file.size < ask.length() || file.tag.equals(tag)) throw new SyncError(CHANGED);
-        Item reply = download(item, file);
+        Item reply = download(file);
         if (!reply.text.startsWith("ok|" + ask.substring(4) + "|")) throw new SyncError(CHANGED);
         pending = reply;
         return READY;
     }
 
-    private void checkPrivacy(JSONObject item) throws SyncError {
-        if (!item.isNull("deleted") || !item.isNull("remoteItem")) throw new SyncError(INVALID);
-        if (item.isNull("shared")) return;
-        String previous = stage;
-        stage = "AC-PRIV";
-        GraphPrivacy.verify(item, appId, url -> metadata(request(url), false));
-        stage = previous;
+    private static boolean abbreviated(JSONObject item) {
+        JSONObject parent = item.optJSONObject("parentReference");
+        return item.isNull("eTag") || parent == null || parent.isNull("id")
+                || !item.has("size") || !item.has("file") || !item.has("name");
     }
 
-    private void checkActors(JSONObject item) throws JSONException, SyncError {
-        String creator = user(item, "createdBy"), editor = user(item, "lastModifiedBy");
-        if (owner == null) owner = creator != null ? creator : editor;
-        if (owner != null && ((creator != null && !owner.equals(creator))
-                || (editor != null && !owner.equals(editor)))) throw new SyncError(IDENTITY);
+    private static String checkReceipt(JSONObject item, String folder, String name, int bytes)
+            throws SyncError, JSONException {
+        Object size = item.opt("size");
+        String tag = item.isNull("eTag") ? null : item.getString("eTag");
+        if ((item.has("name") && !name.equals(item.opt("name")))
+                || (item.has("file") && item.optJSONObject("file") == null)
+                || (item.has("size") && (!(size instanceof Integer || size instanceof Long)
+                    || ((Number) size).longValue() != bytes))
+                || (!item.isNull("parentReference") && !item.getJSONObject("parentReference").isNull("id")
+                    && !folder.equals(item.getJSONObject("parentReference").opt("id")))
+                || (tag != null && !tag.matches("\"[!#-~]{1,512}\""))) throw new SyncError(CHANGED);
+        return tag;
     }
 
-    private static String user(JSONObject item, String field) throws JSONException, SyncError {
-        if (item.isNull(field)) return null;
-        JSONObject author = item.getJSONObject(field);
-        if (author.isNull("user")) return null;
-        JSONObject user = author.getJSONObject("user");
-        if (user.isNull("id")) return null;
-        Object id = user.opt("id");
-        if (!(id instanceof String) || !((String) id).matches("[!-~]{1,256}")) throw new SyncError(IDENTITY);
-        return (String) id;
+    private static Entry entry(JSONObject item, String folder, String name, String id) throws SyncError, JSONException {
+        Entry file = new Entry(item, MAX_TEXT);
+        if (!name.equals(item.opt("name")) || file.id.equals(folder) || !item.isNull("deleted")
+                || !folder.equals(item.getJSONObject("parentReference").opt("id"))
+                || !file.tag.equals(item.opt("eTag")) || !file.tag.startsWith("\"")) throw new SyncError(INVALID);
+        if (id != null && !id.equals(file.id)) throw new SyncError(CHANGED);
+        return file;
     }
 
     private Entry validate(JSONObject item) throws IOException, JSONException {
-        Entry file = new Entry(item, MAX_TEXT);
-        if (!name.equals(item.opt("name")) || file.id.equals(folder)
-                || !folder.equals(item.getJSONObject("parentReference").opt("id"))
-                || !file.tag.equals(item.opt("eTag")) || !file.tag.startsWith("\"")) {
-            throw new SyncError(INVALID);
-        }
-        if (itemId != null && !itemId.equals(file.id)) throw new SyncError(CHANGED);
-        checkActors(item);
-        checkPrivacy(item);
+        Entry file = entry(item, folder, name, itemId);
+        if (!GraphPrivacy.verified(item, owner)) recheck(file);
         return file;
+    }
+
+    private void recheck(Entry file) throws IOException, JSONException {
+        stage = "AC-AUTH";
+        JSONObject item = metadata(request(ITEMS + file.id), false);
+        Entry live = entry(item, folder, name, file.id);
+        if (!live.tag.equals(file.tag) || live.size != file.size) throw new SyncError(CHANGED);
+        if (!GraphPrivacy.verified(item, owner)) throw new SyncError(IDENTITY);
+    }
+
+    private static String randomHex(SecureRandom random) {
+        byte[] value = new byte[16];
+        random.nextBytes(value);
+        return AuthProof.hex(value, value.length);
+    }
+
+    // If approot has no owner, use a fresh, conflict-protected write by this OAuth session.
+    // Only a confirmed creation can establish identity. Never use an existing file for this.
+    private String probe(String directory) throws IOException, JSONException {
+        stage = "AC-PROBE";
+        SecureRandom random = new SecureRandom();
+        String filename = "pvcheck-" + randomHex(random) + ".tmp";
+        String url = ITEMS + directory + ":/" + filename + ":/content?@microsoft.graph.conflictBehavior=fail";
+        byte[] bytes = randomHex(random).getBytes(StandardCharsets.US_ASCII);
+        RequestBody body = RequestBody.create(bytes, MediaType.get("application/octet-stream"));
+        JSONObject receipt = metadata(request(url).header("If-None-Match", "*").put(body), false);
+        String id = GraphDirectory.itemId(receipt);
+        if (id.equals(directory)) throw new SyncError(INVALID);
+        String tag = checkReceipt(receipt, directory, filename, bytes.length);
+        String writer = GraphPrivacy.probeWriter(receipt);
+        JSONObject item = abbreviated(receipt) || writer == null
+                ? metadata(request(ITEMS + id), false) : receipt;
+        Entry created = entry(item, directory, filename, id);
+        if (created.size != bytes.length || (tag != null && !tag.equals(created.tag))) throw new SyncError(CHANGED);
+        String identity = GraphPrivacy.probeWriter(item);
+        if (identity == null) throw new SyncError(IDENTITY);
+        GraphPrivacy.verified(receipt, identity); // Reject contradictions in a partial receipt.
+        // Clean up exactly this version. A conflict or timeout must never trigger a broader delete.
+        try (Response ignored = client.newCall(request(ITEMS + created.id)
+                .header("If-Match", created.tag).delete().build()).execute()) {
+            // The probe contains only random bytes. Never follow a redirect or retry on failure.
+        } catch (IOException | RuntimeException ignored) { }
+        return identity;
     }
 
     private Request.Builder request(String url) throws IOException {
@@ -265,8 +267,10 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             if (status == 409 || status == 412) throw new SyncError(CHANGED);
             if (status == 429 || status >= 500) throw new SyncError("OneDrive 繁忙，请稍后重试。");
             ResponseBody body = response.body();
-            if ((status != 200 && !(status == 201 && request.method().equals("PUT")))
-                    || body == null || body.contentLength() > MAX_METADATA
+            boolean put = "PUT".equals(request.method());
+            boolean create = put && "*".equals(request.header("If-None-Match"));
+            boolean success = create ? status == 201 : status == 200 || (put && status == 201);
+            if (!success || body == null || body.contentLength() > MAX_METADATA
                     || !"identity".equalsIgnoreCase(response.header("Content-Encoding", "identity"))
                     || body.source().request(MAX_METADATA + 1L)) throw new SyncError(INVALID);
             byte[] bytes = body.source().readByteArray();

@@ -109,6 +109,8 @@ class HomeDeviceTests(unittest.TestCase):
         g = self.gui
         g.config.recent_devices = [dict(device_id=FIRST, method="password", protected_credential="opaque")]
         self.snapshot({FIRST: "工作站"}, mode="account_graph")
+        self.assertEqual(g.var_method.get(), "account")
+        self.assertFalse(g.lbl_account_access.winfo_ismapped())
         g.var_target_pin.set("old-pin")
         row = g._recent_box.winfo_children()[0]
         row.event_generate("<Button-1>", x=4, y=4)
@@ -123,6 +125,23 @@ class HomeDeviceTests(unittest.TestCase):
         self.action("授权码").invoke()
         self.assertEqual(g.var_method.get(), "account")
         g.config.recall_device.assert_not_called()
+        g._on_connect_click.assert_not_called()
+
+    def test_loading_account_preserves_explicit_code_and_password_fields(self):
+        g = self.gui
+        for mode in ("code", "password"):
+            self.snapshot({}, mode="")
+            g._methods[mode].invoke()
+            self.snapshot({LOCAL: "本机", FIRST: "工作站"}, mode="account_graph")
+            self.assertEqual(g.var_method.get(), mode)
+            self.assertTrue(g.lbl_account_access.winfo_ismapped())
+            g.var_target_id.set(FIRST)
+            g.var_target_pin.set("typed")
+            self.snapshot({LOCAL: "本机", FIRST: "其他名称"}, mode="account_graph")
+            self.assertEqual(g.var_target_pin.get(), "typed")
+            self.assertEqual(g.var_target_id.get(), FIRST)
+            g.var_target_pin.set("")
+            g.var_target_id.set("")
         g._on_connect_click.assert_not_called()
 
     def test_late_refresh_respects_selection_and_keeps_pages_independent(self):

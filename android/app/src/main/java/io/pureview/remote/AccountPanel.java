@@ -10,12 +10,12 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
+import android.view.ContextThemeWrapper;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -29,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 import static io.pureview.remote.HomeDevice.Method;
+import static io.pureview.remote.AccountPage.Section;
 
 /** User-selected documents and Graph are independent sources, never implicitly mixed. */
 final class AccountPanel {
@@ -39,7 +40,8 @@ final class AccountPanel {
     private final LocalDirectory local;
     private final MicrosoftLogin login;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private AlertDialog panel;
+    private AccountPage page;
+    private String progressNote = "", accountNote = "";
     private HomeTheme theme;
     private LinearLayout body;
     private boolean busy, disposed, checkingRedirect;
@@ -55,26 +57,51 @@ final class AccountPanel {
         login = new MicrosoftLogin(ui);
     }
 
-    private boolean open() { return !disposed && panel != null && panel.isShowing(); }
+    private boolean open() { return !disposed && page != null; }
 
-    private void ensurePanel() {
-        if (open()) return;
+    private void ensurePage() {
+        if (open() || disposed || connection != null) return;
         theme = ui.theme();
-        ScrollView scroll = new ScrollView(ui);
-        body = ui.stack(true);
-        body.setPadding(ui.dp(21), 0, ui.dp(21), ui.dp(18));
-        scroll.addView(body);
-        panel = new AlertDialog.Builder(ui, theme.dialogTheme).setTitle("账号信息").setView(scroll)
-                .setNegativeButton("关闭", null).create();
-        ui.present(panel);
+        page = new AccountPage(ui);
+        ui.mountAccount(page);
+    }
+
+    void leavePage() {
+        page = null;
+        body = null;
     }
 
     void show() {
         if (disposed || connection != null) return;
-        ensurePanel();
-        if (busy) progress();
+        ensurePage();
+        if (busy) progress(progressNote);
         else if (login.waiting()) waiting("");
         else render("");
+    }
+
+    void profileChanged() {
+        if (open() && page.section() == Section.INFO) information(accountNote);
+    }
+
+    void recreatePage() {
+        if (!open()) return;
+        Section previous = page.section();
+        leavePage();
+        ensurePage();
+        if (busy || login.waiting()) show();
+        else if (previous == Section.CONFIGURE) configure();
+        else if (previous == Section.REMOVE) remove();
+        else information(accountNote);
+    }
+
+    boolean back() {
+        if (!open() || (page.section() != Section.CONFIGURE && page.section() != Section.REMOVE)) return false;
+        show();
+        return true;
+    }
+
+    void reselect() {
+        if (open() && !back()) page.smoothScrollTo(0, 0);
     }
 
     boolean linked() { return login.enabled() || local.enabled(); }
@@ -121,10 +148,7 @@ final class AccountPanel {
     }
 
     void stopped() {
-        if (connection != null) {
-            connection.cancel();
-            if (open()) panel.dismiss();
-        }
+        if (connection != null) connection.dismiss();
     }
 
     /** Only the bundled app-folder profile can skip the settings screen. A custom ID,
@@ -142,7 +166,7 @@ final class AccountPanel {
             authorize(bundled, true, MicrosoftLogin.Prompt.CHOOSE);
             return;
         }
-        ensurePanel();
+        ensurePage();
         if (busy) progress();
         else configure();
     }
@@ -153,7 +177,7 @@ final class AccountPanel {
 
     private void startBrowser(Callable<Intent> request, boolean choose) {
         if (busy || disposed) return;
-        ensurePanel();
+        ensurePage();
         progress("正在准备微软登录…");
         background(request, browser -> {
             waiting("");
@@ -174,8 +198,8 @@ final class AccountPanel {
         main.postDelayed(timeout, remaining);
         ui.updateDevices();
         if (!open()) return;
-        panel.setTitle("等待微软登录");
-        body.removeAllViews();
+        page.begin(Section.WAITING, "等待微软登录", null);
+        body = page.card();
         if (!note.isEmpty()) paragraph(note, theme.warning);
         paragraph("请在浏览器完成验证。看到「打开应用」时，选择 PureView Remote。回到此处后会自动继续。", theme.ink);
         paragraph("如果浏览器没有返回授权结果，可改用 Chrome 或三星浏览器重新登录。新登录会替换上一次请求。", theme.muted);
@@ -208,7 +232,7 @@ final class AccountPanel {
         if (busy) return false;
         checkingRedirect = true;
         main.removeCallbacks(timeout);
-        ensurePanel();
+        if (ui.atHome()) ensurePage();
         progress("正在核对微软登录结果…");
         background(() -> login.consume(url), exchange -> {
             checkingRedirect = false;
@@ -242,8 +266,7 @@ final class AccountPanel {
 
     private void signInOptions() {
         ui.add(body, ui.button("登录微软账号", theme.primary, 0xffffffff, this::signIn), 10);
-        paragraph("使用与电脑相同的个人微软账号。默认读取 OneDrive 应用专属目录，选择同账号连接时也会写入临时请求。", theme.muted);
-        action("高级登录设置", this::configure);
+        paragraph("登录与电脑相同的微软个人账号，同步设备。连接时会在 OneDrive 应用专属目录写入临时请求。", theme.muted);
     }
 
     private void paragraph(String text, int color) {
@@ -266,7 +289,9 @@ final class AccountPanel {
         catalogVersion = version;
         fileCatalog = version.isEmpty();
         appCatalog = !fileCatalog && login.appFolder();
-        if (closeSettings && open()) panel.dismiss();
+        // An explicit sign-in or file import changes the active account. Clear
+        // any manual draft opened while the picker was away. A refresh stays put.
+        if (closeSettings) ui.showDevices();
         render("");
     }
 
@@ -280,36 +305,31 @@ final class AccountPanel {
             ui.directoryMessage(message);
             return;
         }
-        panel.setTitle("账号信息");
-        body.removeAllViews();
+        information(message);
+    }
+
+    private void information(String message) {
+        accountNote = message;
+        page.begin(Section.INFO, "账号信息", null);
+        body = page.card();
         boolean online = login.enabled(), files = local.enabled();
-        if (!message.isEmpty()) paragraph(message, theme.warning);
-        LinearLayout profile = ui.stack(true);
-        profile.setBackground(ui.shape(theme.background, 16));
-        profile.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(14));
-        String state = !online ? "未登录" : validCatalog() ? "已登录" : "已保存登录信息";
-        ui.add(profile, ui.label("微软账号  ·  " + state, 17, theme.ink, true), 0);
         String path = online ? login.appFolder() ? "OneDrive 应用专属目录" : "Windows 同步目录"
-                : files ? "已选 OneDrive 文件" : "未关联设备目录";
-        ui.add(profile, ui.label(path, 14, theme.muted, false), 5);
-        if (validCatalog()) ui.add(profile, ui.label("已同步 " + catalog.size() + " 台设备", 14, theme.accent, false), 5);
-        ui.add(body, profile, 8);
+                : files ? "已选 OneDrive 文件" : "";
+        page.accountStatus(body, online, validCatalog(), path, catalog.size());
+        if (!message.isEmpty()) paragraph(message, theme.warning);
         if (online) {
-            if (login.appFolder()) paragraph("点设备可发起同账号连接。点「⋯」也可直接使用连接密码或授权码。", theme.muted);
-            action("切换账号或高级登录设置", this::configure);
-            ui.add(body, ui.button("退出登录", theme.background, theme.warning, this::remove), 10);
-        } else {
-            signInOptions();
-            if (files) {
-                paragraph("已关联 OneDrive 文件。新增电脑后请重新选择全部设备文件。", theme.muted);
-                action("重新选择文件", this::pick);
-                action("取消关联", this::remove);
-            } else fileOption();
+            if (login.appFolder()) paragraph("两端更新后登录同一微软个人账号，保持电脑的被控服务运行。点设备即可连接。", theme.muted);
+            else paragraph("此目录仅同步列表。要使用同账号连接，请切换到应用专属目录。", theme.muted);
+        } else signInOptions();
+
+        LinearLayout actions = page.card();
+        page.link(actions, online ? "切换账号或高级登录设置" : "高级登录设置", theme.ink, this::configure);
+        if (!online) {
+            page.link(actions, files ? "重新选择文件" : "选择 OneDrive 文件  ·  免注册", theme.ink, this::pick);
+            if (files) page.link(actions, "取消关联", theme.warning, this::remove);
         }
-        action("内置组网与开源许可", () -> {
-            panel.dismiss();
-            ui.license();
-        });
+        page.link(actions, "内置组网与开源许可", theme.ink, ui::license);
+        if (online) page.link(actions, "退出登录", theme.warning, this::remove);
     }
 
     private void fileOption() {
@@ -369,7 +389,6 @@ final class AccountPanel {
                 ui.directoryMessage("登录状态已更改，请刷新设备列表。");
                 return;
             }
-            ensurePanel();
             connection = new Connection(row, catalogVersion);
             connection.start();
             return;
@@ -387,7 +406,8 @@ final class AccountPanel {
         private final HomeDevice row;
         private final DeviceList.Device device;
         private final Pairing known;
-        private final LinearLayout owner = body;
+        private final LinearLayout owner = ui.stack(true);
+        private final AlertDialog prompt;
         private final Runnable deadline = () -> finish(null, AccountAccess.TIMEOUT);
         private volatile String version;
         private volatile boolean cancelled;
@@ -398,13 +418,19 @@ final class AccountPanel {
             this.device = row.synced;
             this.known = ui.known(device.id);
             this.version = version;
+            owner.setPadding(ui.dp(21), ui.dp(6), ui.dp(21), ui.dp(20));
+            ui.add(owner, ui.label("正在请求连接 " + device.label + "…\n请保持此窗口打开，最多等待 45 秒。",
+                    14, ui.theme().accent, false), 6);
+            prompt = new AlertDialog.Builder(ui, ui.theme().dialogTheme).setTitle("同账号连接")
+                    .setView(owner).setNegativeButton("取消", null).create();
         }
 
         private boolean active() { return !cancelled && current(version); }
 
         void start() {
-            progress("正在请求连接 " + device.label + "…\n请保持此窗口打开，最多等待 45 秒。");
+            busy = true;
             owner.addOnAttachStateChangeListener(this);
+            ui.present(prompt);
             main.postDelayed(deadline, AccountAccess.TIMEOUT_MS);
             task = worker.submit(() -> {
                 try {
@@ -440,7 +466,7 @@ final class AccountPanel {
                         ui.updateDevices();
                     }
                 });
-                AccountMailbox box = new AccountMailbox(token, device.id, session.id);
+                AccountMailbox box = new AccountMailbox(token, device.id);
                 AccountAccess.Grant grant = AccountAccess.request(box, device.id, known, device.pairing, this::active);
                 main.post(() -> finish(grant, ""));
             } catch (AccountAccess.Failure safe) {
@@ -453,8 +479,8 @@ final class AccountPanel {
         private void finish(AccountAccess.Grant grant, String message) {
             if (cancelled) return;
             cancel();
-            if (!open() || owner != body || ui.isFinishing() || ui.isDestroyed()) return;
-            panel.dismiss();
+            if (!prompt.isShowing() || disposed || ui.isFinishing() || ui.isDestroyed()) return;
+            prompt.dismiss();
             if (!current(version)) {
                 clearCatalog();
                 ui.directoryMessage(SIGN_IN);
@@ -462,6 +488,11 @@ final class AccountPanel {
                 ui.directoryMessage("登录状态或电脑证书已更改，请重新核对设备。");
             } else if (grant == null) ui.accountUnavailable(row, message);
             else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret);
+        }
+
+        void dismiss() {
+            cancel();
+            if (prompt.isShowing()) prompt.dismiss();
         }
 
         void cancel() {
@@ -485,8 +516,9 @@ final class AccountPanel {
     }
 
     private void configure() {
-        panel.setTitle("高级登录设置");
-        body.removeAllViews();
+        if (!open() || busy) return;
+        page.begin(Section.CONFIGURE, "高级登录设置", this::show);
+        body = page.card();
         String saved = login.clientId();
         String preferred = MicrosoftLogin.preferredClientId(saved, BuildConfig.MICROSOFT_CLIENT_ID);
         boolean online = login.enabled();
@@ -522,7 +554,7 @@ final class AccountPanel {
                 app.setChecked(true);
             });
         }
-        CheckBox confirm = new CheckBox(panel.getContext());
+        CheckBox confirm = new CheckBox(new ContextThemeWrapper(ui, theme.dialogTheme));
         confirm.setButtonTintList(ColorStateList.valueOf(theme.accent));
         if (online) {
             confirm.setText("确认在新账号授权并成功读取目录后替换本机登录。取消或失败将保留原账号。");
@@ -582,7 +614,7 @@ final class AccountPanel {
     }
 
     private RadioButton option(String text) {
-        RadioButton button = new RadioButton(panel.getContext());
+        RadioButton button = new RadioButton(new ContextThemeWrapper(ui, theme.dialogTheme));
         button.setButtonTintList(ColorStateList.valueOf(theme.accent));
         button.setMinHeight(ui.dp(48));
         button.setId(android.view.View.generateViewId());
@@ -595,9 +627,10 @@ final class AccountPanel {
 
     private void progress(String message) {
         busy = true;
+        progressNote = message;
         if (!open()) return;
-        panel.setTitle(connection == null ? "账号信息" : "同账号连接");
-        body.removeAllViews();
+        page.begin(Section.PROGRESS, "账号信息", null);
+        body = page.card();
         paragraph(message, theme.accent);
     }
 
@@ -614,9 +647,10 @@ final class AccountPanel {
     }
 
     private void remove() {
-        body.removeAllViews();
+        if (!open() || busy) return;
         boolean online = login.enabled();
-        panel.setTitle(online ? "退出微软账号？" : "取消文件关联？");
+        page.begin(Section.REMOVE, online ? "退出微软账号？" : "取消文件关联？", this::show);
+        body = page.card();
         if (online) {
             paragraph("将清除本机保存的微软登录凭据。你可以保留公开客户端 ID 和目录选项，方便下次登录。", theme.muted);
             if (local.enabled()) paragraph("原先选择的本地文件仍可从「我的设备」访问。", theme.muted);
@@ -637,7 +671,6 @@ final class AccountPanel {
             else local.clear();
             return true;
         }, ok -> {
-            if (open()) panel.dismiss();
             render("");
             if (linked()) refresh();
         }, "无法清除登录信息，请重试。");
@@ -664,7 +697,7 @@ final class AccountPanel {
 
     boolean result(int request, int code, Intent data) {
         if (request != PICK) return false;
-        ensurePanel();
+        ensurePage();
         if (code != Activity.RESULT_OK || data == null) {
             render("已取消选择文件。");
             return true;
@@ -711,7 +744,8 @@ final class AccountPanel {
 
     void close() {
         disposed = true;
-        if (connection != null) connection.cancel();
+        if (connection != null) connection.dismiss();
+        leavePage();
         nextRedirect = null;
         main.removeCallbacks(timeout);
         worker.shutdownNow();

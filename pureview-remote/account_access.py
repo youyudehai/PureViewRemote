@@ -1,4 +1,4 @@
-"""One-time controller credentials exchanged through a private Microsoft app folder.
+"""One-time controller credentials exchanged through Microsoft Graph.
 
 The mailbox authenticates membership. X25519 and authenticated encryption keep
 the credential out of file history. Only a short-lived public key reaches the
@@ -29,7 +29,7 @@ from pairing import derive_easytier_credentials
 
 _INVALID = "无法验证同账号连接信息，请核对设备并刷新列表。"
 _CHANGED = "本次同账号连接请求已失效或被替换，请重新连接。"
-_TIMEOUT = "电脑未及时响应。请确认被控电脑在线，并已开启同账号连接。"
+_TIMEOUT = "电脑未及时响应。请确认两端已登录同一微软个人账号，且被控服务正在运行。"
 _KEY = re.compile("[0-9a-f]{64}")
 _MARKER = re.compile(r"(?:open\|[0-9a-f]{32}|ask\|[0-9a-f]{32}\|[0-9a-f]{64}"
                      r"|ok\|[0-9a-f]{32}\|[0-9a-f]{64}\|[0-9a-f]{64}\|[0-9a-f]{24}\|[A-Za-z0-9_-]{22,768})")

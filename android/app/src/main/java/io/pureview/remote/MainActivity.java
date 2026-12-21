@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
@@ -27,6 +28,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -40,6 +42,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
 import static io.pureview.remote.HomeDevice.Method;
+import static io.pureview.remote.MainTabs.Tab;
 
 public final class MainActivity extends Activity {
     static final int BG = 0xff0b101c, PANEL = 0xff151e32, SURFACE = 0xff202e4b;
@@ -58,6 +61,8 @@ public final class MainActivity extends Activity {
     private EditText secret;
     private ControlScreen control;
     private DeviceHome devices;
+    private MainTabs tabs;
+    private AppProfile profile;
     private HomeTheme theme;
     private HomeDevice manualOrigin, pendingAccount;
     private AlertDialog deviceChooser;
@@ -90,6 +95,7 @@ public final class MainActivity extends Activity {
         }
         setContentView(root);
         preferences = getPreferences(MODE_PRIVATE);
+        profile = new AppProfile(this);
         directory = new AccountPanel(this);
         recent = new RecentPairings(preferences.getString(RECENT, ""), preferences.getString(LAST, ""));
         if (preferences.contains(LAST)) saveRecent();
@@ -115,8 +121,35 @@ public final class MainActivity extends Activity {
 
     HomeTheme theme() { return theme; }
 
+    AppProfile profile() { return profile; }
+
+    void profileChanged() {
+        if (!isDestroyed() && !isFinishing() && control == null) directory.profileChanged();
+    }
+
     void openSettings() {
-        if (devices != null && control == null) RemoteSettings.show(this);
+        if (tabs != null && control == null) RemoteSettings.show(this);
+    }
+
+    void addSettingsButton(LinearLayout header) {
+        ImageView settings = new ImageView(this);
+        Drawable gear = getDrawable(R.drawable.home_settings).mutate();
+        gear.setTint(theme.ink);
+        settings.setImageDrawable(gear);
+        settings.setScaleType(ImageView.ScaleType.CENTER);
+        settings.setContentDescription("设置");
+        settings.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff),
+                shape(theme.background, 18), null));
+        settings.setFocusable(true);
+        settings.setOnClickListener(v -> openSettings());
+        header.addView(settings, dp(48), dp(48));
+    }
+
+    void addPageHeading(LinearLayout content, String title) {
+        LinearLayout header = stack(false);
+        share(header, label(title, 25, theme.ink, true));
+        addSettingsButton(header);
+        add(content, header, 0);
     }
 
     void themeChanged() {
@@ -124,7 +157,11 @@ public final class MainActivity extends Activity {
         boolean changed = theme.light != next.light;
         theme = next;
         if (!changed || control != null) return;
-        if (devices != null) {
+        boolean account = tabs != null && tabs.selected() == Tab.ACCOUNT;
+        tabs = null;
+        if (account) {
+            directory.recreatePage();
+        } else if (devices != null) {
             home(status.getVisibility() == View.VISIBLE ? status.getText().toString() : "");
         } else {
             // Never persist credentials to restore a form across theme changes.
@@ -248,18 +285,57 @@ public final class MainActivity extends Activity {
         decor.setSystemUiVisibility(light ? flags | mask : flags & ~mask);
     }
 
-    private void home(String message) {
+    private void navigate(Tab tab) {
+        if (tabs == null || control != null || isDestroyed() || isFinishing()) return;
+        if (tab == tabs.selected()) {
+            if (tab == Tab.DEVICES) devices.revealStatus();
+            if (tab == Tab.ACCOUNT) directory.reselect();
+            return;
+        }
+        switch (tab) {
+            case DEVICES -> home("");
+            case MANUAL -> fromDeviceId("");
+            case ACCOUNT -> directory.show();
+        }
+    }
+
+    private void mount(Tab tab, View content) {
+        if (tab != Tab.ACCOUNT) directory.leavePage();
+        if (root.getWindowToken() != null)
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        if (tabs == null) {
+            root.removeAllViews();
+            surface(theme.background, theme.light);
+            tabs = new MainTabs(this, this::navigate);
+            root.addView(tabs, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER_HORIZONTAL));
+        }
+        tabs.display(tab, content);
+    }
+
+    private void clearDestination() {
         clearForm();
         target = null;
         manualOrigin = pendingAccount = null;
         draftId = draftPort = "";
         draftMethod = "pin";
-        if (root.getWindowToken() != null)
-            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
-        root.removeAllViews();
+    }
+
+    void mountAccount(AccountPage page) {
+        clearDestination();
+        devices = null;
+        status = null;
+        mount(Tab.ACCOUNT, page);
+        refreshScreenProtection();
+    }
+
+    void showDevices() {
+        if (control == null && !isDestroyed() && !isFinishing()) home("");
+    }
+
+    private void home(String message) {
+        clearDestination();
         devices = new DeviceHome(this, directory);
-        surface(devices.background, devices.light);
-        root.addView(devices, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER_HORIZONTAL));
+        mount(Tab.DEVICES, devices);
         status = devices.status;
         updateDevices();
         if (!message.isEmpty()) notice(message);
@@ -284,19 +360,13 @@ public final class MainActivity extends Activity {
     private void manual() {
         clearForm();
         devices = null;
-        root.removeAllViews();
-        surface(theme.background, theme.light);
         ScrollView scroll = new ScrollView(this);
-        root.addView(scroll, FILL, FILL);
+        scroll.setVerticalScrollBarEnabled(false);
+        mount(Tab.MANUAL, scroll);
         LinearLayout body = stack(true);
-        body.setPadding(dp(22), dp(28), dp(22), dp(20));
+        body.setPadding(dp(20), dp(14), dp(20), dp(24));
         scroll.addView(body, new FrameLayout.LayoutParams(FILL, WRAP));
-        LinearLayout brand = stack(false);
-        brand.addView(button("‹  返回", theme.tint, theme.accent, () -> home("")));
-        TextView title = label("手动连接", 22, theme.ink, true);
-        title.setGravity(Gravity.END);
-        share(brand, title);
-        add(body, brand, 0);
+        addPageHeading(body, "手动连接");
 
         status = label("", 14, theme.warning, false);
         status.setVisibility(View.GONE);
@@ -307,7 +377,7 @@ public final class MainActivity extends Activity {
         GradientDrawable border = shape(theme.paper, 22);
         border.setStroke(dp(1), theme.edge);
         card.setBackground(border);
-        add(body, card, 15);
+        add(body, card, 16);
         if (target == null) {
             LinearLayout line = stack(false);
             share(line, label("配对码连接", 18, theme.ink, true));
@@ -401,6 +471,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (profile.result(request, result, data)) return;
         if (directory.result(request, result, data)) return;
         IntentResult scanned = IntentIntegrator.parseActivityResult(request, result, data);
         if (scanned == null) { super.onActivityResult(request, result, data); return; }
@@ -429,6 +500,7 @@ public final class MainActivity extends Activity {
     }
 
     private void notice(String text) {
+        if (status == null) return;
         status.setText(text);
         status.setVisibility(View.VISIBLE);
         if (devices != null) {
@@ -642,6 +714,8 @@ public final class MainActivity extends Activity {
         manualOrigin = null;
         draftId = draftPort = "";
         surface(BG, false);
+        tabs = null;
+        directory.leavePage();
         root.removeAllViews();
         control.open(root, authMode, value);
     }
@@ -714,6 +788,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (control != null) disconnect(control, "已断开连接。");
+        else if (tabs != null && tabs.selected() == Tab.ACCOUNT && directory.back()) return;
         else if (devices == null) home("");
         else super.onBackPressed();
     }
@@ -742,6 +817,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         directory.close();
+        profile.close();
         if (control != null) control.close();
         control = null;
         if (dialog != null) dialog.dismiss();
