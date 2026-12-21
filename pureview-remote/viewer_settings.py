@@ -94,6 +94,14 @@ def build_settings(win, initial, status, submit) -> None:
                               command=_toggle_frames)
     frame_summary.pack(fill="x")
 
+    def _office():
+        submit({"op": "office"})
+        win.destroy()
+
+    office = tk.Button(pad, name="office", bg=CARD, fg=ACCENT, relief="flat",
+                       font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2", pady=7,
+                       command=_office)
+
     # This selector commits independently of the video/audio form.
     relay_box = tk.Frame(pad, name="relay_settings", bg=CARD, padx=8, pady=7)
     relay_box.columnconfigure(1, weight=1)
@@ -211,6 +219,14 @@ def build_settings(win, initial, status, submit) -> None:
         _sync_hdr()
         latency.configure(text=state["latency"])
         _sync_frames()
+        if state.get("office_available"):
+            rate = state.get("office_rate")
+            hint = f"当前目标 {rate} Mbps" if rate else "动态码率"
+            office.configure(text=f"4K 办公高清   ·   HEVC 60 帧   ·   {hint}")
+            if not office.winfo_manager():
+                office.pack(after=frame_panel, fill="x", pady=(0, 8))
+        elif office.winfo_manager():
+            office.pack_forget()
 
     def _poll_status():
         nonlocal status_timer, theme, next_theme_check

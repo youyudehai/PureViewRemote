@@ -22,6 +22,7 @@ from statistics import median, quantiles
 import access_keys
 import session_path
 from decode_worker import DecodeJob, DecodeQueue
+from direct_quality import DirectQuality
 from playback_health import POOR, STALL, PlaybackHealth
 from viewer_path import ViewerPath
 from viewer_stats import ViewerStats
@@ -309,6 +310,11 @@ class NativeRemoteViewer(ViewerPath):
         self._req_seq = 0
         self._pending_ctrl: dict[int, tuple[bytes, float, int]] = {}
         self._hot_bitrate = False
+        self._direct_generation = None
+        self._direct: DirectQuality | None = None
+        self._wheel_time = float("-inf")
+        self._direct_check = 0.0
+        self._last_direct_ping = 0
         self._auto_video_rid = 0
         self._manual_rate_rid = 0
         self._requested_rate = 0
@@ -446,6 +452,7 @@ class NativeRemoteViewer(ViewerPath):
         iy = max(-1200, min(1200, int(dy)))
         if ix or iy:
             self._send(MAGIC + bytes([C_MOUSE_WHEEL]) + struct.pack(">hh", ix, iy))
+            self._wheel_time = time.monotonic()
 
     def _send_key_sdl(self, sdl_scancode: int, down: bool) -> None:
         mapped = SDL_SCANCODE_TO_XT.get(sdl_scancode)
@@ -671,6 +678,8 @@ class NativeRemoteViewer(ViewerPath):
 
     def _record_repair(self, fid: int, now: float) -> None:
         """Avoid another encoder restart while repeated repairs mask packet loss."""
+        if self._direct is not None:
+            self._direct.repair(fid)
         if self._measuring_playback():
             self._playback.repaired(fid)
         if not self.is_relay or self._user_manual_config:
@@ -875,6 +884,58 @@ class NativeRemoteViewer(ViewerPath):
         self._pressure_streak += 1
         return self._pressure_streak >= (2 if self._hot_bitrate else 3)
 
+    def _direct_available(self) -> bool:
+        return (self.authenticated and not self.is_relay
+                and self.link_label.endswith(("·P2P直连", "·局域网直连"))
+                and self._direct_generation is not None
+                and self._direct_generation == self._reassembler.stream_gen)
+
+    def _office_available(self) -> bool:
+        if not self._direct_available() or not self._hot_bitrate:
+            return False
+        if self.video_w * self.video_h >= 3200 * 1800:
+            return True
+        idx, monitors = self.video_config.get("monitor_index"), self.monitors
+        if type(idx) is not int or not 0 <= idx < len(monitors) or not isinstance(monitors[idx], dict):
+            return False
+        w, h = monitors[idx].get("width"), monitors[idx].get("height")
+        return type(w) is int and type(h) is int and w * h >= 3200 * 1800
+
+    def _check_direct_quality(self, now: float) -> None:
+        # RX owns the sampler. A route handoff, generation change or manual
+        # edit must never transfer a temporary rate into the user's profile.
+        if now < self._direct_check:
+            return
+        self._direct_check = now + .04
+        base = self.video_config.get("bitrate_mbps")
+        fps = self.video_config.get("fps")
+        if not (self._direct_available() and self._hot_bitrate and self._ever_decoded
+                and self._playback_visible and not self._user_manual_config and not self._relay_overrides
+                and type(fps) is int and 15 <= fps <= 144
+                and self.video_w * self.video_h >= 3200 * 1800 and type(base) is int and 15 <= base <= 50):
+            self._direct = None
+            return
+        wire = self._reassembler
+        if self._direct is None or self._direct.base != base:
+            self._direct = DirectQuality(base, now, wire.incomplete_drops, wire.fec_recoveries)
+        presented = time.perf_counter() - self._last_video_present
+        # Normal periodic IDRs also set waiting_keyframe during assembly.
+        # Only a reference gap with no IDR in flight indicates a broken GOP.
+        missing = wire.waiting_keyframe and wire.get_keyframe_progress() is None
+        rate = self._direct.sample(
+            now, wheel=self._wheel_time, drops=wire.incomplete_drops, repaired=wire.fec_recoveries,
+            smooth=min(self.render_fps, self.server_fps) >= fps * .82 and presented < .12,
+            stalled=presented > .25 or missing or self._decode_queue.needs_keyframe)
+        if rate is not None:
+            with self._ctrl_lock:
+                if self._user_manual_config:
+                    return
+                # Each fresh sample supersedes the previous one. An old
+                # request retried after a path change would renew a bad rate.
+                rid = self.send_ctrl_reliable({"type": "direct_quality", "base": base, "mbps": rate,
+                                               "stream_gen": wire.stream_gen})
+                self._pending_ctrl.pop(rid, None)
+
     def _check_relay_quality(self, now: float) -> None:
         if not self.is_relay or self._user_manual_config:
             return
@@ -970,6 +1031,8 @@ class NativeRemoteViewer(ViewerPath):
     def _accept_generation(self, generation: int, now: float) -> None:
         if generation == self._decode_queue.generation:
             return
+        self._direct = None
+        self._direct_generation = None
         with self._frame_lock:
             self._decode_queue.advance_locked(generation)
             self._latest_frame = None
@@ -1061,6 +1124,7 @@ class NativeRemoteViewer(ViewerPath):
                         self.auth_status = f"{prefix}正在接收首帧关键帧 ({got_c}/{tot_c} 分片)..."
 
                 self._report_playback(now)
+                self._check_direct_quality(now)
                 self._check_relay_quality(now)
 
             # Resend unacknowledged reliable control commands
@@ -1104,6 +1168,8 @@ class NativeRemoteViewer(ViewerPath):
                 if generation is not None and generation != self._decode_queue.generation:
                     self._accept_generation(generation, now)
                 while frame is not None:
+                    if self._direct is not None and not frame.is_keyframe:
+                        self._direct.picture(len(frame.data))
                     self._decode_queue.put(frame, time.perf_counter())
                     if frame.is_keyframe:
                         self._initial_key_deadline = 0.0
@@ -1125,6 +1191,10 @@ class NativeRemoteViewer(ViewerPath):
                 cur_us = int(received_at * 1_000_000) & 0xFFFFFFFFFFFFFFFF
                 rtt = max(0, int((cur_us - sent_us) / 1000))
                 if rtt < 15000:
+                    if (self._direct is not None and self._last_direct_ping < sent_us <= cur_us
+                            and 2 <= _mbps <= 120):
+                        self._last_direct_ping = sent_us
+                        self._direct.pong(time.monotonic(), rtt, _mbps)
                     self.rtt_ms = rtt
                     if cur_us >= sent_us:
                         with self._frame_lock:
@@ -1150,6 +1220,7 @@ class NativeRemoteViewer(ViewerPath):
                     if not 0 <= gen <= 255 or not self._reassembler.accept_generation(gen):
                         continue
                     self._accept_generation(gen, now)
+                    self._direct_generation = gen if meta.get("direct_quality") is True else None
                     if meta.get("video_config"):
                         self.video_config.update(meta["video_config"])
                         self._hdr_pending_until = 0.0
@@ -1484,7 +1555,10 @@ class NativeRemoteViewer(ViewerPath):
 
     def _settings_status(self):
         # Read only published counters and text. No SDL, Tk or network calls.
+        direct = self._direct
         return dict(summary=asdict(self._viewer_stats.summary), hot_bitrate=self._hot_bitrate,
+                    office_available=self._office_available(),
+                    office_rate=direct.confirmed if direct is not None and not self._user_manual_config else 0,
                     latency=self._latency_text(time.perf_counter()),
                     hdr_mode=self.video_config.get("hdr_mode"), hdr_detail=self._hdr_detail,
                     hdr_pending=time.monotonic() < self._hdr_pending_until,
@@ -1500,6 +1574,21 @@ class NativeRemoteViewer(ViewerPath):
                 self._choose_relay(message["index"])
         elif op == "hdr":
             self._toggle_hdr(compatibility=message["cpu"] is True)
+        elif op == "office":
+            # Session only. Use the host monitor's own dimensions and keep
+            # its current HDR choice. Leave relay safety enabled on handoff.
+            with self._ctrl_lock:
+                if not self._office_available():
+                    return
+                self._cancel_auto_video()
+                self._pending_ctrl.pop(self._manual_rate_rid, None)
+                self._requested_rate_until = 0
+                self._user_manual_config = False
+                self._relay_overrides.clear()
+                self.resolution_mode = "remote"
+                self.send_ctrl_reliable(dict(type="set_video", persist=False, width=0, height=0,
+                                             preset="hq", codec="hevc", chroma="420", fps=60,
+                                             bitrate_mbps=30, draw_mouse=False))
         elif op == "apply":
             video = message["video"]
             mode = message["mode"]

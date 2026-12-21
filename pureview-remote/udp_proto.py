@@ -69,6 +69,7 @@ FEC_GROUP_SIZE = 8
 REPAIR_WINDOW = 8  # Maximum number of P-frames held for an earlier missing reference.
 _DELTA_DEADLINE = 0.100
 _KEY_DEADLINE = 0.350
+_NACK_INTERVAL = 0.020
 
 # Codec IDs packed into video chunk flags
 CODEC_H264 = 0
@@ -352,8 +353,7 @@ class FrameReassembler:
         self.highest_completed_id = 0
         self.highest_seen_id = 0
         self._have_completed = False
-        self._nack_fid: int | None = None
-        self._nack_count = 0
+        self._nack_counts: dict[int, int] = {}
         self._next_nack = 0.0
 
     def get_keyframe_progress(self) -> tuple[int, int, int] | None:
@@ -365,6 +365,7 @@ class FrameReassembler:
     def _lost_reference(self) -> None:
         self.incomplete_drops += 1
         self._frames.clear()
+        self._nack_counts.clear()
         self._kf_entry = None
         self.waiting_keyframe = True
 
@@ -383,7 +384,7 @@ class FrameReassembler:
         return (self._kf_fid, missing[:max_count]) if missing else None
 
     def get_missing_chunks(self) -> tuple[int, list[int]] | None:
-        """Poll every ~10 ms. Repair only the earliest undecodable reference."""
+        """Repair in order, overlapping adjacent losses within the same NACK budget."""
         now = time.monotonic()
         if now < self._next_nack:
             return None
@@ -406,6 +407,20 @@ class FrameReassembler:
                 indices = [i for i, part in enumerate(entry.parts) if part is None][:48]
                 if not indices:
                     return None
+                # A round trip can exceed the retry interval. Spend at most
+                # one retry slot on the next delta while the first reply is
+                # in flight. Both tails must have arrived, with time left for
+                # two more head requests. Never guess at another missing frame.
+                if (self._nack_counts.get(fid) == 1 and entry.parts[-1] is not None
+                        and len(entry.parts) - entry.received <= 48
+                        and now - first < _DELTA_DEADLINE - 2 * _NACK_INTERVAL):
+                    successor = (fid + 1) & 0xFFFFFFFF
+                    following = self._frames.get(successor)
+                    if (following is not None and successor not in self._nack_counts
+                            and following.parts[-1] is not None and now - following.last_rx >= 0.008
+                            and 0 < len(following.parts) - following.received <= 48):
+                        fid = successor
+                        indices = [i for i, part in enumerate(following.parts) if part is None]
             else:
                 # A later frame arrived first. Allow brief reordering before
                 # requesting the missing frame even if *all* its packets were lost.
@@ -415,13 +430,11 @@ class FrameReassembler:
             limit = 3
         else:
             return None
-        if self._nack_fid != fid:
-            self._nack_fid = fid
-            self._nack_count = 0
-        if self._nack_count >= limit:
+        attempts = self._nack_counts.get(fid, 0)
+        if attempts >= limit:
             return None
-        self._nack_count += 1
-        self._next_nack = now + 0.020
+        self._nack_counts[fid] = attempts + 1
+        self._next_nack = now + _NACK_INTERVAL
         return fid, indices
 
     def _get_or_create(self, fid: int, flags: int, cap_ms: int, total: int, now: float) -> _Assembly | None:
@@ -439,6 +452,7 @@ class FrameReassembler:
             # A new key supersedes stale deltas. Keep any *later* deltas that
             # arrived first, but never allow them to advance past the key.
             self._frames = {i: e for i, e in self._frames.items() if _after(i, fid)}
+            self._nack_counts = {i: n for i, n in self._nack_counts.items() if _after(i, fid)}
             if self._kf_fid is None:
                 self.highest_seen_id = fid
             self._kf_fid = fid
@@ -463,6 +477,7 @@ class FrameReassembler:
 
     def _complete(self, fid: int, entry: _Assembly) -> AssembledFrame:
         assert self._stream_gen is not None
+        self._nack_counts.pop(fid, None)
         self.highest_completed_id = fid
         self._have_completed = True
         return AssembledFrame(

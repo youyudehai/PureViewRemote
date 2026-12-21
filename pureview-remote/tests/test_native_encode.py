@@ -72,6 +72,19 @@ class NativeEncodeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 command(value)
 
+    def test_native_hq_passes_preset_and_preserves_full_resolution_frame_rate_and_gop(self):
+        mon = MonitorInfo(0, "test", "Screen", 0, 0, 3840, 2160, 60, True)
+        for codec in ("h264", "hevc"):
+            for hdr in ("off", "sdr"):
+                with self.subTest(codec=codec, hdr=hdr):
+                    cfg = VideoConfig(codec=codec, hdr_mode=hdr, preset="hq",
+                                      bitrate_mbps=36, fps=60, gop_seconds=2)
+                    self.assertTrue(nv.compatible(cfg, codec + "_nvenc", native_only=True))
+                    args = nv.command(Path("worker"), cfg, mon, (3840, 2160), white_nits=203)
+                    self.assertEqual(args[3:17], [
+                        "--width", "3840", "--height", "2160", "--fps", "60",
+                        "--mbps", "36", "--codec", codec, "--preset", "hq", "--gop", "120"])
+
     def setup_host(self, mode="off", white=187.25):
         monitor = MonitorInfo(0, "test", "Synthetic", 0, 0, 3840, 2160, 60, True)
         for attr, value in (("get_ffmpeg_exe", "unused"), ("get_nvenc_helper", Path(__file__)),
@@ -208,6 +221,24 @@ class NativeEncodeTests(unittest.IsolatedAsyncioTestCase):
         worker.terminate.assert_called_once()
         worker.kill.assert_called_once()
         self.assertEqual(worker.wait.await_count, 2)
+
+    async def test_rate_refusal_preserves_last_confirmed_value_and_accepts_next_edit(self):
+        proc = process()
+        session = nv.NativeSession(proc)
+        self.addAsyncCleanup(session.close)
+        proc.stdin.write.side_effect = proc.stderr.feed_data
+        self.assertTrue(await session.set_bitrate(30))
+        proc.stdin.write.side_effect = lambda _: proc.stderr.feed_data(b"rate_failed 48\r\n")
+        # A matching rejection should return immediately, before the normal
+        # missing-ack deadline forces the fallback path.
+        with patch.object(nv, "_RATE_TIMEOUT", 5):
+            self.assertFalse(await asyncio.wait_for(session.set_bitrate(48), 1))
+        self.assertTrue(session.alive)
+        self.assertEqual(session.confirmed_mbps, 30)
+        proc.stdin.write.side_effect = lambda data: proc.stderr.feed_data(b"rate_failed 48\n" + data)
+        self.assertTrue(await session.set_bitrate(32))
+        self.assertEqual(session.confirmed_mbps, 32)
+        proc.terminate.assert_not_called()
 
     async def test_rate_edit_keeps_native_session_failed_edit_falls_back(self):
         proc = process()

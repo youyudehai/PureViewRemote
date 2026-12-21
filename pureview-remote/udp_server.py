@@ -78,6 +78,7 @@ class UdpClient:
     auth_retry_until: float = 0.0
     path: session_path.SessionPath | None = field(default=None, repr=False)
     last_rate_id: int = 0
+    last_quality_id: int = 0
 
 
 class _UdpPacer:
@@ -135,6 +136,9 @@ class _UdpPacer:
             # stall or a large IDR without discarding its first three deltas.
             if is_keyframe:
                 self._pending.clear()
+                # on_video_frame discards the old GOP's repair cache here.
+                # Its queued retransmits must not hold up the new reference.
+                self._retx_queue.clear()
             elif self._pending and len(self._pending) >= 3 + int(self._pending[0].key):
                 # Overload: preserve the front of the chain and replace its
                 # tail with the latest frame. Never overwrite an unsent IDR.
@@ -433,6 +437,7 @@ class PureViewUdpServer:
             "codec": info.codec,
             "codec_id": self._codec_id,
             "stream_gen": self._stream_gen,
+            "direct_quality": True,
             "width": info.width,
             "height": info.height,
             "extradata_b64": base64.b64encode(info.description).decode("ascii") if info.description else "",
@@ -580,7 +585,7 @@ class PureViewUdpServer:
         if ptype == C_PING and len(body) >= 8:
             client_ts_us = struct.unpack_from(">Q", body, 0)[0]
             fps_x10 = int(round(self.parent.video.measured_fps * 10))
-            mbps = int(self.parent.video.config.bitrate_mbps)
+            mbps = self.parent.video.live_bitrate
             self._send(addr, MAGIC + bytes([S_PONG]) + struct.pack(">QHH", client_ts_us, fps_x10 & 0xFFFF, mbps & 0xFFFF))
         elif ptype == C_MOUSE_ABS and len(body) >= 4:
             x_u16, y_u16 = struct.unpack_from(">HH", body, 0)
@@ -794,7 +799,17 @@ class PureViewUdpServer:
             # Only the live session can request a new IDR. Rate-limited across
             # all viewers. Never pause the stream or restart FFmpeg for this.
             self.parent.video.request_idr()
+        elif mtype == "direct_quality":
+            # Only fresh samples may extend a temporary rate. Manual edits
+            # supersede feedback, never the reverse, even with UDP reordering.
+            if req_id is None or req_id <= client.last_quality_id:
+                return
+            client.last_quality_id = req_id
+            if all(type(msg.get(k)) is int for k in ("stream_gen", "base", "mbps")):
+                await self.parent.direct_quality(client, req_id, msg["stream_gen"], msg["base"], msg["mbps"])
         elif mtype == "set_video":
+            if req_id is not None:
+                client.last_quality_id = max(client.last_quality_id, req_id)
             # Reliable controls are numbered in send order, but a retry may
             # arrive after the user has already selected another rate.
             if req_id is not None and type(msg.get("bitrate_mbps")) is int:

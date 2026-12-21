@@ -68,6 +68,85 @@ inline void nvCheck(NVENCSTATUS code, const char* operation) {
     }
 }
 
+// SDK 12.1 has a capability bit for temporal AQ, not spatial AQ or multipass.
+// Check CBR support and let the driver validate the exact optional combination.
+inline void initializeEncoder(const NV_ENCODE_API_FUNCTION_LIST& api, void* device,
+                              const Options& opts, void*& session,
+                              NV_ENC_INITIALIZE_PARAMS& init, NV_ENC_CONFIG& cfg) {
+    const auto original = init;
+    bool enhance = IsEqualGUID(opts.preset, NV_ENC_PRESET_P5_GUID);
+    for (;;) {
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
+        open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open.apiVersion = NVENCAPI_VERSION;
+        open.device = device;
+        open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        nvCheck(api.nvEncOpenEncodeSessionEx(&open, &session), "Open NVENC session");
+
+        init = original;
+        NV_ENC_CAPS_PARAM cap{};
+        cap.version = NV_ENC_CAPS_PARAM_VER;
+        cap.capsToQuery = NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
+        int dynamic = 0;
+        nvCheck(api.nvEncGetEncodeCaps(session, init.encodeGUID, &cap, &dynamic), "Query dynamic bitrate");
+        if (!dynamic) throw std::runtime_error("Driver does not support dynamic bitrate");
+        NV_ENC_PRESET_CONFIG preset{};
+        preset.version = NV_ENC_PRESET_CONFIG_VER;
+        preset.presetCfg.version = NV_ENC_CONFIG_VER;
+        nvCheck(api.nvEncGetEncodePresetConfigEx(session, init.encodeGUID, init.presetGUID,
+                init.tuningInfo, &preset), "Configure low-latency preset");
+        cfg = preset.presetCfg;
+        configure(cfg, opts);
+        if (enhance) {
+            cap.capsToQuery = NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES;
+            int modes = 0;
+            enhance = api.nvEncGetEncodeCaps(session, init.encodeGUID, &cap, &modes) == NV_ENC_SUCCESS
+                      && (modes & NV_ENC_PARAMS_RC_CBR) != 0;
+            if (enhance) {
+                // Both passes work on the current frame. Keep spatial AQ mild
+                // so dense text retains bits alongside flat page backgrounds.
+                auto& rc = cfg.rcParams;
+                rc.enableAQ = 1;
+                rc.aqStrength = 4;
+                rc.enableTemporalAQ = 0;
+                rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+            }
+        }
+        init.encodeConfig = &cfg;
+        const auto status = api.nvEncInitializeEncoder(session, &init);
+        if (status == NV_ENC_SUCCESS || !enhance) {
+            nvCheck(status, "Initialize NVENC");
+            return;
+        }
+
+        // Never reuse a failed session or its possibly modified preset.
+        // Retry exactly once with the original P5 low-latency configuration.
+        auto failed = session;
+        session = nullptr;
+        nvCheck(api.nvEncDestroyEncoder(failed), "Close rejected NVENC session");
+        enhance = false;
+    }
+}
+
+inline bool reconfigureRate(const NV_ENCODE_API_FUNCTION_LIST& api, void* session,
+                            const NV_ENC_INITIALIZE_PARAMS& init, NV_ENC_CONFIG& cfg, UINT mbps) {
+    if (cfg.rcParams.averageBitRate == mbps * 1000000u) return true;
+    // Keep GOP, rate-control features and references unchanged. A rejected
+    // rate must not tear down a working stream or mutate the active settings.
+    auto next = cfg;
+    setBitrate(next, mbps, init.frameRateNum);
+    NV_ENC_RECONFIGURE_PARAMS change{};
+    change.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    change.reInitEncodeParams = init;
+    change.reInitEncodeParams.encodeConfig = &next;
+    const auto status = api.nvEncReconfigureEncoder(session, &change);
+    if (status == NV_ENC_ERR_UNSUPPORTED_PARAM || status == NV_ENC_ERR_INVALID_PARAM ||
+        status == NV_ENC_ERR_UNIMPLEMENTED) return false;
+    nvCheck(status, "Reconfigure bitrate");
+    cfg = next;
+    return true;
+}
+
 // One outstanding picture, synchronous operation on the same thread as
 // D3D11. NVENC only owns its input between MapInput and UnmapInput.
 class NvSession {
@@ -100,15 +179,9 @@ public:
         if (!create) throw std::runtime_error("Missing NVIDIA codec API");
         api_.version = NV_ENCODE_API_FUNCTION_LIST_VER;
         nvCheck(create(&api_), "Load NVENC 12.1");
-        if (!api_.nvEncGetEncodePresetConfigEx || !api_.nvEncReconfigureEncoder)
+        if (!api_.nvEncGetEncodeCaps || !api_.nvEncGetEncodePresetConfigEx ||
+            !api_.nvEncInitializeEncoder || !api_.nvEncReconfigureEncoder || !api_.nvEncDestroyEncoder)
             throw std::runtime_error("Missing NVENC low-latency support");
-        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
-        open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        open.apiVersion = NVENCAPI_VERSION;
-        open.device = device;
-        open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-        nvCheck(api_.nvEncOpenEncodeSessionEx(&open, &session_), "Open NVENC session");
-
         init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init_.encodeGUID = opts.hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
         init_.presetGUID = opts.preset;
@@ -120,21 +193,7 @@ public:
         init_.frameRateDen = 1;
         init_.enablePTD = 1;
 
-        NV_ENC_CAPS_PARAM cap{};
-        cap.version = NV_ENC_CAPS_PARAM_VER;
-        cap.capsToQuery = NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
-        int dynamic = 0;
-        nvCheck(api_.nvEncGetEncodeCaps(session_, init_.encodeGUID, &cap, &dynamic), "Query dynamic bitrate");
-        if (!dynamic) throw std::runtime_error("Driver does not support dynamic bitrate");
-        NV_ENC_PRESET_CONFIG preset{};
-        preset.version = NV_ENC_PRESET_CONFIG_VER;
-        preset.presetCfg.version = NV_ENC_CONFIG_VER;
-        nvCheck(api_.nvEncGetEncodePresetConfigEx(session_, init_.encodeGUID, init_.presetGUID,
-                init_.tuningInfo, &preset), "Configure low-latency preset");
-        cfg_ = preset.presetCfg;
-        configure(cfg_, opts);
-        init_.encodeConfig = &cfg_;
-        nvCheck(api_.nvEncInitializeEncoder(session_, &init_), "Initialize NVENC");
+        initializeEncoder(api_, device, opts, session_, init_, cfg_);
 
         NV_ENC_REGISTER_RESOURCE registration{};
         registration.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -152,18 +211,8 @@ public:
         output_ = output.bitstreamBuffer;
     }
 
-    void rate(UINT mbps) {
-        if (cfg_.rcParams.averageBitRate == mbps * 1000000u) return;
-        // Keep the GOP, reference state, dimensions and timing unchanged.
-        // No reset or forced refresh when the rate controller adjusts bitrate.
-        auto next = cfg_;
-        setBitrate(next, mbps, init_.frameRateNum);
-        NV_ENC_RECONFIGURE_PARAMS change{};
-        change.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-        change.reInitEncodeParams = init_;
-        change.reInitEncodeParams.encodeConfig = &next;
-        nvCheck(api_.nvEncReconfigureEncoder(session_, &change), "Reconfigure bitrate");
-        cfg_ = next;
+    bool rate(UINT mbps) {
+        return reconfigureRate(api_, session_, init_, cfg_, mbps);
     }
 
     template<class Sink>

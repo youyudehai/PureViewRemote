@@ -86,6 +86,14 @@ class PacerTests(unittest.TestCase):
             self.assertAlmostEqual(t, i * 0.00018)
         self.assertAlmostEqual(self.sent[-1][0] - self.sent[-2][0], 0.00022)
 
+    def test_new_key_discards_retransmits_for_previous_gop(self):
+        self.pacer.enqueue([ADDR], [b"old-key"], True, 60)
+        for _ in range(4):
+            self.pacer.enqueue_retransmit(ADDR, [b"obsolete"] * 48)
+        self.pacer.enqueue([ADDR], [b"new-key"], True, 60)
+        self.assertEqual(self.drain(), [b"new-key"])
+        self.assertEqual(self.sent[0][0], 0)
+
     def test_large_idr_keeps_consecutive_deltas_arriving_during_transmission(self):
         chunks = pack_video_chunks(b"k" * 300000, 10, True, CODEC_H264, 2, 1234)
         deltas = [b"p1", b"p2", b"p3"]

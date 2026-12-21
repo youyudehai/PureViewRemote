@@ -128,6 +128,8 @@ class NativeSession:
     def __init__(self, proc: asyncio.subprocess.Process):
         self.proc = proc
         self._pending = None
+        self.confirmed_mbps: int | None = None
+        self.adaptive_failed = False
         self._last_request = -float("inf")
         self._reader = asyncio.create_task(self._read_status(), name="nvenc-status")
 
@@ -149,8 +151,11 @@ class NativeSession:
                 if self._pending is None:
                     continue
                 wanted, done = self._pending
-                if not done.done() and line.strip() == wanted:
-                    done.set_result(True)
+                if not done.done():
+                    if line.strip() == wanted:
+                        done.set_result(True)
+                    elif line.strip() == wanted.replace(b"rate ", b"rate_failed ", 1):
+                        done.set_result(False)
         finally:
             if self._pending is not None:
                 _, done = self._pending
@@ -167,7 +172,10 @@ class NativeSession:
             async with asyncio.timeout(_RATE_TIMEOUT):
                 self.proc.stdin.write(expected + b"\n")
                 await self.proc.stdin.drain()
-                return await future
+                if await future:
+                    self.confirmed_mbps = mbps
+                    return True
+                return False
         except (OSError, RuntimeError, TimeoutError):
             return False
         finally:

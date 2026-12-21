@@ -135,6 +135,30 @@ class VideoEncoderPipeline:
     def request_idr(self) -> bool:
         return self.hot_bitrate and self._native.request_idr()
 
+    @property
+    def live_bitrate(self) -> int:
+        if self.hot_bitrate and self._native.confirmed_mbps is not None:
+            return self._native.confirmed_mbps
+        return self.config.bitrate_mbps
+
+    async def set_temporary_rate(self, mbps: int) -> bool:
+        """Change only this worker. No config write, encoder restart or forced IDR."""
+        session = self._native
+        if not self.hot_bitrate or (session.adaptive_failed and mbps != self.config.bitrate_mbps):
+            return False
+        if self.live_bitrate == mbps:
+            return True
+        applied = await session.set_bitrate(mbps)
+        if session is not self._native or not self.hot_bitrate:
+            return False
+        if not applied:
+            # Even a timed-out command could have reached the driver. Make one
+            # bounded attempt to restore the profile and stop probing this worker.
+            session.adaptive_failed = True
+            await session.set_bitrate(self.config.bitrate_mbps)
+            log.warning("Native bitrate feedback disabled until the next stream")
+        return applied
+
     def get_monitor(self) -> MonitorInfo:
         monitors = list_monitors()
         idx = self.config.monitor_index

@@ -86,8 +86,8 @@ public:
         if (!ReadFile(pipe, bytes, std::min<DWORD>(pending, sizeof(bytes)), &received, nullptr) || !received)
             return false;
         return consume(std::string_view(bytes, received), [&](UINT mbps) {
-            encoder.rate(mbps);
-            std::fprintf(stderr, "rate %u\n", mbps);
+            const bool accepted = encoder.rate(mbps);
+            std::fprintf(stderr, "%s %u\n", accepted ? "rate" : "rate_failed", mbps);
             std::fflush(stderr);
         });
     }
@@ -260,6 +260,93 @@ void testOptions() {
     reject(19);
 }
 
+// Exercise the actual initialization/reconfiguration code with a local driver
+// table. The build's --self-test runs without NVIDIA hardware or a desktop.
+void testQuality() {
+    struct Probe {
+        int modes;
+        bool reject;
+        int opened = 0, closed = 0, enhanced = 0, rates = 0;
+    };
+    NV_ENCODE_API_FUNCTION_LIST api{};
+    api.nvEncOpenEncodeSessionEx = [](NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS* params, void** session) {
+        auto& p = *static_cast<Probe*>(params->device);
+        if (*session || p.opened != p.closed) return NV_ENC_ERR_INVALID_CALL;
+        ++p.opened;
+        *session = &p;
+        return NV_ENC_SUCCESS;
+    };
+    api.nvEncDestroyEncoder = [](void* session) {
+        ++static_cast<Probe*>(session)->closed;
+        return NV_ENC_SUCCESS;
+    };
+    api.nvEncGetEncodeCaps = [](void* session, GUID, NV_ENC_CAPS_PARAM* cap, int* value) {
+        if (cap->capsToQuery == NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) *value = 1;
+        else if (cap->capsToQuery == NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES) {
+            *value = static_cast<Probe*>(session)->modes;
+            if (*value < 0) return NV_ENC_ERR_UNSUPPORTED_PARAM;
+        }
+        else return NV_ENC_ERR_INVALID_PARAM;
+        return NV_ENC_SUCCESS;
+    };
+    api.nvEncGetEncodePresetConfigEx = [](void*, GUID, GUID, NV_ENC_TUNING_INFO, NV_ENC_PRESET_CONFIG* preset) {
+        preset->presetCfg.frameIntervalP = 4;
+        preset->presetCfg.rcParams.enableLookahead = 1;
+        preset->presetCfg.rcParams.lookaheadDepth = 16;
+        return NV_ENC_SUCCESS;
+    };
+    api.nvEncInitializeEncoder = [](void* session, NV_ENC_INITIALIZE_PARAMS* init) {
+        auto& p = *static_cast<Probe*>(session);
+        if (init->encodeConfig->rcParams.enableAQ) {
+            ++p.enhanced;
+            if (p.reject) {
+                init->frameRateNum = 0; // Failed state must not leak into the retry.
+                return NV_ENC_ERR_UNSUPPORTED_PARAM;
+            }
+        }
+        return NV_ENC_SUCCESS;
+    };
+    api.nvEncReconfigureEncoder = [](void* session, NV_ENC_RECONFIGURE_PARAMS* change) {
+        if (change->forceIDR || change->resetEncoder) return NV_ENC_ERR_INVALID_CALL;
+        return ++static_cast<Probe*>(session)->rates == 1 ? NV_ENC_ERR_UNSUPPORTED_PARAM : NV_ENC_SUCCESS;
+    };
+    for (bool hevc : {false, true}) {
+        auto checkPreset = [&](GUID preset, int modes, bool reject, bool enhanced) {
+            Probe p{modes, reject};
+            Options opts{L"", 3840, 2160, 60, 10, 60, hevc, preset};
+            NV_ENC_INITIALIZE_PARAMS init{};
+            init.encodeGUID = hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+            init.presetGUID = opts.preset;
+            init.frameRateNum = opts.fps;
+            NV_ENC_CONFIG cfg{};
+            void* session = nullptr;
+            initializeEncoder(api, &p, opts, session, init, cfg);
+            const auto& rc = cfg.rcParams;
+            if (session != &p || init.encodeConfig != &cfg || init.frameRateNum != opts.fps ||
+                p.opened != 1 + int(reject) || p.closed != int(reject) || p.enhanced != int(enhanced || reject))
+                throw std::runtime_error("Incorrect NVENC initialization or fallback");
+            if (reconfigureRate(api, session, init, cfg, 24) || rc.averageBitRate != 10000000 ||
+                rc.vbvBufferSize != 333333 || !reconfigureRate(api, session, init, cfg, 10) || p.rates != 1 ||
+                !reconfigureRate(api, session, init, cfg, 12) || rc.averageBitRate != 12000000)
+                throw std::runtime_error("NVENC rate change did not preserve the last accepted rate");
+            if (rc.maxBitRate != rc.averageBitRate || rc.rateControlMode != NV_ENC_PARAMS_RC_CBR ||
+                rc.vbvBufferSize != 400000 || rc.vbvInitialDelay != rc.vbvBufferSize ||
+                cfg.frameIntervalP != 1 || cfg.gopLength != 60 || !rc.zeroReorderDelay ||
+                rc.enableLookahead || rc.enableExtLookahead || rc.lookaheadDepth || rc.enableTemporalAQ ||
+                bool(rc.enableAQ) != enhanced || rc.aqStrength != (enhanced ? 4u : 0u) ||
+                rc.multiPass != (enhanced ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED))
+                throw std::runtime_error("Incorrect low-latency NVENC quality profile");
+        };
+        constexpr int modes = NV_ENC_PARAMS_RC_CBR | NV_ENC_PARAMS_RC_VBR;
+        checkPreset(NV_ENC_PRESET_P1_GUID, modes, false, false);
+        checkPreset(NV_ENC_PRESET_P3_GUID, modes, false, false);
+        checkPreset(NV_ENC_PRESET_P5_GUID, modes, false, true);
+        checkPreset(NV_ENC_PRESET_P5_GUID, NV_ENC_PARAMS_RC_VBR, false, false);
+        checkPreset(NV_ENC_PRESET_P5_GUID, -1, false, false);
+        checkPreset(NV_ENC_PRESET_P5_GUID, modes, true, false);
+    }
+}
+
 void testControl() {
     for (bool hevc : {false, true}) {
         Options opts{L"", 3840, 2160, 60, 10, 60, hevc, NV_ENC_PRESET_P1_GUID};
@@ -307,6 +394,7 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && std::wstring_view(argv[1]) == L"--self-test") {
             testOptions();
             testControl();
+            testQuality();
             testShader();
             std::puts("NVENC controls, Annex B envelope and WARP BGRA/scRGB to BT.709 conversion verified");
             return 0;

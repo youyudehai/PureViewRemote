@@ -55,6 +55,7 @@ IN_MOUSE_WHEEL = 0x13
 IN_FRAME_ACK = 0x14
 
 _ABR_LADDER = [3, 5, 8, 12, 18, 28, 40]
+_DIRECT_LEASE_SECONDS = 2.0
 _CHALLENGE_TTL = 15.0
 _AUTH_MAX_BYTES = 8192
 _AUTH_MAX_IPS = 1024
@@ -164,6 +165,7 @@ class PureViewServer:
         self._issued_challenges: dict[str, list[float]] = {}
         self._pipeline_lock = asyncio.Lock()
         self._queued_rate: _QueuedRate | None = None
+        self._direct_timer: asyncio.TimerHandle | None = None
         self._easytier_lock = asyncio.Lock()
         self._abr_task: asyncio.Task | None = None
         self._abr_clean_ticks: int = 0
@@ -441,9 +443,44 @@ class PureViewServer:
     def _has_any_client(self) -> bool:
         return bool(self.clients) or (self.udp.client_count > 0)
 
+    def _cancel_direct_timer(self) -> None:
+        if self._direct_timer is not None:
+            self._direct_timer.cancel()
+            self._direct_timer = None
+
+    async def _expire_direct_rate(self, timer: asyncio.TimerHandle) -> None:
+        async with self._pipeline_lock:
+            # A newer heartbeat may have renewed the lease while we waited.
+            if self._direct_timer is timer:
+                self._cancel_direct_timer()
+                await self.video.set_temporary_rate(self.video.config.bitrate_mbps)
+
+    async def direct_quality(self, client: UdpClient, seq: int, generation: int, base: int, mbps: int) -> None:
+        """Best-effort feedback from one native viewer. A busy encoder skips this sample."""
+        if self._pipeline_lock.locked() or self._queued_rate is not None:
+            return
+        async with self._pipeline_lock:
+            if (self._stopping or self.clients or self.udp.client_count != 1
+                    or self.udp.clients.get(client.addr) is not client or seq != client.last_quality_id
+                    or client.grant and self._account_revoked(client.grant)
+                    or not self.video.is_running or generation != self.udp._stream_gen
+                    or base != self.video.config.bitrate_mbps or not min(10, base) <= mbps <= max(50, base)):
+                return
+            if not await self.video.set_temporary_rate(mbps):
+                return
+            self._cancel_direct_timer()
+            if mbps != base:
+                timer = asyncio.get_running_loop().call_later(
+                    _DIRECT_LEASE_SECONDS, lambda: asyncio.create_task(self._expire_direct_rate(timer)))
+                self._direct_timer = timer
+
     async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
             if not self._stopping and self._has_any_client():
+                # A newly joined viewer must not inherit another viewer's boost.
+                if self._direct_timer is not None:
+                    self._cancel_direct_timer()
+                    await self.video.set_temporary_rate(self.video.config.bitrate_mbps)
                 needs_mp4 = any(s.mobile is None for s in self.clients.values())
                 if not self.video.is_running:
                     # Native viewers use individual access units. A browser may
@@ -468,6 +505,7 @@ class PureViewServer:
     async def _maybe_stop_pipelines_if_idle(self) -> None:
         async with self._pipeline_lock:
             if not self._has_any_client():
+                self._cancel_direct_timer()
                 log.info("No active clients; pausing GPU video & audio capture to save power.")
                 if self._abr_task:
                     self._abr_task.cancel()
@@ -560,11 +598,17 @@ class PureViewServer:
                             raise
                     self._base_fps = preferred.fps
 
+            # Toggling adaptive bitrate changes policy, not encoder options.
+            # A real reconfiguration already programs the requested rate.
+            # A manual re-application of the current profile must also undo a boost.
+            encoder_changed = replace(self.video.config, auto_bitrate=vc.auto_bitrate) != vc
+            if self._direct_timer is not None:
+                self._cancel_direct_timer()
+                if not encoder_changed:
+                    await self.video.set_temporary_rate(vc.bitrate_mbps)
             if vc != self.video.config:
                 self._abr_clean_ticks = 0
                 self._abr_last_change = time.monotonic()
-                # Toggling adaptive bitrate only changes policy, not FFmpeg options.
-                encoder_changed = replace(self.video.config, auto_bitrate=vc.auto_bitrate) != vc
                 if self.video.is_running and encoder_changed:
                     # A driver may have applied the requested bitrate before its
                     # acknowledgment reaches Python. Complete that transaction
@@ -799,6 +843,7 @@ class PureViewServer:
             self.video.request_idr()
 
     async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
+        self._cancel_direct_timer()
         self._last_runtime_meta = runtime_meta
         if runtime_meta.get("hdr_fallback"):
             update = {"type": "config_updated", "video_config": asdict(self.video.config)}
@@ -1372,6 +1417,7 @@ class PureViewServer:
                 pass
         self.clients.clear()
         async with self._pipeline_lock:
+            self._cancel_direct_timer()
             await self.video.stop()
             await self.audio.stop()
         await self.easytier.stop()

@@ -84,6 +84,84 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.decoded, [1, 2, 3])
         self.feed(delta)
         self.assertEqual(self.decoded, [1, 2, 3])
+
+    async def test_adjacent_losses_overlap_repairs_at_45ms_rtt(self):
+        # Two consecutive 60 fps deltas lose two packets each in the same
+        # parity group. Serial retries would miss the second 100 ms deadline.
+        self.feed(await self.packets(True))
+        frames = {10: (await self.packets(size=102400))[2:],
+                  27: (await self.packets(size=102400))[2:],
+                  44: await self.packets(size=102400)}
+        start = self.clock
+        requests, responses, sent = {}, {}, []
+        for ms in range(130):
+            self.clock = start + ms / 1000
+            if ms in frames:
+                self.feed(frames[ms])
+            if ms in requests:
+                resend = self.host._pacer.enqueue_retransmit
+                resend.reset_mock()
+                self.host.on_datagram(requests[ms], ADDR)
+                resend.assert_called_once()
+                responses[ms + 23] = resend.call_args.args[1]
+            if ms in responses:
+                self.feed(responses[ms])
+            # Two receive-loop polls per retry interval, with 1 ms jitter.
+            if ms >= 20 and (ms - 20) % 21 in (0, 10):
+                miss = self.rx.get_missing_chunks()
+                if miss is not None:
+                    self.assertEqual(miss[1], [0, 1])
+                    requests[ms + 22] = pack_chunk_nack(*miss)
+                    sent.append((ms, miss[0]))
+            if ms < 65:
+                self.assertEqual(self.decoded, [1])
+            if ms == 96:
+                self.assertEqual(self.decoded, [1, 2, 3, 4])
+        self.assertEqual([fid for _, fid in sent[:2]], [2, 3])
+        self.assertTrue(all(b[0] - a[0] >= 20 for a, b in zip(sent, sent[1:])))
+        self.assertEqual(self.decoded, [1, 2, 3, 4])
+        self.assertEqual(self.rx.incomplete_drops, 0)
+
+    async def test_adjacent_repairs_at_wrap_keep_per_frame_retry_limits(self):
+        self.host._frame_id = 0xFFFFFFFD
+        self.feed(await self.packets(True))
+        first = await self.packets()
+        self.feed(first[2:])
+        self.clock += .012
+        self.assertEqual(self.rx.get_missing_chunks(), (0xFFFFFFFF, [0, 1]))
+        self.clock += .010
+        second = await self.packets()
+        self.feed(second[2:])
+        self.clock += .011
+        self.assertEqual(self.rx.get_missing_chunks(), (0, [0, 1]))
+        self.clock += .021
+        self.assertEqual(self.rx.get_missing_chunks(), (0xFFFFFFFF, [0, 1]))
+        self.feed(first[:2])
+        for _ in range(2):
+            self.clock += .021
+            self.assertEqual(self.rx.get_missing_chunks(), (0, [0, 1]))
+        self.clock += .021
+        self.assertIsNone(self.rx.get_missing_chunks())
+        self.feed(second[:2])
+        self.assertEqual(self.decoded, [0xFFFFFFFE, 0xFFFFFFFF, 0])
+
+    async def test_no_speculative_repair_during_reordering_or_across_new_key(self):
+        self.feed(await self.packets(True))
+        self.feed((await self.packets())[2:])
+        self.clock += .012
+        self.assertEqual(self.rx.get_missing_chunks(), (2, [0, 1]))
+        self.clock += .018
+        self.feed((await self.packets())[2:])  # still inside reordering grace
+        self.clock += .003
+        self.assertEqual(self.rx.get_missing_chunks(), (2, [0, 1]))
+        key = await self.packets(True)
+        self.feed(key[2:])
+        self.clock += .021
+        self.assertEqual(self.rx.get_missing_chunks(), (4, [0, 1]))
+        self.feed(key[:2])
+        self.clock += .021
+        self.assertIsNone(self.rx.get_missing_chunks())
+        self.assertEqual(self.decoded, [1, 4])
         self.assertEqual(self.rx.incomplete_drops, 0)
 
     async def test_whole_missing_delta_and_out_of_order_packet(self):
