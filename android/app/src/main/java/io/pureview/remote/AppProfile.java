@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.AtomicFile;
@@ -39,11 +40,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static io.pureview.remote.MainActivity.WRAP;
 
-/** This device's PureView profile. Microsoft login has no stable user identity claim. */
+/** Local details stay on disk. A cloud profile only lives in its current account session. */
 final class AppProfile {
     static final int PICK = 9182;
     private static final int LIMIT = 20, EDGE = 384, MAX_INPUT = 16 * 1024 * 1024;
@@ -56,7 +58,16 @@ final class AppProfile {
     }
     private static final Details DEFAULT = new Details("PureView 用户", null);
     private final MainActivity ui;
-    private Details details = DEFAULT;
+    private Details local = DEFAULT, details = DEFAULT;
+    private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private MicrosoftLogin login;
+    private ProfileCloud.Snapshot record;
+    private String warning = "";
+    private long nextRead;
+    private boolean cloud, busy, writing, renderedBusy;
+    private volatile int generation;
+    private int photoTicket = -1;
+    private ProfileCloud.Snapshot photoRecord;
     private int pending;
     private boolean closed;
 
@@ -65,7 +76,38 @@ final class AppProfile {
         update(null, "无法读取本机资料。");
     }
 
+    void bind(MicrosoftLogin login, boolean changed) {
+        this.login = login;
+        boolean enabled = login.enabled() && login.appFolder();
+        if (changed || cloud != enabled) {
+            generation++;
+            cloud = enabled;
+            record = null;
+            details = cloud ? DEFAULT : local;
+            busy = writing = renderedBusy = false;
+            warning = "";
+            nextRead = 0;
+            photoRecord = null;
+            photoTicket = -1;
+        }
+    }
+
+    void sync(boolean force) {
+        if (closed || !cloud || busy || photoTicket >= 0 || login.waiting() ||
+                (!force && SystemClock.elapsedRealtime() < nextRead)) return;
+        exchange(null);
+    }
+
+    private boolean editable() {
+        return !closed && pending == 0 && (!cloud || (!busy && record != null && warning.isEmpty()));
+    }
+
+    private boolean valid(int ticket, ProfileCloud.Snapshot original) {
+        return !closed && generation == ticket && original == record;
+    }
+
     View card() {
+        renderedBusy = busy;
         HomeTheme theme = ui.theme();
         LinearLayout card = ui.stack(false);
         GradientDrawable background = ui.shape(theme.paper, 20);
@@ -92,7 +134,7 @@ final class AppProfile {
         portrait.setContentDescription("更换头像");
         portrait.setFocusable(true);
         portrait.setOnClickListener(v -> changePhoto());
-        portrait.setEnabled(pending == 0);
+        portrait.setEnabled(editable());
         card.addView(portrait, ui.dp(76), ui.dp(76));
 
         LinearLayout identity = ui.stack(true);
@@ -109,15 +151,56 @@ final class AppProfile {
         title.setMinHeight(ui.dp(48));
         title.setGravity(Gravity.CENTER_VERTICAL);
         title.setOnClickListener(v -> editName());
-        title.setEnabled(pending == 0);
+        title.setEnabled(editable());
         identity.addView(title, WRAP, WRAP);
-        identity.addView(ui.label("仅在本机显示，不修改微软账号", 13, theme.muted, false));
+        String status = !cloud ? "仅在本机显示，不修改微软账号" :
+                busy && writing ? "正在保存到 OneDrive…" :
+                !warning.isEmpty() ? warning :
+                record == null ? "正在读取 OneDrive 资料…" :
+                record.itemId.isEmpty() ? "还没有云端资料，可直接修改或导入" : "已同步至 OneDrive";
+        identity.addView(ui.label(status, 13, warning.isEmpty() ? theme.muted : theme.warning, false));
         card.addView(identity, new LinearLayout.LayoutParams(0, WRAP, 1));
-        return card;
+        if (!cloud) return card;
+        LinearLayout group = ui.stack(true);
+        ui.add(group, card, 0);
+        LinearLayout actions = ui.stack(false);
+        if (local.photo != null || !DEFAULT.name.equals(local.name)) {
+            TextView use = ui.button("使用本机资料", theme.tint, theme.accent, this::importLocal);
+            use.setEnabled(editable());
+            use.setAlpha(editable() ? 1 : .5f);
+            ui.share(actions, use);
+        }
+        TextView retry = ui.button("重新读取", theme.tint, theme.accent, () -> {
+            if (!busy) ui.refreshProfile();
+        });
+        retry.setEnabled(!busy);
+        retry.setAlpha(busy ? .5f : 1f);
+        ui.share(actions, retry);
+        ui.add(group, actions, 8);
+        ui.add(group, ui.label("昵称和头像随 PureView 账号同步，不修改微软资料。请勿共享应用目录。", 12, theme.muted, false), 6);
+        return group;
+    }
+
+    private void importLocal() {
+        if (!cloud || !editable()) return;
+        int ticket = generation;
+        ProfileCloud.Snapshot before = record;
+        Details draft = local;
+        ui.present(new AlertDialog.Builder(ui, ui.theme().dialogTheme)
+                .setTitle("使用本机资料？")
+                .setMessage("将本机昵称「" + draft.name + "」和头像同步到当前账号的 OneDrive，替换此账号原有的 PureView 资料。")
+                .setNegativeButton("取消", null).setPositiveButton("保存并同步", (d, w) -> {
+                    if (valid(ticket, before)) update(old -> draft, "");
+                }).create());
     }
 
     private void editName() {
-        if (pending != 0 || closed) return;
+        if (!editable()) {
+            Toast.makeText(ui, "请等待资料同步完成。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int ticket = generation;
+        ProfileCloud.Snapshot before = record;
         EditText field = ui.field("请输入昵称", false, LIMIT * 2);
         field.setSingleLine();
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PERSON_NAME);
@@ -126,10 +209,10 @@ final class AppProfile {
         LinearLayout body = ui.stack(true);
         body.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), 0);
         ui.add(body, field, 0);
-        ui.add(body, ui.label("最多 20 个字符，仅保存在本机。", 13, ui.theme().muted, false), 8);
+        ui.add(body, ui.label(cloud ? "最多 20 个字符，将同步到 OneDrive。" : "最多 20 个字符，仅保存在本机。", 13, ui.theme().muted, false), 8);
         AlertDialog window = new AlertDialog.Builder(ui, ui.theme().dialogTheme)
                 .setTitle("修改昵称").setView(body).setNegativeButton("取消", null)
-                .setPositiveButton("保存", null).create();
+                .setPositiveButton(cloud ? "保存并同步" : "保存", null).create();
         ui.present(window);
         window.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String name = nickname(field.getText().toString());
@@ -138,6 +221,10 @@ final class AppProfile {
                 return;
             }
             window.dismiss();
+            if (!valid(ticket, before)) {
+                Toast.makeText(ui, "资料已更新，请核对后重新编辑。", Toast.LENGTH_SHORT).show();
+                return;
+            }
             if (!details.name.equals(name)) update(old -> new Details(name, old.photo), "无法保存昵称，请重试。");
         });
         field.setOnEditorActionListener((v, action, event) ->
@@ -166,10 +253,16 @@ final class AppProfile {
     }
 
     private void changePhoto() {
-        if (pending != 0 || closed) return;
+        if (!editable()) {
+            Toast.makeText(ui, "请等待资料同步完成。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int ticket = generation;
+        ProfileCloud.Snapshot before = record;
         if (details.photo == null) { choosePhoto(); return; }
         ui.present(new AlertDialog.Builder(ui, ui.theme().dialogTheme).setTitle("更换头像")
                 .setItems(new String[]{"选择照片", "恢复默认头像"}, (dialog, option) -> {
+                    if (!valid(ticket, before)) return;
                     if (option == 0) choosePhoto();
                     else update(old -> new Details(old.name, null), "无法恢复默认头像，请重试。");
                 }).setNegativeButton("取消", null).create());
@@ -179,15 +272,27 @@ final class AppProfile {
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
         try {
+            photoTicket = generation;
+            photoRecord = record;
             ui.startActivityForResult(pick, PICK);
         } catch (RuntimeException unavailable) {
+            photoTicket = -1;
+            photoRecord = null;
             Toast.makeText(ui, "系统无法打开图片选择器。", Toast.LENGTH_SHORT).show();
         }
     }
 
     boolean result(int request, int result, Intent data) {
         if (request != PICK) return false;
+        int ticket = photoTicket;
+        ProfileCloud.Snapshot before = photoRecord;
+        photoTicket = -1;
+        photoRecord = null;
         if (closed || result != Activity.RESULT_OK) return true;
+        if (!valid(ticket, before)) {
+            Toast.makeText(ui, "资料已变化，请重新选择头像。", Toast.LENGTH_SHORT).show();
+            return true;
+        }
         Uri uri = data == null ? null : data.getData();
         if (uri == null || !"content".equals(uri.getScheme()) || TextUtils.isEmpty(uri.getAuthority())) {
             Toast.makeText(ui, "未能读取照片，请重新选择。", Toast.LENGTH_SHORT).show();
@@ -206,6 +311,14 @@ final class AppProfile {
 
     private void update(Edit edit, String error) {
         if (closed) return;
+        if (cloud && edit != null) {
+            if (!editable()) {
+                Toast.makeText(ui, "资料同步中，请稍后再试。", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            exchange(edit);
+            return;
+        }
         pending++;
         Context app = ui.getApplicationContext();
         IO.execute(() -> {
@@ -224,12 +337,99 @@ final class AppProfile {
     private void done(Details next, String error) {
         if (closed || ui.isFinishing() || ui.isDestroyed()) return;
         pending--;
-        if (next != null) details = next;
+        if (next != null) { local = next; if (!cloud) details = next; }
         else Toast.makeText(ui, error, Toast.LENGTH_SHORT).show();
         ui.profileChanged();
     }
 
-    void close() { closed = true; }
+    void close() {
+        closed = true;
+        generation++;
+        network.shutdownNow();
+    }
+
+    private static byte[] jpeg(Bitmap bitmap) throws IOException {
+        if (bitmap == null) return new byte[0];
+        Bitmap square = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(square);
+            canvas.drawColor(0xffffffff);
+            canvas.drawBitmap(bitmap, null, new RectF(0, 0, 192, 192), new Paint(Paint.FILTER_BITMAP_FLAG));
+            for (int quality : new int[]{88, 78, 65}) {
+                ByteArrayOutputStream data = new ByteArrayOutputStream();
+                if (square.compress(Bitmap.CompressFormat.JPEG, quality, data)
+                        && data.size() > 0 && data.size() <= 45_000) return data.toByteArray();
+            }
+            throw new IOException();
+        } finally { square.recycle(); }
+    }
+
+    private static Details decode(ProfileCloud.Snapshot snapshot) throws IOException {
+        if (snapshot.itemId.isEmpty()) return DEFAULT;
+        String name = nickname(snapshot.nickname);
+        if (name == null || !name.equals(snapshot.nickname)) throw new IOException();
+        byte[] data = snapshot.avatar;
+        if (data.length == 0) return new Details(name, null);
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (options.outWidth != 192 || options.outHeight != 192 ||
+                !"image/jpeg".equals(options.outMimeType)) throw new IOException();
+        Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
+        if (bitmap == null || bitmap.getWidth() != 192 || bitmap.getHeight() != 192) throw new IOException();
+        return new Details(name, bitmap);
+    }
+
+    // The login worker owns token renewal. A profile request only borrows
+    // the current access token and never saves a stale session on completion.
+    private void exchange(Edit edit) {
+        int ticket = generation;
+        String version = login.sessionVersion();
+        Details previous = details;
+        ProfileCloud.Snapshot expected = record;
+        busy = true;
+        writing = edit != null;
+        if (writing) ui.profileChanged();
+        network.execute(() -> {
+            try {
+                MicrosoftLogin.Session session = login.load();
+                if (!session.appFolder || !session.matchesProfile() || session.state.getNeedsTokenRefresh()) {
+                    finish(ticket, null, null, "登录需要更新，请点「重新读取」。");
+                    return;
+                }
+                String token = session.state.getAccessToken();
+                if (token == null || !version.equals(login.sessionVersion())) throw new IOException();
+                ProfileCloud.Snapshot next;
+                if (edit == null) next = ProfileCloud.read(token, expected);
+                else {
+                    Details draft = edit.apply(previous);
+                    byte[] avatar = draft.photo == previous.photo ? expected.avatar : jpeg(draft.photo);
+                    if (ticket != generation || !version.equals(login.sessionVersion())) throw new IOException();
+                    next = ProfileCloud.write(token, expected, draft.name, avatar);
+                }
+                if (!version.equals(login.sessionVersion())) throw new IOException();
+                finish(ticket, next, next == expected ? previous : decode(next), "");
+            } catch (ProfileCloud.Failure failure) {
+                finish(ticket, null, null, failure.getMessage());
+            } catch (Exception | OutOfMemoryError failure) {
+                finish(ticket, null, null, edit == null ? "资料读取失败，请重新读取。" : "资料未能同步，请重新读取后重试。");
+            }
+        });
+    }
+
+    private void finish(int ticket, ProfileCloud.Snapshot snapshot, Details next, String error) {
+        ui.runOnUiThread(() -> {
+            if (closed || ticket != generation || ui.isDestroyed() || ui.isFinishing()) return;
+            // A manual refresh can re-create disabled controls even when
+            // OneDrive returns an unchanged version or repeats an error.
+            boolean changed = renderedBusy || writing || !warning.equals(error) || (snapshot != null && snapshot != record);
+            warning = error;
+            busy = writing = false;
+            nextRead = SystemClock.elapsedRealtime() + 60_000;
+            if (snapshot != null) { record = snapshot; details = next; }
+            if (changed) ui.profileChanged();
+        });
+    }
 
     private static Details load(AtomicFile file) throws IOException {
         try (DataInputStream in = new DataInputStream(file.openRead())) {

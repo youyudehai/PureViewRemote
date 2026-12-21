@@ -10,7 +10,7 @@ public class SessionPreferencesTest {
         SessionPreferences defaults = SessionPreferences.DEFAULTS;
         assertEquals(Mode.ORIGINAL, defaults.quality);
         assertFalse(defaults.needsPreset());
-        assertFalse(defaults.trackpad);
+        assertTrue(defaults.trackpad);
         assertTrue(defaults.stats);
         assertTrue(defaults.awake);
     }
@@ -29,6 +29,6 @@ public class SessionPreferencesTest {
             assertEquals(mode == Mode.RESYNC ? Mode.ORIGINAL : mode, p.quality);
             assertEquals(mode != Mode.ORIGINAL && mode != Mode.RESYNC, p.needsPreset());
         }
-        assertTrue(new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, false, false).needsPreset());
+        assertFalse(new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, false, false).needsPreset());
     }
 }

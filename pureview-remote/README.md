@@ -1,10 +1,10 @@
-# PureView Remote · Windows v2.5.1
+# PureView Remote · Windows v2.5.2
 
-[下载 Windows x64 EXE · v2.5.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.1/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.1/PureViewRemote.apk) · [Windows v2.5.1 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.1)
+[下载 Windows x64 EXE · v2.5.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.2/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.2/PureViewRemote.apk) · [Windows v2.5.2 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.2)
 
 **三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，同账号验证失败时不会自动提交其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
 
-**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.5.1，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
+**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.5.2，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
@@ -20,7 +20,11 @@ v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账�
 
 ## 设备侧栏和个人资料
 
-左上角是当前电脑的头像、昵称和登录状态。点击即可编辑本机资料和管理账号。资料保存在当前 Windows 用户的 `%LOCALAPPDATA%\PureViewRemote\profile-v1.json`，不会自动上传到 OneDrive，也不修改微软账号或 Windows 计算机名。手机可以设置独立的头像和昵称。
+点左上角头像可编辑昵称和头像。使用应用内个人微软账号登录并选择应用专属目录后，点「保存并同步」即可让其他已登录设备读取更新。已有本机资料可点「使用本机资料」载入，确认后再保存。资料未同步或发生冲突时请点「重新读取」。更改应用资料不会修改微软账号或 Windows 计算机名。
+
+本机资料保存在当前 Windows 用户的 `%LOCALAPPDATA%\PureViewRemote\profile-v1.json`。云端资料单独存放，切换账号不会复制原账号的头像或昵称。[同步规则及隐私](ONEDRIVE.md#昵称和头像)
+
+![已登录时的个人资料](screenshots/profile.png)
 
 左侧「我的设备」在「同步设备」「最近连接」之间切换。单击一台电脑可预填设备码，双击或点击箭头可发起连接。点「管理」打开同步目录、账号及设备管理。在线、离线和未知为[近期状态提示](ONEDRIVE.md#设备在线状态)。
 

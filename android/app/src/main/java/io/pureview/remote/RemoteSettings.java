@@ -73,21 +73,25 @@ final class RemoteSettings {
         ui.add(session, ui.label("默认操作方式", 16, colors.ink, true), 13);
         LinearLayout input = ui.stack(false);
         input.setBaselineAligned(false);
-        for (boolean pad : new boolean[]{false, true}) {
-            ui.share(input, segment(pad ? "触控板" : "直接触控", pad == saved.trackpad, () -> {
-                if (pad == saved.trackpad) return;
-                SessionPreferences now = SessionPreferences.read(ui);
-                replace(new SessionPreferences(now.theme, now.quality, pad, now.awake, now.stats));
+        int selected = SessionPreferences.shortcuts(ui) ? 2 : saved.trackpad ? 1 : 0;
+        String[] choices = {"直接触控", "触控板", "快捷操作"};
+        for (int i = 0; i < choices.length; i++) {
+            int index = i;
+            ui.share(input, segment(choices[i], selected == i, () -> {
+                if (index == selected) return;
+                SessionPreferences.rememberInput(ui, index == 2 ? saved.trackpad : index == 1, index == 2);
+                dialog.dismiss();
+                show(ui);
             }));
         }
         ui.add(session, input, 12);
-        hint(body, "下次独享画面时应用，不改变电脑桌面分辨率。");
+        hint(body, "自动记住上次选用的操作方式。触控板从鼠标原位移动。默认画质仅在独享画面时应用。");
 
         LinearLayout display = section(body, "远控显示");
         toggle(display, "保持屏幕常亮", saved.awake, true);
         line(display);
         toggle(display, "控制面板显示性能数据", saved.stats, false);
-        hint(body, "隐藏后仍可点「详情」查看帧率、延迟和丢帧。横屏与竖屏会分别记住上次选择的画面显示模式。");
+        hint(body, "隐藏后仍可点「详情」查看帧率、延迟和丢帧。进入远控时固定横屏，退出后恢复原方向。");
 
         TextView reset = ui.button("恢复默认设置", colors.background, colors.accent, this::reset);
         ui.add(body, reset, 14);
@@ -130,9 +134,10 @@ final class RemoteSettings {
     private void reset() {
         dialog.dismiss();
         ui.present(new AlertDialog.Builder(ui, colors.dialogTheme).setTitle("恢复默认设置？")
-                .setMessage("重置本页偏好和横竖屏显示模式。账号、设备和配对记录都会保留。")
+                .setMessage("重置本页偏好、鼠标布局和画面显示方式。账号、设备和配对记录都会保留。")
                 .setPositiveButton("恢复", (d, i) -> {
                     SessionPreferences.resetDisplay(ui);
+                    SessionPreferences.resetInput(ui);
                     replace(SessionPreferences.DEFAULTS);
                 })
                 .setNegativeButton("取消", (d, i) -> show(ui))

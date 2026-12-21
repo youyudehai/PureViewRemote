@@ -85,6 +85,7 @@ final class AccountPanel {
         main.removeCallbacks(checkStatus);
         if (!foreground || disposed) return;
         main.postDelayed(checkStatus, 10_000);
+        if (!busy && open() && page.section() == Section.INFO && !login.waiting()) ui.profile().sync(false);
         if (!ui.atHome() || busy || connection != null || pendingStatus != null || fileCatalog
                 || catalog.isEmpty() || !validCatalog() || login.waiting()
                 || SystemClock.elapsedRealtime() < nextStatus) return;
@@ -124,6 +125,7 @@ final class AccountPanel {
         this.ui = ui;
         local = new LocalDirectory(ui);
         login = new MicrosoftLogin(ui);
+        ui.profile().bind(login, false);
     }
 
     private boolean open() { return !disposed && page != null; }
@@ -342,7 +344,7 @@ final class AccountPanel {
 
     private void signInOptions() {
         ui.add(body, ui.button("登录微软账号", theme.primary, 0xffffffff, this::signIn), 10);
-        paragraph("登录与电脑相同的微软个人账号，同步设备。连接时会在 OneDrive 应用专属目录写入临时请求。", theme.muted);
+        paragraph("登录与电脑相同的微软个人账号，同步设备、昵称和头像。连接时会在 OneDrive 应用专属目录写入临时请求。", theme.muted);
     }
 
     private void paragraph(String text, int color) {
@@ -371,6 +373,8 @@ final class AccountPanel {
         catalogVersion = version;
         fileCatalog = version.isEmpty();
         appCatalog = !fileCatalog && login.appFolder();
+        ui.profile().bind(login, closeSettings);
+        if (appCatalog) ui.profile().sync(true);
         // An explicit sign-in or file import changes the active account. Clear
         // any manual draft opened while the picker was away. A refresh stays put.
         if (closeSettings) ui.showDevices();
@@ -383,6 +387,8 @@ final class AccountPanel {
         nextRedirect = null;
         if (loading && !message.isEmpty()) acceptPresence(null);
         busy = loading = false;
+        ui.profile().bind(login, false);
+        if (open()) ui.profile().sync(false);
         ui.updateDevices();
         if (!open()) {
             ui.directoryMessage(message);
@@ -627,7 +633,7 @@ final class AccountPanel {
         ui.add(body, directory, 12);
         TextView hint = ui.label("", 14, theme.muted, false);
         directory.setOnCheckedChangeListener((group, selected) -> hint.setText(app.isChecked()
-                ? "适合 Windows 应用内登录，需要相同的应用 ID。手机读取设备文件，选择同账号连接时会写入临时请求。"
+                ? "适合 Windows 应用内登录，需要相同的应用 ID。手机读取设备、同步昵称和头像，选择同账号连接时会写入临时请求。"
                 : "适合 Windows 自动识别的同步目录。微软的 Files.Read 授权可读取整个网盘，本应用仅访问 PureView Remote - Account。若只想授权指定文件，请用免注册方式。"));
         (MicrosoftLogin.preferredAppFolder(saved, login.appFolder()) ? app : normal).setChecked(true);
         ui.add(body, hint, 6);
@@ -754,6 +760,7 @@ final class AccountPanel {
             else local.clear();
             return true;
         }, ok -> {
+            ui.profile().bind(login, true);
             render("");
             if (linked()) refresh();
         }, "无法清除登录信息，请重试。");

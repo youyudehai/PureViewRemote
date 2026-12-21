@@ -32,6 +32,7 @@ class DeviceCenterTests(unittest.TestCase):
         gc.collect()
         module = self.module
         self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("account_profile._path", return_value=self.folder / "state" / "profile.json"))
         self.enterContext(patch("onedrive_folder.discover_roots", return_value=[self.folder]))
         self.roots = self.enterContext(patch("cloud_sync.discover_roots", return_value=[self.folder]))
         if os.name != "nt":
@@ -104,6 +105,48 @@ class DeviceCenterTests(unittest.TestCase):
             render.assert_not_called()
             dc.close()
             self.assertFalse(dc._presence_labels)
+
+    def test_online_profile_follows_directory_refresh_and_is_cleared_before_unlink(self):
+        from profile_cloud import ProfileRecord
+
+        dc, card = self.center, self.gui.profile
+        dc.started = True
+        cloud = Mock()
+        cloud.profile.side_effect = [ProfileRecord("云端昵称", etag='"v1"'), ProfileRecord("已修改", etag='"v2"')]
+
+        def enroll():
+            dc.service._data = dict(mode="account_graph", writer="install", identity="test",
+                                    location="client", cache="offline")
+            dc.service.state = Snapshot("account_graph", "fixture", {FIRST: "电脑"})
+
+        def settle():
+            self.drain()
+            deadline = time.monotonic() + 5
+            while card.cloud_timer is not None:
+                self.assertLess(time.monotonic(), deadline)
+                self.gui.root.update()
+                time.sleep(.01)
+
+        def clear():
+            dc.service.state = Snapshot()
+            dc.service._data = None
+
+        with patch("account_profile.ProfileCloud", return_value=cloud) as factory, \
+                patch.object(dc, "update_presence"), patch.object(dc.monitor, "update"), \
+                patch.object(dc.service, "refresh"), patch.object(dc.service, "unlink", side_effect=clear), \
+                patch("device_center.messagebox.askyesno", return_value=True):
+            dc._run("setup", enroll, "登录")
+            settle()
+            self.assertEqual(card.value.nickname, "云端昵称")
+            dc.refresh(automatic=True)
+            settle()
+            self.assertEqual(card.value.nickname, "已修改")
+            factory.assert_called_once_with(dc.service)
+            dc._unlink()
+            self.assertIsNone(card.cloud)
+            self.assertEqual(card.value, card.local)
+            settle()
+            cloud.publish_profile.assert_not_called()
 
     def test_setup_refresh_read_other_writer_and_disconnect(self):
         g, dc = self.gui, self.center

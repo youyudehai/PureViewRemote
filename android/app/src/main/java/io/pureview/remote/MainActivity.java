@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -69,6 +70,7 @@ public final class MainActivity extends Activity {
     private TextView status;
     private AlertDialog dialog;
     private ImmersiveMode immersive;
+    private int previousOrientation;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -113,6 +115,8 @@ public final class MainActivity extends Activity {
     HomeTheme theme() { return theme; }
 
     AppProfile profile() { return profile; }
+
+    void refreshProfile() { directory.refresh(); }
 
     void profileChanged() {
         if (!isDestroyed() && !isFinishing() && control == null) directory.profileChanged();
@@ -715,6 +719,10 @@ public final class MainActivity extends Activity {
         directory.leavePage();
         root.removeAllViews();
         root.setPadding(0, 0, 0, 0);
+        // Keep the launcher responsive to system rotation, but a session is
+        // deliberately fixed to landscape, even if sensor rotation is disabled.
+        previousOrientation = getRequestedOrientation();
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         immersive = new ImmersiveMode(getWindow());
         control.open(root, authMode, value);
         root.requestApplyInsets();
@@ -729,6 +737,7 @@ public final class MainActivity extends Activity {
         page.close();
         if (immersive != null) immersive.restore();
         immersive = null;
+        setRequestedOrientation(previousOrientation);
         root.requestApplyInsets();
         HomeDevice failed = pendingAccount;
         home(reason);

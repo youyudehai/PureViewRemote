@@ -26,9 +26,9 @@ final class SessionPreferences {
     }
 
     static final SessionPreferences DEFAULTS =
-            new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, false, true, true);
+            new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, true, true);
 
-    boolean needsPreset() { return trackpad || quality != Mode.ORIGINAL; }
+    boolean needsPreset() { return quality != Mode.ORIGINAL; }
 
     boolean light(boolean systemDark) {
         return theme == Theme.LIGHT || (theme == Theme.SYSTEM && !systemDark);
@@ -59,12 +59,40 @@ final class SessionPreferences {
         storage(context).edit().remove(fitKey(true)).remove(fitKey(false)).apply();
     }
 
+    // Store the base mode as well as the overlay. Folding the overlay later
+    // should return to the last explicitly chosen mouse mode.
+    static boolean shortcuts(Context ui) {
+        try { return storage(ui).getBoolean("quick", false); }
+        catch (ClassCastException malformed) { return false; }
+    }
+
+    static void rememberInput(Context ui, boolean pad, boolean quick) {
+        storage(ui).edit().putBoolean("relative_input", pad).putBoolean("quick", quick).apply();
+    }
+
+    static void loadAnchor(Context ui, DockAnchor anchor) {
+        SharedPreferences prefs = storage(ui);
+        try { anchor.restore(prefs.getBoolean("dock_right", true), prefs.getFloat("dock_height", .35f)); }
+        catch (ClassCastException ignored) { /* keep the initial safe location */ }
+    }
+
+    static void storeAnchor(Context ui, DockAnchor anchor) {
+        storage(ui).edit().putBoolean("dock_right", anchor.right())
+                .putFloat("dock_height", anchor.fraction()).apply();
+    }
+
+    static void resetInput(Context ui) {
+        storage(ui).edit().remove("dock_right").remove("dock_height")
+                .remove("quick").remove("relative_input").remove("trackpad").apply();
+        QuickPad.resetLayout(ui);
+    }
+
     static SessionPreferences read(Context context) {
         SharedPreferences prefs = storage(context);
         try {
             return new SessionPreferences(Theme.valueOf(prefs.getString("theme", Theme.SYSTEM.name())),
                     Mode.valueOf(prefs.getString("quality", Mode.ORIGINAL.name())),
-                    prefs.getBoolean("trackpad", DEFAULTS.trackpad),
+                    prefs.getBoolean("relative_input", DEFAULTS.trackpad),
                     prefs.getBoolean("awake", DEFAULTS.awake),
                     prefs.getBoolean("stats", DEFAULTS.stats));
         } catch (ClassCastException | IllegalArgumentException malformed) {
@@ -74,7 +102,7 @@ final class SessionPreferences {
 
     void save(Context context) {
         storage(context).edit().putString("theme", theme.name()).putString("quality", quality.name())
-                .putBoolean("trackpad", trackpad).putBoolean("awake", awake)
+                .putBoolean("relative_input", trackpad).putBoolean("awake", awake)
                 .putBoolean("stats", stats).apply();
     }
 }

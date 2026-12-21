@@ -87,6 +87,59 @@ public final class TouchGestureTest {
         assertArrayEquals(new byte[]{0x12, 0, 0}, packets.get(2));
     }
 
+    @Test public void trackpadReanchorsAtEachLandingAndOnlySendsRelativeTravel() {
+        gesture.setTrackpad(true);
+        gesture.begin(900, 20, 1001, 401, 8, 1);
+        assertTrue(packets.isEmpty());
+        gesture.move(880, 30);
+        gesture.end(870, 30);
+        assertEquals(2, packets.size());
+        assertArrayEquals(InputPackets.relative(-28, 14), packets.get(0));
+        assertArrayEquals(InputPackets.relative(-14, 0), packets.get(1));
+
+        // A new finger at the opposite edge must not reset the Windows pointer.
+        gesture.begin(25, 380, 1001, 401, 8, 1);
+        gesture.move(27, 381);
+        assertEquals(2, packets.size());
+        gesture.move(55, 370);
+        gesture.end(55, 370);
+        assertEquals(3, packets.size());
+        assertArrayEquals(InputPackets.relative(42, -14), packets.get(2));
+    }
+
+    @Test public void quickSwipeWithoutMoveIsNotAClickAndIgnoresDelayedHold() {
+        gesture.setTrackpad(true);
+        begin();
+        gesture.end(530, 180);
+        gesture.hold();
+        assertEquals(1, packets.size());
+        assertArrayEquals(InputPackets.relative(42, -28), packets.get(0));
+    }
+
+    @Test public void trackpadTapAndLongPressUseCurrentPointerThenDirectTouchCanBeSelected() {
+        gesture.setTrackpad(true);
+        gesture.begin(5, 391, 1001, 401, 8, 1);
+        gesture.end(10, 392);
+        gesture.begin(901, 13, 1001, 401, 8, 1);
+        gesture.hold();
+        gesture.move(975, 225);
+        gesture.end(975, 225);
+        assertEquals(4, packets.size());
+        assertArrayEquals(InputPackets.button(0, true), packets.get(0));
+        assertArrayEquals(InputPackets.button(0, false), packets.get(1));
+        assertArrayEquals(InputPackets.button(2, true), packets.get(2));
+        assertArrayEquals(InputPackets.button(2, false), packets.get(3));
+
+        begin();
+        gesture.setTrackpad(false);
+        gesture.end(510, 200);
+        assertEquals(4, packets.size());
+        gesture.begin(250, 300, 1001, 401, 8, 1);
+        gesture.end(250, 300);
+        assertEquals(7, packets.size());
+        assertArrayEquals(InputPackets.absolute(250, 300, 1001, 401), packets.get(4));
+    }
+
     @Test public void multilineTextAndSpecialKeysMatchHostGrammar() throws Exception {
         List<JSONObject> messages = new ArrayList<>();
         InputPackets.text("你好\r\n桌面", messages::add);

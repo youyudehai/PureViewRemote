@@ -78,6 +78,7 @@ class DeviceCenter:
 
     def stop(self):
         self.stopped = True
+        self._profile(clear=True)
         self.monitor.update()
         self._presence.update()
         if self.connecting:
@@ -141,6 +142,8 @@ class DeviceCenter:
     def _run(self, job, operation, progress):
         if self.stopped or self.busy:
             return
+        if job in ("switch", "unlink"):
+            self._profile(clear=True)
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
@@ -166,6 +169,7 @@ class DeviceCenter:
                 error = None
             previous = self.state
             self.state = self.service.state
+            self._profile(refresh=job in ("setup", "refresh", "migrate", "transfer"))
             self.monitor.update(self.service)
             self.update_presence()
             if previous.items != self.state.items or previous.mode != self.state.mode:
@@ -216,6 +220,12 @@ class DeviceCenter:
                 self._discover()
 
         self.poll = self.root.after(40, finish)
+
+    def _profile(self, *, clear=False, refresh=False):
+        profile = getattr(self.app, "profile", None)
+        if profile is not None:
+            session = self.service if not clear and self.state.mode == "account_graph" else None
+            profile.session(session, refresh=refresh)
 
     def refresh(self, sign_in=False, *, automatic=False):
         if not automatic:

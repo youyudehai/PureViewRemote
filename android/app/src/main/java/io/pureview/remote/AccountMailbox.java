@@ -225,25 +225,30 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     // Only a confirmed creation can establish identity. Never use an existing file for this.
     private String probe(String directory) throws IOException, JSONException {
         stage = "AC-PROBE";
+        return probeOwner(token, client, directory);
+    }
+
+    // Called only after validating the current token and Graph's app-root ID.
+    static String probeOwner(String token, Call.Factory client, String directory) throws IOException, JSONException {
         SecureRandom random = new SecureRandom();
         String filename = "pvcheck-" + randomHex(random) + ".tmp";
         String url = ITEMS + directory + ":/" + filename + ":/content?@microsoft.graph.conflictBehavior=fail";
         byte[] bytes = randomHex(random).getBytes(StandardCharsets.US_ASCII);
         RequestBody body = RequestBody.create(bytes, MediaType.get("application/octet-stream"));
-        JSONObject receipt = metadata(request(url).header("If-None-Match", "*").put(body), false);
+        JSONObject receipt = metadata(client, request(token, url).header("If-None-Match", "*").put(body), false);
         String id = GraphDirectory.itemId(receipt);
         if (id.equals(directory)) throw new SyncError(INVALID);
         String tag = checkReceipt(receipt, directory, filename, bytes.length);
         String writer = GraphPrivacy.probeWriter(receipt);
         JSONObject item = abbreviated(receipt) || writer == null
-                ? metadata(request(ITEMS + id), false) : receipt;
+                ? metadata(client, request(token, ITEMS + id), false) : receipt;
         Entry created = entry(item, directory, filename, id);
         if (created.size != bytes.length || (tag != null && !tag.equals(created.tag))) throw new SyncError(CHANGED);
         String identity = GraphPrivacy.probeWriter(item);
         if (identity == null) throw new SyncError(IDENTITY);
         GraphPrivacy.verified(receipt, identity); // Reject contradictions in a partial receipt.
         // Clean up exactly this version. A conflict or timeout must never trigger a broader delete.
-        try (Response ignored = client.newCall(request(ITEMS + created.id)
+        try (Response ignored = client.newCall(request(token, ITEMS + created.id)
                 .header("If-Match", created.tag).delete().build()).execute()) {
             // The probe contains only random bytes. Never follow a redirect or retry on failure.
         } catch (IOException | RuntimeException ignored) { }
@@ -251,6 +256,10 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     }
 
     private Request.Builder request(String url) throws IOException {
+        return request(token, url);
+    }
+
+    private static Request.Builder request(String token, String url) throws IOException {
         if (Thread.currentThread().isInterrupted()) throw new SyncError("已取消同账号连接。");
         if (!url.startsWith("https://graph.microsoft.com/v1.0/")) throw new SyncError(INVALID);
         return new Request.Builder().url(url).header("Authorization", "Bearer " + token)
@@ -258,6 +267,11 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     }
 
     private JSONObject metadata(Request.Builder query, boolean conditional) throws IOException, JSONException {
+        return metadata(client, query, conditional);
+    }
+
+    private static JSONObject metadata(Call.Factory client, Request.Builder query, boolean conditional)
+            throws IOException, JSONException {
         Request request = query.build();
         try (Response response = client.newCall(request).execute()) {
             int status = response.code();

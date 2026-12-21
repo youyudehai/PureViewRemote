@@ -34,7 +34,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
-    private final TextView title, status, direct, pad, shortcuts, zoom, hdr;
+    private final TextView title, status, direct, pad, shortcuts, editLayout, zoom, hdr;
     private final TextView[] fitButtons = new TextView[4];
     private final RemoteDeck deck;
     private boolean authenticated;
@@ -68,6 +68,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         this.pc = pc;
         this.firstContact = firstContact;
         input = new TouchController(this);
+        trackpad = defaults.trackpad;
+        input.setTrackpad(trackpad);
         stage = new FrameLayout(ui);
         screen = new TextureView(ui);
         String id = pc == null ? firstContact.id : pc.deviceId;
@@ -121,6 +123,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         deck.button(shortcuts, "退格", () -> input.key("Backspace"));
         deck.button(shortcuts, "回车", () -> input.key("Enter"));
         LinearLayout more = deck.row();
+        editLayout = deck.button(more, "编辑布局", this::editPad);
+        editLayout.setEnabled(false);
         deck.button(more, "详情", this::details);
         deck.button(more, "操作说明", this::help);
     }
@@ -142,38 +146,62 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     boolean dismissPanel() {
+        if (deck.editing()) { deck.cancelEdit(); return true; }
         if (deck.dismiss()) return true;
         if (!quick) return false;
         hidePad();
         return true;
     }
 
-    // The previous input method is restored on collapse.
+    private void editPad() {
+        if (!authenticated || !editLayout.isEnabled() || deck.editing()) return;
+        boolean wasQuick = quick;
+        releaseInput();
+        if (zoomMode) zoom(false);
+        showPad(true);
+        deck.editLayout(() -> {
+            rememberInput();
+            Toast.makeText(ui, "布局已保存，下次连接自动使用。", Toast.LENGTH_SHORT).show();
+        }, () -> showPad(wasQuick));
+    }
+
+    private void rememberInput() { SessionPreferences.rememberInput(ui, trackpad, quick); }
+
     private void togglePad() {
-        if (quick) { hidePad(); return; }
         if (!authenticated || !shortcuts.isEnabled()) return;
         if (zoomMode) zoom(false);
-        presetConsidered = true;
-        quick = true;
-        input.setTrackpad(true);
-        deck.showPad(true);
+        showPad(!quick);
+        rememberInput();
+    }
+
+    // Temporary decoder restarts must never persist an accidental mode change.
+    private void showPad(boolean on) {
+        if (on == quick) return;
+        if (!on) releaseInput();
+        quick = on;
+        input.setTrackpad(quick || trackpad);
+        deck.showPad(on);
         highlightPointer();
     }
 
     private void hidePad() {
-        if (!quick) return;
-        quick = false;
-        releaseInput();
-        deck.showPad(false);
-        input.setTrackpad(trackpad);
-        highlightPointer();
+        if (quick) {
+            showPad(false);
+            rememberInput();
+        }
     }
 
     private void enableInput(boolean playing) {
-        if (!playing) hidePad();
+        if (!playing) {
+            deck.cancelEdit();
+            showPad(false);
+        }
         shortcuts.setEnabled(playing);
+        editLayout.setEnabled(playing);
         shortcuts.setAlpha(playing ? 1f : .5f);
+        editLayout.setAlpha(playing ? 1f : .5f);
         input.setPlaying(playing);
+        if (playing && !zoomMode && SessionPreferences.shortcuts(ui)) showPad(true);
     }
 
     private void fitButton(LinearLayout row, String text, int mode) {
@@ -341,13 +369,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         presetConsidered = true;
         if (!defaults.needsPreset()) return;
         if (video.runtime.optInt("viewer_count", -1) != 1) {
-            Toast.makeText(ui, "未确认独享画面，保留当前画质与操作方式。", Toast.LENGTH_SHORT).show();
+            Toast.makeText(ui, "未确认独享画面，保留当前画质。", Toast.LENGTH_SHORT).show();
             return;
-        }
-        if (defaults.trackpad) {
-            trackpad = true;
-            highlightPointer();
-            input.setTrackpad(true);
         }
         if (defaults.quality != Mode.ORIGINAL) changeQuality(defaults.quality, true);
     }
@@ -515,10 +538,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void pointer(boolean usePad) {
-        hidePad();
-        presetConsidered = true;
+        showPad(false);
         if (zoomMode) zoom(false);
         trackpad = usePad;
+        rememberInput();
         input.setTrackpad(trackpad);
         highlightPointer();
         Toast.makeText(ui, trackpad ? "单指移动鼠标，轻点点击" : "轻点点击，滑动拖拽", Toast.LENGTH_SHORT).show();
@@ -529,7 +552,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setMessage("轻点点击，长按右键，双指上下滚动。直接触控时单指滑动可拖拽。触控板模式下，单指滑动只移动鼠标。"
                         + "\n\n智能模式优先铺满，裁切过多时显示完整画面。铺满屏幕会等比裁边，拉伸可能改变比例。"
                         + "\n\n点「缩放」后双指缩放、单指平移查看边缘，再点「完成缩放」操作电脑。点「复位」恢复当前显示模式的初始比例。"
-                        + "\n\n快捷操作会临时进入触控板模式。按住左键，用另一指滑动可拖动窗口。滑动滚轮可滚动页面。桌面和任务视图分别发送 Win+D 和 Win+Tab。\n\n拖动侧边按钮可换边。返回依次收起面板和快捷操作，全部收起后再返回或切到后台会断开连接。")
+                        + "\n\n触控板从指针原位移动，直接触控会定位到手指下方。快捷操作会显示虚拟鼠标。点「编辑布局」可分别拖动三个控件并调整大小和不透明度。按住左键，用另一指滑动可拖动窗口。滑动滚轮可滚动页面。桌面和任务视图分别发送 Win+D 和 Win+Tab。\n\n拖动侧边按钮可换边。返回依次收起面板和快捷操作，全部收起后再返回或切到后台会断开连接。")
                 .setPositiveButton("知道了", null).create());
     }
 

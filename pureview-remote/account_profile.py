@@ -1,4 +1,4 @@
-"""PureView display name and avatar for this Windows user, separate from cloud sign-in."""
+"""Local PureView profile and a separate in-memory OneDrive profile for the active account."""
 from __future__ import annotations
 
 import base64
@@ -18,7 +18,9 @@ import unicodedata
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from appearance import apply_theme, color
+from cloud_errors import UserSyncError
 from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface
+from profile_cloud import ProfileCloud, ProfileConflict, ProfileRecord
 
 _EDGE = 384
 _INPUT_LIMIT = 16 * 1024 * 1024
@@ -116,6 +118,49 @@ def save_profile(value: Profile) -> Profile:
     return Profile(name, photo)
 
 
+def _jpeg(photo):
+    if photo is None:
+        return b""
+    small = photo.resize((192, 192), Image.Resampling.LANCZOS).convert("RGB")
+    small.info.clear()
+    for quality in (91, 83, 72):
+        output = BytesIO()
+        small.save(output, "JPEG", quality=quality)
+        if output.tell() <= 45000:
+            return output.getvalue()
+    raise UserSyncError("头像过大，请换一张照片。")
+
+
+def _decode(record):
+    if record is None:
+        return None
+    image = None
+    if record.avatar:
+        with Image.open(BytesIO(record.avatar), formats=("JPEG",)) as photo:
+            if photo.size != (192, 192) or photo.getexif():
+                raise ValueError
+            image = photo.convert("RGB")
+            image.info.clear()
+    return Profile(nickname(record.nickname), image)
+
+
+def _exchange(result, cloud, value, previous, same_photo):
+    """Perform codec and Graph work off Tk. A failed or conflicting write is never retried."""
+    try:
+        if value is None:
+            record = cloud.profile()
+        else:
+            avatar = previous.avatar if same_photo and previous else _jpeg(value.photo)
+            record = cloud.publish_profile(ProfileRecord(value.nickname, avatar), previous.etag if previous else None)
+        result.put((record, _decode(record), ""))
+    except ProfileConflict:
+        result.put((None, None, "其他设备已修改资料。请重新读取后再编辑。"))
+    except UserSyncError as error:
+        result.put((None, None, str(error)))
+    except Exception:
+        result.put((None, None, "无法同步个人资料，请检查网络或重新读取。"))
+
+
 @lru_cache(maxsize=1)
 def _default_avatar():
     # Same silhouette, mint horizon and glint as the Android profile.
@@ -167,7 +212,9 @@ class _ProfileCard(tk.Frame):
         super().__init__(parent, bg=CARD)
         self.app = app
         self.p = app._px
-        self.value = Profile()
+        self.local = self.value = Profile()
+        self.cloud = self.login = self.record = self.remote = self.cloud_timer = None
+        self.sync_error = ""
         self.status = _status(app)
         self.dialog = self.timer = None
         self.loaded = self.load_error = self.hovered = self.edit_when_ready = False
@@ -207,12 +254,63 @@ class _ProfileCard(tk.Frame):
 
     def _update(self, value):
         self.loaded, self.load_error = True, value is None
-        self.value = value or Profile()
-        self.portrait = _portrait(self, self.value.photo, self.p(44))
-        self._draw()
+        self.local = value or Profile()
+        self._display()
         if self.edit_when_ready:
             self.edit_when_ready = False
             self.edit()
+
+    def _display(self):
+        self.value = self.remote or self.local
+        self.portrait = _portrait(self, self.value.photo, self.p(44))
+        self._draw()
+
+    def session(self, service=None, *, refresh=False):
+        """Called by DeviceCenter on the Tk thread. Never reuse data across login generations."""
+        login = service.graph_login if service else None
+        if login != self.login:
+            if self.dialog:
+                self.dialog.destroy()
+            if self.cloud and self.timer is not None and self.loaded:
+                self.after_cancel(self.timer)
+                self.timer = None
+            if self.cloud_timer is not None:
+                self.after_cancel(self.cloud_timer)
+            self.login = login
+            self.cloud_timer = self.record = self.remote = None
+            self.sync_error = ""
+            self.cloud = ProfileCloud(service) if login else None
+            self._display()
+            refresh = True
+        if refresh and self.cloud and self.cloud_timer is None and not self.dialog:
+            self.exchange()
+
+    def exchange(self, value=None):
+        cloud = self.cloud
+        if cloud is None or self.cloud_timer is not None:
+            return
+        pending = SimpleQueue()
+        same = value is not None and self.remote is not None and value.photo is self.remote.photo
+        threading.Thread(target=_exchange, args=(pending, cloud, value, self.record, same),
+                         daemon=True, name="profile-sync").start()
+
+        def poll():
+            if cloud is not self.cloud:
+                return
+            try:
+                record, remote, error = pending.get_nowait()
+            except Empty:
+                self.cloud_timer = self.after(65, poll)
+                return
+            self.cloud_timer = None
+            self.sync_error = error
+            if not error:
+                self.record, self.remote = record, remote
+            self._display()
+            if self.dialog:
+                self.dialog.synced(value is not None)
+
+        self.cloud_timer = self.after(30, poll)
 
     def refresh(self):
         status = _status(self.app)
@@ -233,7 +331,7 @@ class _ProfileCard(tk.Frame):
         focused = bar.focus_get() is bar
         bar.configure(bg=color(self, SOFT if focused or self.hovered else CARD))
         bar.create_image(p(31), h // 2, image=self.portrait)
-        status, indicator = self.status
+        status, indicator = ("资料同步异常", _WARN) if self.sync_error else self.status
         # Anti-aliased status ring and disclosure arrow remain crisp at fractional display scales.
         side = p(15)
         ring = Image.new("RGBA", (60, 60))
@@ -268,6 +366,8 @@ class _ProfileCard(tk.Frame):
     def destroy(self):
         if self.timer is not None:
             self.after_cancel(self.timer)
+        if self.cloud_timer is not None:
+            self.after_cancel(self.cloud_timer)
         if self.dialog:
             self.dialog.destroy()
         self.portrait = self.dot = self.arrow = self.title = self.subtitle = None
@@ -278,7 +378,10 @@ class _Editor(tk.Toplevel):
     def __init__(self, card):
         app, p = card.app, card.p
         super().__init__(card, bg=BG)
-        self.card, self.photo, self.saving = card, card.value.photo, False
+        # A private local photo never becomes a cloud draft implicitly.
+        draft = (card.remote or Profile()) if card.cloud else card.local
+        self.card, self.photo, self.saving = card, draft.photo, False
+        self.local_btn = self.retry = None
         self.withdraw()
         self.title("个人资料  ·  PureView Remote")
         self.transient(app.root)
@@ -287,7 +390,16 @@ class _Editor(tk.Toplevel):
         self.bind("<Escape>", lambda event: self.cancel())
         pad = p(22)
         app._caption(self, "个人资料", size=15, bold=True, fg=INK).pack(anchor="w", padx=pad, pady=(p(16), p(4)))
-        app._caption(self, "只保存在这台电脑上，不会修改微软账号。").pack(anchor="w", padx=pad)
+        subtitle = ("保存后同步到 OneDrive，不修改微软账号资料。\n请勿共享应用目录，有权限的人也能查看昵称和头像。"
+                    if card.cloud else "只保存在这台电脑上，不会修改微软账号。")
+        app._caption(self, subtitle, justify="left").pack(anchor="w", padx=pad)
+        if card.cloud:
+            tools = tk.Frame(self, bg=BG)
+            tools.pack(fill="x", padx=pad, pady=(p(10), 0))
+            self.local_btn = app._action(tools, "使用本机资料", self.use_local, pixels=29, fg=BLUE)
+            self.local_btn.pack(side="left")
+            self.retry = app._action(tools, "重新读取", self.retry_cloud, pixels=29, symbol="history")
+            self.retry.pack(side="right")
         panel = Surface(self)
         panel.pack(fill="x", padx=pad, pady=(p(16), 0))
         row = tk.Frame(panel, bg=CARD)
@@ -309,20 +421,24 @@ class _Editor(tk.Toplevel):
         self.entry = tk.Entry(panel, font=(_FAMILY, 11), width=26, bg=FIELD, fg=INK, insertbackground=INK,
                               relief="flat", highlightthickness=1, highlightbackground=LINE, highlightcolor=BLUE)
         self.entry.pack(fill="x", padx=p(18), pady=(p(6), p(16)), ipady=p(7))
-        self.entry.insert(0, card.value.nickname)
+        self.entry.insert(0, draft.nickname)
         self.entry.bind("<Return>", lambda event: self.save())
-        self.note = app._caption(self, "")
+        self.note = app._caption(self, "", justify="left", wraplength=p(364))
         self.note.pack(anchor="w", padx=pad, pady=p(11))
         self.notice("无法读取旧资料，保存会替换本机资料。" if card.load_error else "", card.load_error)
         footer = tk.Frame(self, bg=BG)
         footer.pack(fill="x", padx=pad, pady=(0, p(20)))
         self.account = app._action(footer, "账号管理", self.manage, symbol="cloud", fg=BLUE, pixels=36)
         self.account.pack(side="left")
-        self.save_btn = app._action(footer, "保存", self.save, fill=PRIMARY, hover="#6579ff", fg="#fefeff",
+        self.save_btn = app._action(footer, "保存并同步" if card.cloud else "保存", self.save,
+                                    fill=PRIMARY, hover="#6579ff", fg="#fefeff",
                                     bold=True, pixels=36, padx=24)
         self.save_btn.pack(side="right")
         self.cancel_btn = app._action(footer, "取消", self.cancel, pixels=36, padx=18)
         self.cancel_btn.pack(side="right", padx=p(8))
+        if card.cloud:
+            self.note.configure(height=2, anchor="w")
+            self.synced(False)
         apply_theme(self, getattr(app.root, "_appearance", "dark"))
         self.update_idletasks()
         w, h = max(p(412), self.winfo_reqwidth()), self.winfo_reqheight()
@@ -351,9 +467,47 @@ class _Editor(tk.Toplevel):
         self.cancel_btn.style(enabled=not self.saving)
         self.reset_name.style(enabled=not self.saving)
         self.entry.configure(state="disabled" if self.saving else "normal")
+        if self.retry:
+            self.retry.style(enabled=not busy)
+            self.local_btn.style(enabled=not busy and not self.card.load_error)
+
+    def _populate(self, value):
+        self.entry.delete(0, "end")
+        self.entry.insert(0, value.nickname)
+        self.photo = value.photo
+        self._preview()
+
+    def use_local(self):
+        self._populate(self.card.local)
+        self.notice("已载入本机昵称和头像。点「保存并同步」后才会上传。")
+
+    def retry_cloud(self):
+        self.card.exchange()
+        self.synced(False)
+
+    def synced(self, saved):
+        self.saving = False
+        reading = self.card.cloud_timer is not None
+        self._busy(reading)
+        if reading or self.card.sync_error:
+            self.entry.configure(state="disabled")
+            self.choose_btn.style(enabled=False)
+            self.reset_btn.style(enabled=False)
+            self.reset_name.style(enabled=False)
+            self.local_btn.style(enabled=False)
+            self.save_btn.style(enabled=False)
+            self.notice("正在读取云端资料…" if reading else self.card.sync_error, not reading)
+        elif saved:
+            self.destroy()
+        else:
+            self._populate(self.card.remote or Profile())
+            if not self.card.remote and self.card.local != Profile():
+                self.notice("云端还没有资料。可点「使用本机资料」载入昵称和头像。")
+            else:
+                self.notice()
 
     def choose(self):
-        if self.card.timer is not None:
+        if self.card.timer is not None or self.card.cloud_timer is not None or self.card.sync_error:
             return
         name = filedialog.askopenfilename(parent=self, title="选择头像",
                                           filetypes=[("照片", "*.jpg *.jpeg *.png *.webp")])
@@ -385,7 +539,7 @@ class _Editor(tk.Toplevel):
         self.entry.focus_set()
 
     def save(self):
-        if self.card.timer is not None:
+        if self.card.timer is not None or self.card.cloud_timer is not None or self.card.sync_error:
             return
         try:
             value = Profile(nickname(self.entry.get()), self.photo)
@@ -396,10 +550,17 @@ class _Editor(tk.Toplevel):
         self.saving = True
         self._busy(True)
         self.notice("正在保存…")
-        self.card._run(partial(save_profile, value), self._saved)
+        if self.card.cloud:
+            self.card.exchange(value)
+        else:
+            self.card._run(partial(save_profile, value), self._saved)
 
     def _saved(self, value):
         self.saving = False
+        if self.card.dialog is not self:
+            if value is not None:
+                self.card._update(value)
+            return
         if value is None:
             self._busy(False)
             self.notice("保存失败，请检查本机可用空间与文件权限。", True)

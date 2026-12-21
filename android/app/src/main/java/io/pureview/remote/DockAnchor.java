@@ -22,6 +22,12 @@ final class DockAnchor {
         if (bottom > top) heightFraction = (clampY(y) - top) / (bottom - top);
     }
 
+    void restore(boolean right, float fraction) {
+        this.right = right;
+        this.heightFraction = Float.isFinite(fraction) ? Math.max(0f, Math.min(1f, fraction)) : .35f;
+    }
+
+    float fraction() { return heightFraction; }
     boolean right() { return right; }
     int x() { return right ? rightmost : left; }
     int y() { return top + Math.round(heightFraction * (bottom - top)); }

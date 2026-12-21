@@ -91,6 +91,11 @@ final class TouchGesture {
     }
 
     void end(float x, float y) {
+        // Android can coalesce a short swipe into DOWN + UP. Process the final
+        // relative delta before deciding whether this was a stationary tap.
+        if (trackpad && (state == State.PRESS || state == State.MOVE) && (x != lastX || y != lastY)) {
+            move(x, y);
+        }
         if (state == State.PRESS) {
             if (!trackpad) send.accept(InputPackets.absolute(x0, y0, width, height));
             send.accept(InputPackets.button(0, true));

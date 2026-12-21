@@ -1,4 +1,4 @@
-"""Offline tests for the desktop's local-only display profile."""
+"""Offline tests for the desktop's local and account profiles."""
 from __future__ import annotations
 
 import gc
@@ -92,8 +92,7 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profile.load_profile()
 
-    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
-    def test_edit_cancel_save_reset_sign_in_and_theme_do_not_change_each_other(self):
+    def card(self):
         gc.collect()
         root = tk.Tk()
         self.addCleanup(destroy_tk_root, root)
@@ -103,21 +102,28 @@ class ProfileTests(unittest.TestCase):
         center = SimpleNamespace(state=SimpleNamespace(mode=""), show=Mock())
         app = SimpleNamespace(root=root, _device_center=center, _devices=Mock(return_value=center), _px=round)
         app._action = lambda *a, **kw: Action(*a, family="Microsoft YaHei UI", **kw)
-        app._caption = lambda parent, text, size=9, bold=False, fg=SECONDARY: tk.Label(
-            parent, text=text, bg=parent["bg"], fg=fg)
+        app._caption = lambda parent, text, size=9, bold=False, fg=SECONDARY, **kw: tk.Label(
+            parent, text=text, bg=parent["bg"], fg=fg, **kw)
         card = profile.build_profile(app, root)
         card.pack(fill="x")
 
         def settle():
             deadline = time.monotonic() + 5
             root.update()
-            while not card.loaded or card.timer is not None:
+            while not card.loaded or card.timer is not None or card.cloud_timer is not None:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.01)
                 root.update()
             root.report_callback_exception.assert_not_called()
 
         settle()
+        return card, settle
+
+    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
+    def test_edit_cancel_save_reset_sign_in_and_theme_do_not_change_each_other(self):
+        card, settle = self.card()
+        app = card.app
+        root, center = app.root, app._device_center
         self.assertIn("未登录", card.status[0])
         card.edit()
         editor = card.dialog
@@ -172,3 +178,106 @@ class ProfileTests(unittest.TestCase):
         card.dialog.account.invoke()
         center.show.assert_called_once()
         root.report_callback_exception.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
+    def test_cloud_draft_never_auto_uploads_local_or_copies_cloud_to_disk(self):
+        local = profile.save_profile(profile.Profile("本机", profile.thumbnail(self.picture())))
+        disk = profile._path().read_bytes()
+        card, settle = self.card()
+        cloud = Mock()
+        cloud.profile.return_value = None
+        cloud.publish_profile.side_effect = lambda record, tag: profile.ProfileRecord(
+            record.nickname, record.avatar, '"v1"')
+        with patch.object(profile, "ProfileCloud", return_value=cloud):
+            card.session(SimpleNamespace(graph_login=("owner",)))
+            settle()
+        self.assertEqual(card.value.nickname, "本机")
+        cloud.publish_profile.assert_not_called()
+        card.edit()
+        editor = card.dialog
+        self.assertIsNone(editor.photo)
+        self.assertEqual(editor.entry.get(), profile.Profile().nickname)
+        editor.local_btn.invoke()
+        self.assertEqual(editor.entry.get(), "本机")
+        cloud.publish_profile.assert_not_called()
+        editor.save_btn.invoke()
+        settle()
+        new, expected = cloud.publish_profile.call_args.args
+        self.assertIsNone(expected)
+        self.assertLessEqual(len(new.avatar), 45000)
+        self.assertEqual(profile._decode(new).photo.size, (192, 192))
+        card.edit()
+        card.dialog.default_name()
+        card.dialog.save_btn.invoke()
+        settle()
+        changed, tag = cloud.publish_profile.call_args.args
+        self.assertEqual(tag, '"v1"')
+        self.assertEqual(changed.avatar, new.avatar)
+        self.assertEqual(profile._path().read_bytes(), disk)
+        card.session()
+        self.assertEqual(card.value.nickname, local.nickname)
+        self.assertIsNone(card.remote)
+
+    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
+    def test_removal_switch_and_late_results_cannot_cross_accounts(self):
+        profile.save_profile(profile.Profile("本机"))
+        card, settle = self.card()
+        first, second = Mock(), Mock()
+        old = SimpleNamespace(graph_login=("user-a",))
+        new = SimpleNamespace(graph_login=("user-b",))
+        first.profile.return_value = profile.ProfileRecord("账号甲", etag='"a"')
+        second.profile.return_value = profile.ProfileRecord("账号乙", etag='"b"')
+        started, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_save(record, tag):
+            started.set()
+            release.wait(5)
+            returned.set()
+            return record
+
+        first.publish_profile.side_effect = slow_save
+        with patch.object(profile, "ProfileCloud", side_effect=[first, second]):
+            card.session(old)
+            settle()
+            self.assertEqual(card.value.nickname, "账号甲")
+            card.edit()
+            card.dialog.save_btn.invoke()
+            self.assertTrue(started.wait(2))
+            card.session(new)
+            self.assertIsNone(card.dialog)
+            self.assertEqual(card.value.nickname, "本机")
+            release.set()
+            self.assertTrue(returned.wait(2))
+            settle()
+        self.assertEqual(card.value.nickname, "账号乙")
+        second.publish_profile.assert_not_called()
+        card.session()
+        self.assertEqual(card.value.nickname, "本机")
+        self.assertIsNone(card.record)
+
+    @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
+    def test_conflict_requires_explicit_reload_and_no_automatic_writes(self):
+        card, settle = self.card()
+        cloud = Mock()
+        cloud.profile.side_effect = [profile.ProfileRecord("旧名", etag='"a"'),
+                                     profile.ProfileRecord("新名", etag='"b"'), None]
+        cloud.publish_profile.side_effect = profile.ProfileConflict()
+        service = SimpleNamespace(graph_login=("owner",))
+        with patch.object(profile, "ProfileCloud", return_value=cloud):
+            card.session(service)
+            settle()
+        card.edit()
+        editor = card.dialog
+        editor.save_btn.invoke()
+        settle()
+        self.assertIn("其他设备", editor.note["text"])
+        editor.save()
+        cloud.publish_profile.assert_called_once()
+        editor.retry.invoke()
+        settle()
+        self.assertEqual(editor.entry.get(), "新名")
+        editor.cancel()
+        card.session(service, refresh=True)
+        settle()
+        self.assertEqual(card.value, profile.Profile())
+        self.assertFalse(profile._path().exists())

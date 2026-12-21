@@ -35,4 +35,19 @@ public class DockAnchorTest {
         assertTrue(p.right());
         assertEquals(6, p.y());
     }
+
+    @Test public void reconnectRestoresSideAndFractionOnADifferentScreen() {
+        DockAnchor first = new DockAnchor();
+        first.bounds(1920, 1080, 80, 0, 0, 0, 0);
+        first.drop(42, 750);
+        DockAnchor next = new DockAnchor();
+        next.restore(first.right(), first.fraction());
+        next.bounds(1040, 660, 48, 24, 6, 30, 6);
+        assertEquals(24, next.x());
+        assertEquals(456, next.y());
+        next.restore(true, Float.NaN);
+        assertEquals(216, next.y());
+        next.restore(false, 5f);
+        assertEquals(606, next.y());
+    }
 }

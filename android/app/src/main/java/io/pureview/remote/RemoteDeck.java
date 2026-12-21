@@ -37,6 +37,7 @@ final class RemoteDeck extends FrameLayout {
     RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect) {
         super(ui);
         this.ui = ui;
+        SessionPreferences.loadAnchor(ui, anchor);
         this.onOpen = onOpen;
         panelWidth = ui.dp(340);
         setMotionEventSplittingEnabled(false);
@@ -99,6 +100,23 @@ final class RemoteDeck extends FrameLayout {
         shortcuts = on;
         if (!on) releaseButtons();
         redrawPad();
+    }
+
+    boolean editing() { return quickPad != null && quickPad.editing(); }
+
+    void cancelEdit() {
+        if (editing()) quickPad.cancelEdit();
+    }
+
+    void editLayout(Runnable saved, Runnable cancelled) {
+        handle.setVisibility(INVISIBLE);
+        quickPad.beginEdit(() -> {
+            handle.setVisibility(VISIBLE);
+            saved.run();
+        }, () -> {
+            handle.setVisibility(VISIBLE);
+            cancelled.run();
+        });
     }
 
     private void redrawPad() {
@@ -169,7 +187,7 @@ final class RemoteDeck extends FrameLayout {
     void authenticated() { tools.setVisibility(VISIBLE); }
 
     private void open() {
-        if (expanded) return;
+        if (expanded || editing()) return;
         onOpen.run();
         expanded = true;
         redrawPad();
@@ -295,6 +313,7 @@ final class RemoteDeck extends FrameLayout {
                     else if (!drop) performClick();
                     else {
                         anchor.drop(getX(), shortcuts ? anchor.y() : getY());
+                        SessionPreferences.storeAnchor(ui, anchor);
                         if (shortcuts) requestLayout();
                         snap(true);
                     }
