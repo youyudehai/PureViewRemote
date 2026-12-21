@@ -395,7 +395,9 @@ jobs:
           [使用步骤与错误码](https://github.com/youyudehai/PureViewRemote/blob/v2.3.1/pureview-remote/ONEDRIVE.md#同账号免输码)
           NOTES
           fi
-          gh release create "$TAG" PureViewRemote.exe --verify-tag --target "$COMMIT" \
+          # The verified tag pins the build. An older explicit target can require extra workflow permissions.
+          verify_tag
+          gh release create "$TAG" PureViewRemote.exe --verify-tag \
             --draft --title "PureViewRemote $TAG" --notes-file notes.md
           all=$(releases)
           id=$(jq -er --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id' <<< "$all")

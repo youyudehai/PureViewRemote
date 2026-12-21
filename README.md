@@ -156,4 +156,4 @@ git push origin refs/tags/v2.3.2
 
 安卓 APK 需另行构建并签名。通过[安卓发布工作流](.github/workflows/android-release.yml)校验签名和版本后，追加到相同标签的 Windows Release。[安卓构建说明](android/README.md#从源码构建)
 
-已发布的同名版本或同名草稿不会被覆盖。若中途失败，请检查 Actions 日志和 Releases 草稿，核对版本标签所指提交。修正代码后用新版本号发布。
+已发布的同名版本或同名草稿不会被覆盖。若中途失败，请检查 Actions 日志和 Releases 草稿，核对版本标签所指提交。如果是标签构建通过、仅发布步骤失败，可在原标签下准备一份空草稿，在正文写入原任务中经过校验的 EXE SHA-256。使用[恢复 Windows 附件](.github/workflows/restore-windows.yml)，输入标签构建的运行 ID 和该 SHA-256。它只会向对应的空草稿补传原始程序。确认校验值和标签后再手动发布。若程序内容需要改动，请使用新版本号。

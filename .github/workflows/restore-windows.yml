@@ -1,0 +1,72 @@
+name: Restore a tested EXE to an empty release draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: '通过 Windows 测试且仅发布失败的标签构建 ID'
+        type: string
+        required: true
+      sha256:
+        description: '原发布任务中记录的 EXE SHA-256'
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  restore:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    concurrency:
+      group: restore-windows-${{ inputs.run }}
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      BUILD: ${{ inputs.run }}
+      SHA256: ${{ inputs.sha256 }}
+    steps:
+      # Never check out or run the contents of an artifact with write permissions.
+      - name: Require a failed tag release with a successful Windows job
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^[0-9]+$ && "$SHA256" =~ ^[a-f0-9]{64}$ ]]
+          repo="repos/$GH_REPO"
+          gh api "$repo/actions/runs/$BUILD" > run.json
+          jq -e --arg repo "$GH_REPO" '.event == "push" and .head_repository.full_name == $repo and
+            .path == ".github/workflows/windows.yml" and .conclusion == "failure"' run.json
+          tag=$(jq -er .head_branch run.json)
+          commit=$(jq -er .head_sha run.json)
+          [[ "$tag" =~ ^v[0-9]+[.][0-9]+([.][0-9]+)?$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
+          gh api "$repo/actions/runs/$BUILD/jobs" | jq -e '
+            any(.jobs[]; .name == "windows" and .conclusion == "success") and
+            any(.jobs[]; .name == "release" and .conclusion == "failure")'
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run }}
+          name: PureViewRemote-Windows-x64
+          path: tested
+      - name: Verify and attach the original EXE, leaving the draft unpublished
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GH_REPO"
+          [[ -f tested/PureViewRemote.exe && ! -L tested/PureViewRemote.exe ]]
+          echo "$SHA256  tested/PureViewRemote.exe" | sha256sum -c -
+          [[ "$(gh api "$repo/commits/refs/tags/$TAG" --jq .sha)" == "$COMMIT" ]]
+          id=$(gh api "$repo/releases?per_page=100" | jq -er --arg tag "$TAG" --arg sha "$SHA256" '
+            [.[] | select(.tag_name == $tag and .draft and (.assets | length) == 0 and
+              (.body | contains($sha)))] | select(length == 1) | .[0].id')
+          gh release upload "$TAG" tested/PureViewRemote.exe
+          gh api "$repo/releases/$id" | jq -e --arg tag "$TAG" --arg digest "sha256:$SHA256" '
+            .draft and .tag_name == $tag and (.assets | length) == 1 and
+            .assets[0].name == "PureViewRemote.exe" and .assets[0].state == "uploaded" and
+            .assets[0].digest == $digest'
