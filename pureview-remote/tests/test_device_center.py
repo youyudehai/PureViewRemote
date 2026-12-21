@@ -2,6 +2,7 @@
 import gc
 import os
 from pathlib import Path
+import queue
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -444,6 +445,111 @@ class DeviceCenterTests(unittest.TestCase):
                 self.assertIn(text, g.lbl_client_status.cget("text"))
             self.assertFalse(dc.connecting)
             previous.assert_not_called()
+
+    def test_account_stages_are_whitelisted_timed_and_rendered_on_tk_thread(self):
+        g, dc = self.gui, self.center
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        commands = queue.Queue()
+        worker, renders = [], []
+        display = g._account_progress
+
+        def connect(service, did, cancel, progress):
+            worker.append(threading.get_ident())
+            while not cancel.is_set():
+                message = commands.get(timeout=6)
+                if message is None:
+                    return
+                progress(message)
+
+        def show(text):
+            renders.append((threading.get_ident(), text))
+            display(text)
+
+        def until(part):
+            end = time.monotonic() + 4
+            while part not in g.lbl_client_status["text"]:
+                self.assertLess(time.monotonic(), end, g.lbl_client_status["text"])
+                g.root.update()
+                time.sleep(.01)
+
+        with patch("account_host.connect", side_effect=connect), patch.object(g, "_account_progress", show), \
+                patch("device_center.time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.
+            dc._connect(OTHER)
+            try:
+                until("1/5")
+                for phase, wanted in (("directory", "核对设备"), ("verify", "核验许可"),
+                                      ("send", "发送连接"), ("wait", "等待被控端")):
+                    commands.put(phase)
+                    until(wanted)
+                commands.put("private-test-data")
+                commands.put("wait")
+                clock.monotonic.return_value = 104.1
+                until("4 秒")
+                self.assertEqual(dc.progress, g.lbl_client_status["text"])
+                self.assertIn("取消", g.btn_connect._text)
+                commands.put("confirm")
+                until("5/5")
+                self.assertIn("0 秒", dc.progress)
+                self.assertNotEqual(worker[0], threading.get_ident())
+                self.assertTrue(all(tid == threading.get_ident() and "private-test-data" not in text
+                                    for tid, text in renders))
+            finally:
+                commands.put(None)
+            self.drain()
+            self.assertIsNone(dc.connecting)
+
+    def test_cancel_and_retry_same_target_ignores_previous_progress_and_grant(self):
+        from account_access import Connection
+        g, dc = self.gui, self.center
+        dc.service.state = dc.state = Snapshot("account_graph", "owner", {FIRST: "家", OTHER: "工作"})
+        first, retry = threading.Event(), threading.Event()
+        started, late, retried = threading.Event(), threading.Event(), threading.Event()
+
+        def connect(service, did, cancel, progress):
+            if not started.is_set():
+                started.set()
+                first.wait(6)
+                progress("confirm")
+                late.set()
+                return Connection(OTHER, 9555, "a"*64, "b"*24)
+            retried.set()
+            progress("wait")
+            retry.wait(6)
+            return Connection(OTHER, 9555, "c"*64, "d"*24)
+
+        with patch("account_host.connect", side_effect=connect), patch.object(g, "_start_tunnel") as tunnel:
+            try:
+                dc._connect(OTHER)
+                self.assertTrue(started.wait(2))
+                cancelled = dc.connecting[1]
+                g.btn_connect.invoke()
+                self.assertTrue(cancelled.is_set())
+                self.assertFalse(dc.busy)
+                self.assertIn("已取消", g.lbl_client_status["text"])
+                dc._connect(OTHER)
+                second = dc.connecting
+                end = time.monotonic() + 3
+                while "等待上次请求" not in g.lbl_client_status["text"]:
+                    self.assertLess(time.monotonic(), end)
+                    g.root.update()
+                    time.sleep(.01)
+                self.assertFalse(retried.is_set())
+                first.set()
+                self.assertTrue(late.wait(2))
+                end = time.monotonic() + 3
+                while "等待被控端" not in g.lbl_client_status["text"]:
+                    self.assertLess(time.monotonic(), end)
+                    g.root.update()
+                    time.sleep(.01)
+                self.assertIs(dc.connecting, second)
+                tunnel.assert_not_called()
+            finally:
+                first.set()
+                retry.set()
+            self.drain()
+            tunnel.assert_called_once()
+            self.assertEqual(tunnel.call_args.kwargs["account"].seed, "c"*64)
 
     def test_manual_options_from_both_graph_lists_only_prefill_the_target(self):
         g, dc = self.gui, self.center

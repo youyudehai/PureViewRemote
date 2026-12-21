@@ -72,6 +72,15 @@ class MailboxTests(unittest.TestCase):
             self.assertIsNone(call.kwargs.get("data"))
         return call.kwargs
 
+    def test_inventory_root_keeps_folder_and_identity_checks_without_a_second_get(self):
+        root = {"id": FOLDER, "folder": {}, "shared": SHARED}
+        self.box.verify_root(root)
+        for changed in ({"id": "another"}, {"file": {}}, {"remoteItem": {}}, {"deleted": {}},
+                        {"folder": None}, {"shared": {"owner": {"user": {"id": "someone-else"}}}}):
+            with self.subTest(changed=changed), self.assertRaises(UserSyncError):
+                self.box.verify_root(dict(root, **changed))
+        self.request.assert_not_called()
+
     def verify(self, **overrides):
         root = dict({"id": FOLDER, "folder": {}, "shared": SHARED, "createdBy": APP}, **overrides)
         self.request.side_effect = [reply(root)]

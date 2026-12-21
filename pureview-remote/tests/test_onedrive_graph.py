@@ -58,6 +58,43 @@ class GraphStoreTests(unittest.TestCase):
             self.assertNotIn("Authorization", options["headers"])
         return method, url, options
 
+    def test_account_cache_requires_fresh_matching_inventory_and_borrowed_pool_survives(self):
+        item = record(name=ACCOUNT)
+        source = GraphStore(lambda: TOKEN, account=True)
+        self.request.side_effect = [root(), page(item), response(b"abc")]
+        source.read_all()
+        store = GraphStore(lambda: TOKEN, account=True)
+        store.copy_account_cache(source)
+        self.assertIsNot(store._cache, source._cache)
+        self.request.reset_mock()
+        current = {"id": "A1!100", "folder": {}, "shared": {"scope": "users"}}
+        self.request.side_effect = [response(current), page(item)]
+        checked = []
+        with requests.Session() as pool, patch.object(pool, "close") as close:
+            self.assertEqual(store.read_all(pool=pool, on_root=checked.append), {ACCOUNT: b"abc"})
+            self.assertTrue(all(c.args[0] is pool for c in self.request.call_args_list))
+            close.assert_not_called()
+        self.assertEqual(checked, [current])
+        self.assertEqual(self.request.call_count, 2)
+        self.assertIn("remoteItem,shared", self.call(0)[1])
+        for field, value in (("id", "A1!102"), ("eTag", '"changed"'), ("cTag", '"rev"')):
+            with self.subTest(field=field):
+                store.copy_account_cache(source)
+                self.request.side_effect = [root(), page(dict(item, **{field: value})), response(b"xyz")]
+                self.assertEqual(store.read_all(on_root=checked.append), {ACCOUNT: b"xyz"})
+        self.assertEqual(source._cache[ACCOUNT][1], b"abc")
+
+    def test_no_root_on_failed_or_substituted_inventory(self):
+        store = GraphStore(lambda: TOKEN, account=True)
+        roots = []
+        for steps in ([root(), response(status=429)],
+                      [response({"id": "A1!100", "folder": {}, "remoteItem": {}})],
+                      [response({"id": "A1!100", "folder": {}, "deleted": {}})]):
+            self.request.side_effect = steps
+            with self.assertRaises(UserSyncError):
+                store.read_all(on_root=roots.append)
+        self.assertEqual(roots, [])
+
     def test_independent_account_and_vault_inventories(self):
         account = GraphStore(lambda: TOKEN, account=True)
         for store, selected, ignored in ((account, ACCOUNT, NAME), (self.store, NAME, ACCOUNT)):

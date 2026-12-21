@@ -85,6 +85,55 @@ class RelayQualityTests(unittest.TestCase):
         self.route("direct")
         self.assertEqual(len(self.requests), count)
 
+    def test_quiet_frame_window_does_not_collapse_rate_but_persistent_delay_does(self):
+        self.start()
+        self.run_stats(8, mbps=2.5)
+        self.v.rtt_ms = 490
+        self.v._high_rtt_streak = 3
+        self.v._check_relay_quality(self.now)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 8)
+        self.confirm()
+        self.run_stats(7, mbps=2.5)
+        self.v.rtt_ms = 490
+        self.v._high_rtt_streak = 3
+        self.v._check_relay_quality(self.now)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 2)
+
+    def test_severe_delay_still_triggers_full_immediate_cut(self):
+        self.start()
+        self.run_stats(8, mbps=2.5)
+        self.v.rtt_ms = 1150
+        self.v._high_rtt_streak = 3
+        self.v._check_relay_quality(self.now)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 2)
+
+    def test_recovery_uses_actual_source_fps_and_average_active_load(self):
+        self.v.server_fps = 30
+        self.start()
+        self.run_stats(24, fps=30, mbps=6.5)
+        self.assertEqual(len(self.requests), 1)
+        for _ in range(5):
+            self.run_stats(4, fps=30, mbps=9.4)
+            self.run_stats(1, fps=30, mbps=7.2)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 12)
+        self.assertNotIn("fps", self.requests[-1])
+
+    def test_named_relay_handoff_allows_a_fresh_probe_after_a_stable_window(self):
+        self.start()
+        reader = self.v._read_route = Mock(spec=viewer.RouteReader)
+        self.v._relay_ceiling = 10
+        for label in ("A", "", "A"):
+            reader.snapshot.return_value = ("relay", label)
+            self.v._poll_route(self.now)
+            self.run_stats(25)
+            self.assertEqual(len(self.requests), 1)
+        reader.snapshot.return_value = ("relay", "B")
+        self.v._poll_route(self.now)
+        self.run_stats(10)
+        self.assertEqual(len(self.requests), 1)
+        self.run_stats(10)
+        self.assertEqual(self.requests[-1]["bitrate_mbps"], 12)
+
     def test_bad_or_stale_measurements_never_raise_even_after_single_good_burst(self):
         self.start()
         for reason, kwargs in (
@@ -206,6 +255,27 @@ class RelayQualityTests(unittest.TestCase):
                 self.route("direct")
                 self.confirm()
 
+    def test_failed_joint_probe_restores_frame_budget_and_format(self):
+        self.v.video_config.update(bitrate_mbps=12, fps=60, chroma="444")
+        self.v._hot_bitrate = True
+        self.start()
+        self.v._send_relay_cap(fps=30)
+        self.confirm()
+        self.run_stats(18)
+        self.confirm()
+        self.assertEqual((self.v.video_config["bitrate_mbps"], self.v.video_config["fps"]), (12, 60))
+        self.v._reassembler.incomplete_drops += 3
+        self.run_stats(1)
+        self.confirm()
+        self.assertEqual((self.v.video_config["bitrate_mbps"], self.v.video_config["fps"]), (10, 30))
+        self.assertEqual((self.v.video_config["chroma"], self.v.video_config["gop_seconds"]), ("420", 1))
+        count = len(self.requests)
+        self.run_stats(80)
+        self.assertEqual(len(self.requests), count)
+        self.route("direct")
+        self.confirm()
+        self.assertEqual((self.v.video_config["fps"], self.v.video_config["chroma"]), (60, "444"))
+
     def test_first_frame_rescue_recovers_original_fps_and_chroma(self):
         self.v.video_config.update(bitrate_mbps=9, codec="hevc", chroma="444", fps=90)
         self.route("relay")
@@ -220,6 +290,8 @@ class RelayQualityTests(unittest.TestCase):
             self.run_stats(42)
             self.confirm()
             self.assertEqual(self.v.video_config["bitrate_mbps"], expected)
+            if expected < 9:
+                self.assertEqual(self.v.video_config["fps"], 30)
         self.assertEqual(self.v.video_config["fps"], 90)
         self.assertEqual(self.v.video_config["chroma"], "444")
         self.assertEqual(self.v.video_config["codec"], "hevc")

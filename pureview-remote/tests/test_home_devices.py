@@ -144,6 +144,25 @@ class HomeDeviceTests(unittest.TestCase):
             g.var_target_id.set("")
         g._on_connect_click.assert_not_called()
 
+    def test_editing_target_cancels_sidebar_account_progress_even_if_worker_already_finished(self):
+        from account_access import Connection
+        g = self.gui
+        self.snapshot({FIRST: "书房", SECOND: "客厅"}, "account_graph")
+        result = Connection(FIRST, 9555, "a" * 64, "b" * 24)
+        with patch("account_host.connect", return_value=result), patch.object(g, "_start_tunnel") as tunnel:
+            self.action().invoke()
+            self.assertIn("核对设备", g.lbl_client_status["text"])
+            self.assertIn("取消", g.btn_connect._text)
+            target = self.center.connecting[0]
+            event = self.center.connecting[1]
+            g.var_target_id.set(SECOND if target == FIRST else FIRST)
+            g.root.update()
+            self.assertTrue(event.is_set())
+            self.assertIsNone(self.center.connecting)
+            self.assertIn("已取消", g.lbl_client_status["text"])
+            self.assertEqual(g.btn_connect._text, "连接电脑")
+            tunnel.assert_not_called()
+
     def test_status_updates_only_change_labels_and_preserve_selection_and_entry(self):
         g = self.gui
         self.snapshot({FIRST: "卧室", SECOND: "书房"}, mode="account_graph")

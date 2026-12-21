@@ -1,14 +1,22 @@
-# PureView Remote · Windows v2.5.3
+# PureView Remote · Windows v2.5.4
 
-[下载 Windows x64 EXE · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk) · [Windows v2.5.3 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.3)
+[下载 Windows x64 EXE · v2.5.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.4/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk) · [Windows v2.5.4 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.5.4)
 
 **三种方式可以同时使用。** 右侧的「授权码」「连接密码」「同账号」可随时改选。单击微软同步设备旁的「连接密码」或「授权码」会预填设备码，等待你输入对应凭据，同账号验证失败时不会自动提交其他凭据。开启连接密码后请使用电脑当前显示的授权码，首次授权仍按电脑端提示确认。
 
-**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** 两端都更新到 v2.5.3，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
+**从 v2.3 系列或更早版本升级后，已在应用内登录微软个人账号并运行被控服务的电脑会自动接受同账号连接。** Windows 更新到 v2.5.4，安卓可继续使用 v2.5.3，在应用内登录同一微软个人账号并使用应用专属目录。控制端在「同步设备」选「同账号」，手机点首页设备卡片。请只在可信设备上登录。暂停被控服务或在「我的设备」点「退出账号」即可停止这类访问。[使用和撤销](ONEDRIVE.md#同账号连接)
 
 Windows 双端远程桌面工具。桌面版使用 SDL2、PyAV 和 UDP，浏览器端使用 WebCodecs 或 MSE。仅在自己拥有或获准控制的设备上使用。
 
 v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账号使用应用专属目录。已有设置继续沿用原方式。使用[安卓设备码连接](#从安卓手机连接)、扫码和连接密码均无需登录微软账号。保留加密 UDP 视频、手动 HDR 转换与[原生 NVENC 动态调码率](#确认动态调码率是否可用)。如果每次打开程序都遇到系统提示，请先查看[启动权限与系统提示](#启动权限与系统提示)。
+
+## v2.5.4 远控稳定性
+
+请从系统托盘完全退出两台电脑上的旧程序，再替换 EXE。安卓无需更新。
+
+- 远控窗口按 **F8**，拖动滑块后点「应用设置」才发送修改。在被控端确认前再次打开，短时间内会显示上次提交的码率。排队中的连续码率请求保留最后一次，其他设置照常处理。
+- 中继自动调节会参考近期流量和被控端实际发送帧率。画面仍在更新时，短时延迟升高先小幅降档。严重拥堵和停帧时仍优先恢复响应。切到另一个已确认的中继后，重新评估该节点的可用码率。手动指定码率后，本次会话以手动值为准。
+- 同账号连接会显示当前步骤和耗时。可随时取消。若正在写入 OneDrive，再次连接时会等上次请求结束，防止旧响应覆盖新连接。
 
 ## 手机连接改进
 

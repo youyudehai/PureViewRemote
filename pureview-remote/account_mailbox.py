@@ -90,10 +90,16 @@ class Mailbox:
             # Transport exceptions can contain signed URLs.
             raise UserSyncError(_NETWORK, retryable=True) from None
 
-    def verify_root(self) -> None:
-        url = graph._DRIVE + "/special/approot?$select=id,folder,file,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
+    @property
+    def reply_ready(self) -> bool:
+        return self._pending is not None
+
+    def verify_root(self, root=None) -> None:
+        """Verify this exchange's own live AppFolder, or fetch it for standalone callers."""
         with self._connection() as (session, token):
-            root = graph._json(graph._fetch(session, token, url))
+            if root is None:
+                url = graph._DRIVE + "/special/approot?$select=id,folder,file,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
+                root = graph._json(graph._fetch(session, token, url))
             if (graph._id(root) != self._folder or not isinstance(root.get("folder"), dict)
                     or root.get("file") is not None):
                 raise UserSyncError(_ROOT)

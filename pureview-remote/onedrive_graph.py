@@ -7,6 +7,7 @@ owns the retry budget and must repeat the complete read/merge/write on conflicts
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import json
@@ -232,6 +233,12 @@ class GraphStore:
         self._folder = None
         self._cache: dict[str, tuple[_File, bytes]] = {}
 
+    def copy_account_cache(self, source):
+        """Seed a new worker with immutable device files, never login credentials."""
+        if (self._namespace is _ACCOUNT and isinstance(source, GraphStore)
+                and source._namespace is _ACCOUNT and source._folder):
+            self._folder, self._cache = source._folder, source._cache.copy()
+
     def put_mobile(self, record):
         from mobile_pairing import MobileRecord
 
@@ -258,21 +265,27 @@ class GraphStore:
             raise UserSyncError(_LOGIN)
         return token
 
-    def read_all(self) -> dict[str, bytes]:
+    def read_all(self, *, pool=None, on_root: Callable[[dict], None] | None = None) -> dict[str, bytes]:
         # Resolve the app's folder first, including initial creation by Graph.
         previous, self._folder = self._folder, None
         token = self._token()
-        with requests.Session() as session:
+        connection = nullcontext(pool) if pool is not None else requests.Session()
+        with connection as session:
             session.trust_env = False  # Prevent implicit .netrc credentials on CDN requests.
-            root = _json(_fetch(session, token, _DRIVE + "/special/approot?$select=id,folder"))
-            if not isinstance(root.get("folder"), dict) or root.get("remoteItem") is not None:
+            fields = "id,folder"
+            if on_root is not None:
+                fields += ",file,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
+            root = _json(_fetch(session, token, _DRIVE + "/special/approot?$select=" + fields))
+            if (not isinstance(root.get("folder"), dict) or root.get("remoteItem") is not None
+                    or root.get("file") is not None or root.get("deleted") is not None):
                 raise UserSyncError(_INVALID)
             folder = _id(root)
             files = _inventory(session, token, folder, self._namespace)
             records = {}
             for name, meta in files.items():
                 cached = self._cache.get(name) if previous == folder else None
-                if (cached and cached[0].item_id == meta.item_id and cached[0].size == meta.size
+                if (cached and (on_root is None or cached[0].tag == meta.tag)
+                        and cached[0].item_id == meta.item_id and cached[0].size == meta.size
                         and cached[0].content_tag == meta.content_tag):
                     data = cached[1]
                 else:
@@ -281,6 +294,10 @@ class GraphStore:
                         raise UserSyncError(_CHANGED, retryable=True)
                 records[name] = meta, data
         self._folder, self._cache = folder, records
+        if on_root is not None:
+            # Only expose the live, expanded AppFolder after the entire scan
+            # succeeded. Never save it for a subsequent authorization attempt.
+            on_root(root)
         return {name: data for name, (_, data) in records.items()}
 
     def put(self, name: str, data: bytes) -> None:

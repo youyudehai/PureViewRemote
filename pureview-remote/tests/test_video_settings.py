@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from config import AppConfig, VideoConfig
 from easytier_mgr import EasyTierStatus
 from mp4_parser import MediaSample, StreamInitInfo
 from network_info import NetworkInfo
-from udp_proto import S_AUTH_OK, S_VIDEO_CONFIG
+from udp_proto import C_CTRL, MAGIC, S_AUTH_OK, S_CTRL_ACK, S_VIDEO_CONFIG
 from udp_server import UdpClient
 
 # The input driver binds Windows DLLs at import time. No session needs real input.
@@ -61,6 +62,73 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def send_udp(self, **updates):
         data = json.dumps({"type": "set_video", **updates}).encode()
         await self.udp._handle_ctrl_json(self.client, data)
+
+    async def test_rate_burst_finishes_in_flight_edit_then_applies_only_last_queued_rate(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def driver(vc):
+            started.set()
+            await release.wait()
+            self.video.config = vc
+
+        self.video.restart.side_effect = driver
+        async with asyncio.timeout(3):
+            first = asyncio.create_task(self.send_udp(bitrate_mbps=10))
+            await started.wait()
+            burst = [asyncio.create_task(self.send_udp(bitrate_mbps=i)) for i in range(11, 25)]
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(first, *burst)
+        self.assertEqual([call.args[0].bitrate_mbps for call in self.video.restart.await_args_list],
+                         [10, 24])
+        self.assertEqual(AppConfig.load(self.path).video.bitrate_mbps, 24)
+
+    async def test_queued_rates_do_not_cross_profiles_fields_clients_or_local_edits(self):
+        other = UdpClient(("127.0.0.1", 2), "second")
+        self.udp.clients[other.addr] = other
+        async with self.host._pipeline_lock:
+            edits = [asyncio.create_task(edit) for edit in (
+                self.send_udp(bitrate_mbps=10), self.send_udp(bitrate_mbps=11),
+                self.send_udp(bitrate_mbps=12, persist=False),
+                self.send_udp(bitrate_mbps=13, fps=45),
+                self.send_udp(bitrate_mbps=14),
+                self.udp._handle_ctrl_json(other, b'{"type":"set_video","bitrate_mbps":15}'),
+                self.send_udp(bitrate_mbps=16),
+                self.host.apply_video_settings({"fps": 30}),
+                self.send_udp(bitrate_mbps=17), self.send_udp(bitrate_mbps=18),
+            )]
+            await asyncio.sleep(0)
+        await asyncio.gather(*edits)
+        self.assertEqual([(call.args[0].bitrate_mbps, call.args[0].fps)
+                          for call in self.video.restart.await_args_list],
+                         [(11, 60), (12, 60), (13, 45), (14, 45), (15, 45),
+                          (16, 45), (16, 30), (18, 30)])
+
+    async def test_disconnected_client_waiting_for_lock_cannot_reconfigure_new_session(self):
+        async with self.host._pipeline_lock:
+            edit = asyncio.create_task(self.send_udp(bitrate_mbps=21))
+            await asyncio.sleep(0)
+            self.udp.clients[self.client.addr] = UdpClient(self.client.addr, "replacement")
+        await edit
+        self.video.restart.assert_not_awaited()
+        self.assertEqual(AppConfig.load(self.path).video.bitrate_mbps, 30)
+
+    async def test_late_udp_rate_retransmit_is_acked_but_cannot_undo_newer_rate(self):
+        def deliver(seq, **patch):
+            body = json.dumps({"type": "set_video", **patch}).encode()
+            self.udp.on_datagram(MAGIC + struct.pack(">BI", C_CTRL, seq) + body, self.client.addr)
+
+        with patch.object(self.udp, "_send") as send:
+            deliver(3, bitrate_mbps=25)
+            deliver(1, bitrate_mbps=15)
+            deliver(2, bitrate_mbps=18, fps=30)
+            await asyncio.sleep(0)
+            async with self.host._pipeline_lock:
+                pass
+            self.assertEqual([call.args[1] for call in send.call_args_list
+                              if call.args[1][2] == S_CTRL_ACK],
+                             [MAGIC + struct.pack(">BI", S_CTRL_ACK, i) for i in (3, 1, 2)])
+        self.assertEqual((self.video.config.bitrate_mbps, self.video.config.fps), (25, 30))
 
     def only_phone(self, mobile=None):
         self.udp.clients.clear()

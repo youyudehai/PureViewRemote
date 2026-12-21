@@ -387,6 +387,61 @@ class RelayAndSettingsTests(unittest.TestCase):
         self.assertEqual(create.call_count, 4)
         self.assertEqual(sdl2.SDL_GetYUVConversionMode(), standard)
 
+    def test_new_manual_rate_replaces_only_the_pending_rate_retry(self):
+        v = self.v
+        del v.send_ctrl_reliable  # use the production retry queue with a mocked socket
+        hdr = v.send_ctrl_reliable({"type": "set_video", "hdr_mode": "sdr", "persist": False})
+        v._apply_video_choice({"type": "set_video", "bitrate_mbps": 25, "fps": 60},
+                              v.video_config, preset=True)
+        preset = v._req_seq
+        for rate in (13, 8, 14, 6, 18):
+            v._apply_video_choice({"type": "set_video", "bitrate_mbps": rate}, {"bitrate_mbps": 25})
+            self.assertEqual(set(v._pending_ctrl), {hdr, preset, v._req_seq})
+            self.assertEqual(v._requested_rate, rate)
+
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
+    def test_live_f8_uses_one_interpreter_and_reopens_with_pending_rate(self):
+        v, tk = self.v, viewer.tk
+        self.addCleanup(v._close_settings)
+        v.video_config.update(bitrate_mbps=10)
+        expected = 10
+        with patch("appearance.read_theme", return_value="dark"):
+            for i in range(12):
+                v._open_settings_popup()
+                if i == 0:
+                    root = v._tk_root
+                self.assertIs(v._tk_root, root)
+                win = v._settings_win
+                self.assertIs(win.master, root)
+                v._open_settings_popup()
+                self.assertIs(v._settings_win, win)
+                controls = [win]
+                for w in controls:
+                    controls.extend(w.winfo_children())
+                slider = next(w for w in controls if isinstance(w, tk.Scale))
+                self.assertEqual(slider.get(), expected)
+                before = v.send_ctrl_reliable.call_count
+                for value in range(5, 25):
+                    slider.set(value)
+                v._pump_settings()
+                self.assertEqual(v.send_ctrl_reliable.call_count, before)
+                if i % 3 == 2:
+                    win.destroy()
+                else:
+                    expected = 12 if expected == 10 else 10
+                    slider.set(expected)
+                    button = next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置")
+                    button.invoke()
+                    self.assertEqual(v.send_ctrl_reliable.call_args.args[0],
+                                     {"type": "set_video", "bitrate_mbps": expected})
+                self.assertFalse(v._settings_open)
+                self.assertIsNone(v._settings_win)
+                self.assertFalse(root.tk.call("after", "info"))
+            v._open_settings_popup()
+            v._close_settings()
+            self.assertIsNone(v._tk_root)
+            self.assertFalse(v._settings_open)
+
     @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
     def test_apply_and_reopen_tk_dialog(self):
         tk = viewer.tk

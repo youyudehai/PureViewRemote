@@ -41,6 +41,26 @@ class _Handoff:
     accepted: asyncio.Future
 
 
+def _compatible_rate_stream(old: StreamInitInfo, new: StreamInitInfo) -> bool:
+    if bool(old.init_segment) != bool(new.init_segment) or old.mime_type != new.mime_type:
+        return False
+    if old.codec == new.codec:
+        return True
+    # A bitrate change can raise the AVC/HEVC level without changing the
+    # profile. Native FLV parsing validates fresh parameter sets and the
+    # receiver gets them with a new generation and keyframe. Keep the browser
+    # container's stricter codec check.
+    if old.mime_type != "video/x-flv" or old.init_segment:
+        return False
+    for tag, level_index in (("avc1.", 3), ("hvc1.", 12)):
+        if old.codec.startswith(tag) and new.codec.startswith(tag):
+            # avcC and hvcC carry the profile, tier and compatibility flags
+            # before level_idc. Those fields must remain identical.
+            return (min(len(old.description), len(new.description)) > level_index
+                    and old.description[:level_index] == new.description[:level_index])
+    return False
+
+
 async def _read_mp4_samples(reader: asyncio.StreamReader) -> AsyncIterator[tuple[StreamInitInfo, MediaSample]]:
     ftyp_raw = None
     info = None
@@ -385,15 +405,16 @@ class VideoEncoderPipeline:
         stderr readers between processes. The stream owner commits at a frame
         boundary, after independently verifying the new init and key frame.
         """
-        if self._retiring and not self._retiring.done():
-            # Back-to-back edits may arrive while the previous OS pipe drains.
-            # Keep streaming, and never start a third encoder in parallel.
-            await asyncio.wait({self._retiring}, timeout=0.4)
+        if self._retiring is not None:
+            # Retirement has its own bounded shutdown. A cold restart would
+            # wait for the very same worker, but stop the current live stream
+            # first. Keep it serving frames while the old GPU session drains.
+            await asyncio.shield(self._retiring)
+            self._retiring = None
         old, monitor = self._proc, self.active_monitor
         if (not old or old.returncode is not None or monitor is None or not self.init_info
                 or self.active_backend not in ("ddagrab", "gdigrab", "testsrc")
                 or not self._active_codec or self._handoff is not None
-                or (self._retiring and not self._retiring.done())
                 or time.monotonic() < self._warm_retry_after):
             return False
 
@@ -412,8 +433,8 @@ class VideoEncoderPipeline:
                 first = await anext(source)
                 info, sample = first
                 if (not sample.is_keyframe or not sample.sample_data or (info.width, info.height) != dims
-                        or self._proc is not old or self.init_info is None or info.codec != self.init_info.codec
-                        or bool(info.init_segment) != bool(self.init_info.init_segment)):
+                        or self._proc is not old or self.init_info is None
+                        or not _compatible_rate_stream(self.init_info, info)):
                     raise ValueError("Replacement stream did not start on a compatible keyframe")
                 ticket = _Handoff(old, candidate, cfg, first, source, asyncio.get_running_loop().create_future())
                 self._handoff = ticket
@@ -431,18 +452,7 @@ class VideoEncoderPipeline:
             if candidate is not None and self._proc is not candidate:
                 await self._terminate(candidate)
 
-    @staticmethod
-    async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=1.5)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-            except ProcessLookupError:
-                pass
+    _terminate = staticmethod(native_encode.terminate_worker)
 
     async def _kill_proc(self) -> None:
         encoder, capture = self._proc, self._capture_proc
@@ -613,8 +623,9 @@ class VideoEncoderPipeline:
                     capture_ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
                     await self.on_frame(sample, capture_ts_ms)
 
-                rc = await proc.wait()
+                # An EOF on the media pipe does not guarantee process exit.
                 await self._kill_proc()
+                rc = proc.returncode
 
                 if self._stop_event.is_set():
                     break

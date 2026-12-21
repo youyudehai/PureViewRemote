@@ -1643,10 +1643,12 @@ class PureViewGUI:
     def _account_status(self, text):
         self.lbl_client_status.configure(text=text, fg=themed(self.root, WARN))
 
+    def _account_progress(self, text):
+        self.lbl_client_status.configure(text=text, fg=themed(self.root, ACCENT))
+
     def _prepare_account(self, did):
         self._pending_history = None
         self._select_device_method(did, "account")
-        self._account_status("正在验证同一微软账号，等待被控电脑响应…")
         self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
 
     def _on_connect_click(self) -> None:

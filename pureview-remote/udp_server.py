@@ -77,6 +77,7 @@ class UdpClient:
     grant: AuthGrant | None = field(default=None, repr=False)
     auth_retry_until: float = 0.0
     path: session_path.SessionPath | None = field(default=None, repr=False)
+    last_rate_id: int = 0
 
 
 class _UdpPacer:
@@ -633,7 +634,7 @@ class PureViewUdpServer:
             client.seen_req_ids.add(req_id)
             if len(client.seen_req_ids) > 128:
                 client.seen_req_ids = set(list(client.seen_req_ids)[-64:])
-            asyncio.create_task(self._handle_ctrl_json(client, body[4:]))
+            asyncio.create_task(self._handle_ctrl_json(client, body[4:], req_id))
 
     def _revoke_account(self, client: UdpClient) -> None:
         self._drop_client(client.addr)
@@ -780,7 +781,7 @@ class PureViewUdpServer:
             if cur is not None:
                 self._send(addr, MAGIC + bytes([S_CURSOR_SHAPE]) + cur.body)
 
-    async def _handle_ctrl_json(self, client: UdpClient, raw: bytes) -> None:
+    async def _handle_ctrl_json(self, client: UdpClient, raw: bytes, req_id: int | None = None) -> None:
         try:
             msg = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -794,11 +795,18 @@ class PureViewUdpServer:
             # all viewers. Never pause the stream or restart FFmpeg for this.
             self.parent.video.request_idr()
         elif mtype == "set_video":
-            # Native viewers handle congestion separately from browser ABR.
-            if "hdr_mode" not in msg and msg.get("persist") is not False:
-                msg["auto_bitrate"] = False
+            # Reliable controls are numbered in send order, but a retry may
+            # arrive after the user has already selected another rate.
+            if req_id is not None and type(msg.get("bitrate_mbps")) is int:
+                if req_id < client.last_rate_id:
+                    msg.pop("bitrate_mbps")
+                    if msg.keys() <= {"type", "persist"}:
+                        return
+                else:
+                    client.last_rate_id = req_id
             try:
-                await self.parent.apply_video_settings(msg, persist=bool(msg.get("persist", True)))
+                await self.parent.apply_video_settings(
+                    msg, persist=bool(msg.get("persist", True)), udp_client=client)
             except (TypeError, ValueError, OverflowError, OSError):
                 log.exception("Unable to apply native video settings")
                 self._send_json(client.addr, S_CTRL_JSON, {

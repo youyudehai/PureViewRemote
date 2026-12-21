@@ -195,6 +195,20 @@ class NativeEncodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await session.set_bitrate(11))
         self.assertFalse(session.alive)
 
+    async def test_shutdown_is_bounded_even_when_driver_ignores_both_signals(self):
+        worker = process()
+        worker.terminate.side_effect = None
+
+        async def stuck():
+            await asyncio.Future()
+
+        worker.wait.side_effect = stuck
+        with patch.object(nv, "_EXIT_TIMEOUT", .03), self.assertLogs(nv.log, "WARNING"):
+            await asyncio.wait_for(nv.terminate_worker(worker), .7)
+        worker.terminate.assert_called_once()
+        worker.kill.assert_called_once()
+        self.assertEqual(worker.wait.await_count, 2)
+
     async def test_rate_edit_keeps_native_session_failed_edit_falls_back(self):
         proc = process()
         proc.stdout.feed_data(envelope(HEVC))

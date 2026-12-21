@@ -504,6 +504,24 @@ jobs:
           [安卓界面与操作](https://github.com/youyudehai/PureViewRemote/blob/v2.5.3/android/README.md) · [同账号连接和隐私](https://github.com/youyudehai/PureViewRemote/blob/v2.5.3/pureview-remote/ONEDRIVE.md)
           NOTES
           fi
+          if [[ "$TAG" == "v2.5.4" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### Windows 远控稳定性
+
+          - 修复反复开关 F8 调整码率后，远控窗口可能无响应或退出的问题。被控端合并仍在排队的连续码率修改，忽略过时的码率重传。减少 FFmpeg 重启，限制旧编码进程的退出等待时间。
+          - 中继画面持续更新时，首次延迟升高先小幅降档。恢复画质时结合实际发送帧率、近期流量和丢帧情况。遇到严重拥堵或停帧仍优先恢复响应。保留手动码率、直连和 HDR 设置。
+          - 同账号验证显示 5 个步骤和各阶段耗时。减少 OneDrive 重复请求，收到有效答复后立即处理。取消后重试时忽略旧请求的迟到响应。仍会在线核对账号、设备和文件版本。
+
+          ### 更新方法
+
+          控制端和被控端都请从 Windows 系统托盘完全退出旧程序，再替换 EXE。Windows EXE 未签名，请核对上方 SHA-256。安卓无需更新，可继续使用 [安卓 v2.5.3 APK](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk)。
+
+          被控服务运行期间，同一微软个人账号下的设备可直接发起连接。请只在可信设备上登录，勿共享应用目录。暂停被控服务或退出账号可停止同账号访问。[连接进度与隐私](https://github.com/youyudehai/PureViewRemote/blob/v2.5.4/pureview-remote/ONEDRIVE.md)
+
+          测试使用合成视频和模拟网络。实际等待时间、可用码率和画面流畅度受 OneDrive、中继负载和显卡驱动影响。
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

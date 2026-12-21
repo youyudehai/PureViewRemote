@@ -32,15 +32,16 @@ class AccessTests(unittest.TestCase):
         self.box.read.return_value = (OPEN, '"1"')
         self.box.write.return_value = '"2"'
 
-    def exchange(self, *, start=OPEN, alter=lambda x: x, did=DID):
+    def exchange(self, *, start=OPEN, alter=lambda x: x, did=DID, ready=False, progress=None):
         """Single CAS mailbox. The host sees the request after one unmodified poll."""
         self.box.write.side_effect = ['"2"', '"3"']
+        self.box.reply_ready = ready
 
         def read(previous=""):
             if not previous:
                 return start, '"1"'
             self.assertEqual(previous, '"2"')
-            if self.box.read.call_count == 2:
+            if self.box.read.call_count == 2 and not ready:
                 return None
             ask, first = self.box.write.call_args.args
             self.assertEqual(first, '"1"')
@@ -52,7 +53,28 @@ class AccessTests(unittest.TestCase):
             return alter(reply), '"3"'
 
         self.box.read.side_effect = read
-        return access.request(self.box, did, self.cancel)
+        return access.request(self.box, did, self.cancel, progress)
+
+    def test_progress_and_adaptive_wait_do_not_change_the_proof(self):
+        stages = []
+        self.assertEqual(self.exchange(progress=stages.append).did, DID)
+        self.assertEqual(stages, ["verify", "send", "wait", "confirm"])
+        self.assertEqual([call.args[0] for call in self.cancel.wait.call_args_list], [.5, 1])
+
+    def test_verified_response_during_submission_needs_no_extra_wait(self):
+        self.assertEqual(self.exchange(ready=True).did, DID)
+        self.cancel.wait.assert_not_called()
+        self.grants.issue.assert_called_once()
+
+    def test_cancel_from_progress_does_not_submit_or_consume(self):
+        def stop(stage):
+            if stage == "send":
+                self.cancel.is_set.return_value = True
+
+        with self.assertRaisesRegex(UserSyncError, "取消"):
+            self.exchange(progress=stop)
+        self.box.write.assert_not_called()
+        self.grants.issue.assert_not_called()
 
     def test_one_time_grant_and_pairing_are_never_exposed_to_the_directory(self):
         first = self.exchange()

@@ -4,6 +4,8 @@ import secrets
 import threading
 import time
 
+import requests
+
 from cloud_errors import UserSyncError
 
 
@@ -71,6 +73,21 @@ class _Changed(UserSyncError):
     """The local login or its device membership is no longer valid."""
 
 
+class _AccountPool(requests.Session):
+    """Keep TLS connections local to one worker and check cancellation on every hop."""
+
+    def __init__(self, checkpoint):
+        super().__init__()
+        self.trust_env = False
+        self.checkpoint = checkpoint
+
+    def request(self, method, url, **kwargs):
+        self.checkpoint(method)
+        # Do not carry Graph/CDN cookies between requests or accounts.
+        self.cookies.clear()
+        return super().request(method, url, **kwargs)
+
+
 class LiveAccount:
     """Independent MSAL session per worker. A cached address book never grants access."""
 
@@ -84,6 +101,12 @@ class LiveAccount:
                 or target not in self.service.state.items):
             raise _Changed("请先使用同一微软账号登录并刷新设备列表。")
         self.store, self.login = self.service._open(self.service._data)
+        source, login = service._store, service._login
+        if (login is not None and login.home_id == self.login.home_id
+                and self.service.graph_login == service.graph_login):
+            # The fresh directory inventory must match every version before
+            # bytes from the same account's UI refresh can be used.
+            self.store.copy_account_cache(source)
         self.folder = ""
 
     def current(self):
@@ -95,31 +118,52 @@ class LiveAccount:
             raise _Changed("微软账号或设备已变化，请刷新设备列表。")
         return local
 
-    def check(self):
+    def check(self, pool=None):
         from cloud_directory import account_merge, devices
         self.current()
-        files = self.store.read_all()
+        root = {}
+        files = self.store.read_all(pool=pool, on_root=root.update)
         data = self.current()
         if (not set(data["sources"]).issubset(files) or self.login.home_id != data["identity"]
                 or self.target not in devices(account_merge(files)) or not self.store._folder
                 or self.folder and self.store._folder != self.folder):
             raise _Changed("无法核实本机与目标设备的账号目录，请刷新列表。")
         self.folder = self.store._folder
+        return root or None
 
     def mailbox(self):
         from account_mailbox import Mailbox
         return Mailbox(self.login.token, self.target, self.folder)
 
 
-def connect(service, did, cancel):
+def connect(service, did, cancel, progress=None):
     from account_access import request
     if did == service.did:
         raise UserSyncError("不能连接本机。")
+    if cancel.is_set():
+        raise UserSyncError("已取消同账号连接。")
+    if progress is not None:
+        progress("directory")
     account = LiveAccount(service, did)
-    account.check()
-    result = request(account.mailbox(), did, cancel)
-    account.current()
-    return result
+
+    def checkpoint(method=None):
+        if cancel.is_set():
+            raise UserSyncError("已取消同账号连接。")
+        if service.graph_login != account.service.graph_login or did not in service.state.items:
+            raise _Changed("微软账号或设备已变化，请刷新设备列表。")
+        if method == "PUT":
+            account.current()
+
+    with _AccountPool(checkpoint) as pool:
+        checkpoint()
+        root = account.check(pool)
+        checkpoint()
+        box = account.mailbox()
+        box.pool = pool
+        result = request(box, did, cancel, progress, root=root)
+        account.current()
+        checkpoint()
+        return result
 
 
 @dataclass(repr=False)
@@ -174,9 +218,7 @@ class Monitor:
                              name="Account-Access", daemon=True).start()
 
     def _worker(self, service, run):
-        import requests
-        with requests.Session() as pool:
-            pool.trust_env = False
+        with _AccountPool(lambda _: self._ensure_current(service, run)) as pool:
             self._poll(service, run, pool)
 
     def _ensure_current(self, service, run):
@@ -199,14 +241,17 @@ class Monitor:
 
         self._check_host(run)
         session = LiveAccount(service, service.did)
-        session.check()
+        root = session.check(pool)
         if run.folder and session.folder != run.folder:
             raise _Changed("OneDrive 应用目录已变化，请刷新设备列表。")
         box = session.mailbox()
         box.pool = pool
         if run.file_id:
             box.file_id = run.file_id
-        box.verify_root()
+        if root is None:
+            box.verify_root()
+        else:
+            box.verify_root(root)
         self._ensure_current(service, run)
         if not run.file_id:
             # Never process a request left by a previous server. A new epoch
@@ -238,10 +283,11 @@ class Monitor:
                 item = box.read(run.tag)
                 if item:
                     def check():
-                        session.check()
+                        session.current()
                         self._check_host(run)
                         self._ensure_current(service, run)
-                    run.tag = respond(box, item, run.epoch, self.app.config, self.grants, check)
+                    run.tag = respond(box, item, run.epoch, self.app.config, self.grants, check,
+                                      directory=lambda: session.check(pool))
                 self._ensure_current(service, run)
                 run.ready, run.warning = True, ""
                 # Reuse the conditional GET and pool. Limit idle checks to

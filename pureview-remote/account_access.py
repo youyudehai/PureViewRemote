@@ -94,7 +94,7 @@ def _open(text, epoch, client, private, did):
         raise UserSyncError(_INVALID) from None
 
 
-def request(box, did: str, cancel: Event) -> Connection | None:
+def request(box, did: str, cancel: Event, progress=None, *, root=None) -> Connection | None:
     """Only a missing marker permits the caller's ordinary manual login flow."""
     deadline = time.monotonic() + 45
 
@@ -106,10 +106,19 @@ def request(box, did: str, cancel: Event) -> Connection | None:
             raise UserSyncError(_TIMEOUT)
         return left
 
+    def stage(name):
+        remaining()
+        if progress is not None:
+            progress(name)
+            remaining()
+
     if not isinstance(did, str) or not re.fullmatch("(?!PV)[A-Z0-9]{4,32}", did):
         raise UserSyncError(_INVALID)
-    remaining()
-    box.verify_root()
+    stage("verify")
+    if root is None:
+        box.verify_root()
+    else:
+        box.verify_root(root)
     remaining()
     item = box.read()
     remaining()
@@ -122,25 +131,32 @@ def request(box, did: str, cancel: Event) -> Connection | None:
     private = X25519PrivateKey.generate()
     client = private.public_key().public_bytes_raw().hex()
     ask = f"ask|{epoch}|{client}"
-    remaining()
+    stage("send")
     submitted = box.write(ask, etag)
     if not submitted or submitted == etag:
         raise UserSyncError(_CHANGED)
+    stage("wait")
+    # A sparse PUT receipt may have already delivered the host's verified
+    # reply. Otherwise use short initial checks, backing off to the old rate.
+    delay = 0 if getattr(box, "reply_ready", False) is True else 0.5
     while True:
-        cancel.wait(min(2.0, remaining()))
+        if delay:
+            cancel.wait(min(delay, remaining()))
         remaining()
         reply = box.read(submitted)
         remaining()
         if reply is None or reply[0] == ask:
+            delay = min(2.0, delay + 0.5)
             continue
         if not reply[1] or reply[1] == submitted:
             raise UserSyncError(_CHANGED)
+        stage("confirm")
         result = _open(reply[0], epoch, client, private, did)
         remaining()
         return result
 
 
-def respond(box, item, epoch, config, grants, check):
+def respond(box, item, epoch, config, grants, check, *, directory=None):
     """Handle a newly observed request only while this enrollment remains active."""
     text, etag = item
     parts = parse(text)
@@ -148,7 +164,11 @@ def respond(box, item, epoch, config, grants, check):
         raise UserSyncError(_CHANGED)
     if parts[0] != "ask":
         return etag
-    box.verify_root()
+    root = directory() if directory is not None else None
+    if root is None:
+        box.verify_root()
+    else:
+        box.verify_root(root)
     if check() is False:
         raise UserSyncError(_CHANGED)
     pairing = MobileRecord.from_host(config, running=True)

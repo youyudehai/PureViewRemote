@@ -35,7 +35,7 @@ from network_info import NetworkInfo, get_network_info, qr_to_svg
 from tls_cert import create_ssl_context, ensure_tls_cert, get_cert_spki_pin
 from mobile_video import MobileVideo
 from udp_proto import CODEC_H264, CODEC_HEVC
-from udp_server import PureViewUdpServer, _UdpPacer
+from udp_server import PureViewUdpServer, UdpClient, _UdpPacer
 
 log = logging.getLogger("pureview.server")
 
@@ -126,6 +126,13 @@ class ClientSession:
     grant: AuthGrant | None = field(default=None, repr=False)
 
 
+@dataclass
+class _QueuedRate:
+    client: UdpClient
+    persist: bool
+    superseded: bool = False
+
+
 class PureViewServer:
     """Hosts the Web UI (HTTPS) and low-latency binary stream (WSS) on a single port."""
 
@@ -156,6 +163,7 @@ class PureViewServer:
         self._failed_auth: dict[str, list[float]] = {}
         self._issued_challenges: dict[str, list[float]] = {}
         self._pipeline_lock = asyncio.Lock()
+        self._queued_rate: _QueuedRate | None = None
         self._easytier_lock = asyncio.Lock()
         self._abr_task: asyncio.Task | None = None
         self._abr_clean_ticks: int = 0
@@ -478,11 +486,32 @@ class PureViewServer:
 
     async def apply_video_settings(self, updates: dict, *, persist: bool = True,
                                    mobile_auto: ClientSession | None = None,
-                                   mobile_preset: ClientSession | None = None) -> VideoConfig:
+                                   mobile_preset: ClientSession | None = None,
+                                   udp_client: UdpClient | None = None) -> VideoConfig:
         """Serialize GUI, web, UDP and automatic updates to the shared encoder."""
+        # Only collapse adjacent, still queued native rate edits. Unlike a
+        # timer this introduces no delay, never interrupts a driver transaction
+        # and preserves ordering around other fields, profiles and viewers.
+        previous_rate, self._queued_rate = self._queued_rate, None
+        rate = None
+        if (udp_client is not None and type(updates.get("bitrate_mbps")) is int
+                and updates.keys() <= {"type", "bitrate_mbps", "persist"}):
+            rate = self._queued_rate = _QueuedRate(udp_client, persist)
+            if (previous_rate is not None and previous_rate.client is udp_client
+                    and previous_rate.persist == persist):
+                previous_rate.superseded = True
         async with self._pipeline_lock:
-            if self._stopping:
+            if self._queued_rate is rate:
+                self._queued_rate = None
+            if self._stopping or (rate is not None and rate.superseded):
                 return self.video.config
+            if udp_client is not None:
+                if (self.udp.clients.get(udp_client.addr) is not udp_client
+                        or udp_client.grant and self._account_revoked(udp_client.grant)):
+                    return self.video.config
+                # Native viewers handle congestion separately from browser ABR.
+                if "hdr_mode" not in updates and persist:
+                    updates = dict(updates, auto_bitrate=False)
             if mobile_auto is not None:
                 if (self.clients.get(mobile_auto.ws) is not mobile_auto or not mobile_auto.mobile
                         or not mobile_auto.mobile.ready or len(self.clients) + self.udp.client_count != 1

@@ -6,6 +6,7 @@ bytes from a client are passed directly to the process.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import struct
 import subprocess
@@ -21,6 +22,8 @@ _HEADER = struct.Struct("<4sIQI")
 _MAX_FRAME = 16 * 1024 * 1024
 _START_CODE = re.compile(rb"\x00\x00\x01")
 _RATE_TIMEOUT = 1.2
+_EXIT_TIMEOUT = 1.5
+log = logging.getLogger("pureview.encoder")
 
 
 def compatible(cfg: VideoConfig, enc_name: str, native_only: bool) -> bool:
@@ -75,6 +78,48 @@ async def samples(reader: asyncio.StreamReader, codec: str, width: int,
             raise ValueError("Missing Annex B start code or random access headers")
         previous = pts
         yield info, MediaSample(bool(flags), pts, data, b"", annex_b=True)
+
+
+async def _discard(stream: asyncio.StreamReader) -> None:
+    try:
+        while await stream.read(64 * 1024):
+            pass
+    except (OSError, RuntimeError):
+        # The regular stderr logger or frame reader may still own this pipe.
+        pass
+
+
+async def terminate_worker(proc: asyncio.subprocess.Process | None) -> None:
+    """Reap a replaced encoder without waiting forever on a paused video pipe."""
+    if proc is None:
+        return
+    # asyncio can defer wait() until all pipes have disconnected. A retired
+    # FFmpeg instance no longer has a frame consumer to resume a full pipe.
+    drains = [asyncio.create_task(_discard(stream)) for stream in (proc.stdout, proc.stderr)
+              if isinstance(stream, asyncio.StreamReader)]
+    try:
+        for stop in (proc.terminate, proc.kill):
+            if proc.returncode is None:
+                try:
+                    stop()
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    log.warning("Cannot signal video worker: %s", exc)
+            try:
+                async with asyncio.timeout(_EXIT_TIMEOUT):
+                    await proc.wait()
+                return
+            except (TimeoutError, OSError):
+                pass
+        log.warning("Video worker did not finish shutdown in time")
+    finally:
+        if drains:
+            # An already-exited process can still have unread buffered output.
+            _, pending = await asyncio.wait(drains, timeout=.05)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
 
 
 class NativeSession:
@@ -142,21 +187,9 @@ class NativeSession:
     async def close(self):
         self._reader.cancel()
         if self.proc.stdin:
-            self.proc.stdin.close()
-        if self.proc.returncode is None:
             try:
-                self.proc.terminate()
-            except ProcessLookupError:
+                self.proc.stdin.close()
+            except (OSError, RuntimeError):
                 pass
         await asyncio.gather(self._reader, return_exceptions=True)
-        # Consume unread output, otherwise a full asyncio pipe can hold wait().
-        try:
-            async with asyncio.timeout(1.5):
-                await self.proc.stdout.read()
-                await self.proc.wait()
-        except (TimeoutError, OSError):
-            if self.proc.returncode is None:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
+        await terminate_worker(self.proc)

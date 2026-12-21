@@ -56,7 +56,7 @@ class GraphFixture:
         self.box = Slot()
         self.mail = self.enterContext(patch("account_mailbox.Mailbox", return_value=self.box))
         self.records = {}
-        self.store = Mock(_folder="App!123", read_all=self.records.copy, put=self.records.__setitem__)
+        self.store = Mock(_folder="App!123", read_all=lambda **_: self.records.copy(), put=self.records.__setitem__)
         self.enterContext(patch("onedrive_graph.GraphStore", return_value=self.store))
         login = Mock(home_id="owner", username="test@example.invalid")
         login.serialize.return_value = "synthetic"
@@ -358,3 +358,109 @@ class CombinedAccessTests(GraphFixture, unittest.IsolatedAsyncioTestCase):
         account = {"proof_mode": "account", "public_key": public_key_hex(self.password)}
         self.assertEqual(await self.ws_auth(account), ["auth_fail"])
         await self.check_local_access()
+
+
+class GraphExchangeTests(unittest.TestCase):
+    """Real GraphStore and Mailbox against an offline, conditional host reply."""
+
+    def setUp(self):
+        from tests import test_account_mailbox as fixtures
+        from cloud_directory import account_seal
+        from onedrive_graph import GraphStore
+        import requests
+
+        self.f = fixtures
+        self.cancel = threading.Event()
+        self.enterContext(patch("cloud_sync._dpapi", side_effect=lambda b, protect: b[::-1]))
+        login = Mock(home_id="owner")
+        login.token.return_value = fixtures.TOKEN
+        self.enterContext(patch("onedrive_auth.MicrosoftLogin", return_value=login))
+        self.http = self.enterContext(patch.object(requests.Session, "request", autospec=True,
+                                                   side_effect=self.simulate))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.service = SyncService(WORK, LocalProfile(path / "user.bin"))
+        writer = "a" * 32
+        self.name = "pva1-" + writer + ".pvlist"
+        records = {HOME: {"seq": 1, "label": "家"}}
+        self.service.local.write(dict(writer="b" * 32, location=MICROSOFT_CLIENT_ID, account="fixture",
+                                      identity="owner", mode="account_graph", cache="cache", checked=0,
+                                      records=records, sources=[self.name]))
+        self.service.load()
+        self.record = account_seal(writer, records)
+        self.version = fixtures.ONE
+        self.body = fixtures.OPEN
+        self.owner = fixtures.USER
+        self.grants = account_host.Grants()
+        self.grants.reset(fixtures.EPOCH)
+        self.before_write = None
+        self.lookups = 0
+        self.service._login = login
+        self.service._store = GraphStore(login.token, account=True)
+        self.service._store.read_all()  # A successful UI refresh from the current login.
+        self.http.reset_mock()
+
+    def simulate(self, pool, method, url, **options):
+        from account_access import respond
+        f = self.f
+        self.assertFalse(pool.trust_env)
+        self.assertEqual(options["headers"]["Authorization"], "Bearer " + f.TOKEN)
+        path = url.split("?")[0]
+        if path == f.DRIVE + "special/approot":
+            return f.reply({"id": f.FOLDER, "folder": {}, "shared": f.SHARED})
+        if path == f.DRIVE + "items/" + f.FOLDER + "/children":
+            return f.reply({"value": [dict(id="A!3", name=self.name, file={}, size=len(self.record),
+                                           eTag=f.ONE, cTag=f.ONE)]})
+        if path == f.DRIVE + "items/A!3/content":
+            return f.reply(self.record)
+        if path == f.PATH:
+            self.lookups += 1
+            if self.lookups == 2 and self.before_write:
+                self.before_write()
+            return f.info(self.body, eTag=self.version, lastModifiedBy=self.owner)
+        if path == f.FILE + "/content":
+            if method == "GET":
+                return f.reply(self.body.encode())
+            self.assertEqual(method, "PUT")
+            self.assertEqual(options["headers"]["If-Match"], self.version)
+            cfg = AppConfig(device_id=HOME, pin="synthetic", cert_spki_pin=base64.b64encode(b"x"*32).decode())
+            slot = Slot()
+            slot.item = options["data"].decode(), f.TWO
+            slot.writes = [self.body, slot.item[0]]
+            respond(slot, slot.item, f.EPOCH, cfg, self.grants, lambda: True)
+            self.body, self.version = slot.item
+            # A host can already have answered by the sparse PUT verification.
+            return f.reply({"id": "A!2"})
+        self.fail("Unexpected request outside the test folder")
+
+    def test_cached_directory_streamlined_exchange_and_immediate_reply(self):
+        stages = []
+        with patch.object(self.cancel, "wait", side_effect=AssertionError("unnecessary wait")):
+            result = account_host.connect(self.service, HOME, self.cancel, stages.append)
+        self.assertEqual(stages, ["directory", "verify", "send", "wait", "confirm"])
+        key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(result.seed))
+        self.assertTrue(self.grants.consume(public_key_hex(key)))
+        calls = self.http.call_args_list
+        # Two directory reads, marker metadata + body + CAS preflight, PUT,
+        # then the fast reply's metadata + body + final version verification.
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(len({id(call.args[0]) for call in calls}), 1)
+        self.assertEqual(sum("special/approot?" in c.args[2] for c in calls), 1)
+        self.assertEqual(sum("/children?" in c.args[2] for c in calls), 1)
+        self.assertFalse(any("/A!3/content" in c.args[2] for c in calls))
+        self.assertEqual(sum(c.args[1] == "PUT" for c in calls), 1)
+
+    def test_cancel_or_unlink_during_final_metadata_check_prevents_put(self):
+        for interrupt in (self.cancel.set, self.service.unlink):
+            with self.subTest(interrupt=interrupt):
+                self.cancel.clear()
+                self.lookups = 0
+                self.before_write = interrupt
+                with self.assertRaises(UserSyncError):
+                    account_host.connect(self.service, HOME, self.cancel)
+                self.assertFalse(any(c.args[1] == "PUT" for c in self.http.call_args_list))
+
+    def test_live_owner_checks_apply_even_with_warm_ui_directory(self):
+        self.owner = {"user": {"id": "another-account"}}
+        with self.assertRaisesRegex(UserSyncError, "AC-AUTH"):
+            account_host.connect(self.service, HOME, self.cancel)
+        self.assertFalse(any(c.args[1] == "PUT" for c in self.http.call_args_list))

@@ -1,6 +1,7 @@
 """Rate-only FFmpeg handoff tests using synthetic images and private local pipes."""
 
 import asyncio
+import sys
 import unittest
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
@@ -76,6 +77,80 @@ class BitrateSwitchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fmp4_warm_handoff(self):
         await self._verify_handoff(native=False)
+
+    def test_only_native_level_changes_keep_the_same_rate_switch_contract(self):
+        def info(codec, description):
+            return encoder.StreamInitInfo("video", codec, "video/x-flv", description, 320, 240, 1000, b"")
+
+        first = info("avc1.42c015", bytes.fromhex("01 42 c0 15"))
+        higher = info("avc1.42c01e", bytes.fromhex("01 42 c0 1e"))
+        high_profile = info("avc1.64001e", bytes.fromhex("01 64 00 1e"))
+        hevc = info("hvc1.1.6.L93.90", bytes.fromhex("01 01 60 00 00 00 90 00 00 00 00 00 5d"))
+        hevc_high = info("hvc1.1.6.L120.90", hevc.description[:-1] + b"\x78")
+        self.assertTrue(encoder._compatible_rate_stream(first, higher))
+        self.assertTrue(encoder._compatible_rate_stream(hevc, hevc_high))
+        self.assertFalse(encoder._compatible_rate_stream(first, high_profile))
+        self.assertFalse(encoder._compatible_rate_stream(first, hevc))
+        self.assertFalse(encoder._compatible_rate_stream(first, replace(higher, description=b"")))
+        self.assertFalse(encoder._compatible_rate_stream(
+            replace(first, mime_type="video/mp4", init_segment=b"old"),
+            replace(higher, mime_type="video/mp4", init_segment=b"new")))
+
+    async def test_repeated_native_rate_changes_publish_decodable_first_frames(self):
+        fresh = asyncio.Queue()
+        current = None
+
+        async def frame(sample, stamp):
+            nonlocal current
+            if pipeline.init_info is not current:
+                current = pipeline.init_info
+                fresh.put_nowait((pipeline.config.bitrate_mbps, current, sample))
+
+        async def verify(rate):
+            actual, info, sample = await fresh.get()
+            self.assertEqual(actual, rate)
+            self.assertTrue(sample.is_keyframe)
+            headers, length = avcc_to_annexb_headers(info.description)
+            decoder = av.CodecContext.create("h264", "r")
+            decoder.thread_count = 1
+            data = mp4_sample_to_annexb(sample.sample_data, length, headers)
+            decoded = decoder.decode(av.Packet(data))
+            self.assertEqual([(item.width, item.height) for item in decoded], [(320, 240)])
+
+        pipeline = encoder.VideoEncoderPipeline(self.config, AsyncMock(), frame)
+        pipeline.native_only = True
+        try:
+            async with asyncio.timeout(15):
+                await pipeline.start()
+                await verify(3)
+                task = pipeline._task
+                for rate in (8, 4, 10, 3, 7):
+                    await pipeline.restart(replace(self.config, bitrate_mbps=rate))
+                    await verify(rate)
+                    self.assertIs(pipeline._task, task)
+                    self.assertFalse(task.done())
+        finally:
+            await asyncio.wait_for(pipeline.stop(), 5)
+
+    async def test_retired_encoder_drains_paused_output_while_waiting_for_exit(self):
+        # A retired producer has no consumer for its next frame. Force the
+        # same paused StreamReader state with a tiny buffer and synthetic data.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys,time; sys.stdout.buffer.write(b'x'*1048576); time.sleep(10)",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=256)
+        try:
+            async with asyncio.timeout(2):
+                await proc.stdout.readexactly(1)
+                await asyncio.sleep(.05)
+            async with asyncio.timeout(.8):
+                await encoder.VideoEncoderPipeline._terminate(proc)
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(proc.stdout.at_eof())
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.communicate()
 
     async def test_stop_during_warm_failure_never_restarts_capture(self):
         pipeline = encoder.VideoEncoderPipeline(self.config, AsyncMock(), AsyncMock())

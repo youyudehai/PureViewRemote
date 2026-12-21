@@ -29,6 +29,29 @@ _PRESENCE = {"online": ("●  在线", _OK), "offline": ("○  离线", SECONDAR
              "unknown": ("○  未知", SECONDARY)}
 _ACCOUNT_NOTICE = ("被控服务运行时，登录同一微软账号的其他设备可直接控制本机。\n"
                    "暂停服务或退出账号即可停止。")
+_CONNECT_STAGES = {
+    "previous": "等待上次请求结束",
+    "directory": "1/5  核对设备与账号",
+    "verify": "2/5  核验许可文件",
+    "send": "3/5  发送连接请求",
+    "wait": "4/5  等待被控端响应",
+    "confirm": "5/5  确认被控端响应",
+}
+
+
+def _account_request(gate, service, did, cancel, progress):
+    # A cancelled worker may still be finishing an HTTP PUT. Serialize
+    # retries without blocking Tk or queueing already-cancelled attempts.
+    if not gate.acquire(blocking=False):
+        progress("previous")
+        while not gate.acquire(timeout=0.1):
+            if cancel.is_set():
+                return None
+    try:
+        if not cancel.is_set():
+            return account_host.connect(service, did, cancel, progress=progress)
+    finally:
+        gate.release()
 
 
 def _perform(result, operation):
@@ -55,6 +78,7 @@ class DeviceCenter:
         self._last_server = None
         self._monitor_warning = ""
         self.connecting = None
+        self._account_gate = threading.Lock()
         self.state = Snapshot()
         self.window = self.timer = self.poll = None
         self.busy = self.stopped = self.started = False
@@ -83,6 +107,7 @@ class DeviceCenter:
         self._presence.update()
         if self.connecting:
             self.connecting[1].set()
+            self.connecting = None
         for timer in (self.poll, self.timer, self._presence_timer):
             if timer:
                 self.root.after_cancel(timer)
@@ -139,7 +164,7 @@ class DeviceCenter:
         if self._monitor_warning != self.monitor.warning:
             self._status()
 
-    def _run(self, job, operation, progress):
+    def _run(self, job, operation, progress, *, stages=None):
         if self.stopped or self.busy:
             return
         if job in ("switch", "unlink"):
@@ -148,25 +173,44 @@ class DeviceCenter:
             self.root.after_cancel(self.timer)
             self.timer = None
         self.busy, self.progress, self.error = True, progress, ""
+        attempt = self.connecting if stages is not None else None
+        stage, since = "directory", time.monotonic()
+        if attempt is not None:
+            self.app._account_progress(progress)
         self._status()
         result = queue.SimpleQueue()
         origin = self.window
         threading.Thread(target=_perform, args=(result, operation), name="Directory-" + job, daemon=True).start()
 
         def finish():
-            self.poll = None
-            if self.stopped:
+            nonlocal stage, since
+            # An old worker may finish after cancellation and a retry to the
+            # very same device. Do not even clear the newer attempt's timer.
+            if self.stopped or (attempt is not None and self.connecting is not attempt):
                 return
+            self.poll = None
             try:
                 value, error = result.get_nowait()
             except queue.Empty:
+                if attempt is not None:
+                    now = time.monotonic()
+                    while True:
+                        try:
+                            event = stages.get_nowait()
+                        except queue.Empty:
+                            break
+                        # Only fixed phase identifiers cross the UI boundary.
+                        if type(event) is str and event in _CONNECT_STAGES and event != stage:
+                            stage, since = event, now
+                    message = f"{_CONNECT_STAGES[stage]} · {int(now - since)} 秒"
+                    if self.progress != message:
+                        self.progress = message
+                        self.app._account_progress(message)
+                        if self.window:
+                            self.note.configure(text=message)
                 self.poll = self.root.after(90, finish)
                 return
             self.busy = False
-            if job == "account_connect" and not self.connecting:
-                # A manual attempt may already be in progress. A cancelled
-                # account worker cannot replace it or overwrite its status.
-                error = None
             previous = self.state
             self.state = self.service.state
             self._profile(refresh=job in ("setup", "refresh", "migrate", "transfer"))
@@ -175,7 +219,7 @@ class DeviceCenter:
             if previous.items != self.state.items or previous.mode != self.state.mode:
                 self.app._refresh_recent_list()
             self.progress, self.error = "", str(error) if error else ""
-            if job == "account_connect" and self.connecting:
+            if attempt is not None and self.connecting is attempt:
                 self._complete_connection(value, error)
             if job == "preview_transfer" and not error:
                 if origin and origin is self.window and self._confirm_transfer(value):
@@ -740,11 +784,25 @@ class DeviceCenter:
         if self.connecting:
             self.connecting[1].set()
             self.connecting = None
+            # An in-flight Graph request may take seconds to unwind. Detach
+            # this attempt now so a retry needn't wait for it.
+            if self.poll:
+                self.root.after_cancel(self.poll)
+                self.poll = None
+                self.busy = False
+                self.progress = ""
+                # Host startup or a presence refresh may have been deferred
+                # while the directory was busy. The detached worker won't do it.
+                self.monitor.update(self.service)
+                self.update_presence()
+                self._status()
+                if self.state.mode and not self.stopped:
+                    self.timer = self.root.after(180_000, partial(self.refresh, automatic=True))
             self.app._reset_client()
             self.app._account_status("已取消同账号连接。")
 
     def _connect(self, did):
-        if did == self.did or did not in self.state.items:
+        if self.stopped or did == self.did or did not in self.state.items:
             return
         if self.app.client_tunnel is not None:
             messagebox.showinfo("正在连接", "请先断开当前连接。", parent=self.window)
@@ -759,8 +817,10 @@ class DeviceCenter:
             cancel = threading.Event()
             self.app._prepare_account(did)
             self.connecting = (did, cancel)
-            self._run("account_connect", partial(account_host.connect, self.service, did, cancel),
-                      "正在通过微软账号验证目标电脑…")
+            stages = queue.SimpleQueue()
+            self._run("account_connect", partial(_account_request, self._account_gate, self.service,
+                                                  did, cancel, stages.put),
+                      _CONNECT_STAGES["directory"] + " · 0 秒", stages=stages)
             return
         self.close()
         self.app._on_recent_select(self._recent(did), connect=True)
@@ -778,6 +838,7 @@ class DeviceCenter:
         elif result is None:
             self.app._account_status("请确认对方已更新、登录同一账号并运行被控服务。可改选连接密码或授权码。")
         elif result.did == did:
+            self.app._account_progress("账号验证完成，正在建立连接…")
             self.app._start_tunnel(did, "", False, account=result)
         else:
             self.app._account_status("设备码不匹配，请刷新同步设备后重试。")
