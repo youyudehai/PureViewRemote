@@ -3,6 +3,7 @@ package io.pureview.remote;
 import org.json.JSONObject;
 import org.junit.Test;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -164,6 +165,59 @@ public final class TouchGestureTest {
         assertEquals(3, packets.size());
         assertArrayEquals(new byte[]{0x12, 0, 1}, packets.get(1));
         assertArrayEquals(new byte[]{0x12, 0, 0}, packets.get(2));
+    }
+
+    @Test public void sensitivityPreservesFineTravelAtEveryStepAndDefaultsToOriginalSpeed() {
+        gesture.setTrackpad(true);
+        for (int percent = 25; percent <= 200; percent += 5) {
+            assertTrue(TouchGesture.validSpeed(percent));
+            gesture.setSensitivity(percent);
+            begin();
+            for (int step = 1; step <= 100; step++) gesture.move(500 + step, 200 - step);
+            gesture.end(600, 100);
+            int dx = 0, dy = 0;
+            for (byte[] packet : packets) {
+                ByteBuffer data = ByteBuffer.wrap(packet);
+                assertEquals(0x11, data.get());
+                dx += data.getShort();
+                dy += data.getShort();
+            }
+            assertEquals(percent * 14 / 10, dx);
+            assertEquals(-dx, dy);
+            packets.clear();
+        }
+        for (int invalid : new int[]{0, -5, 20, 99, 205, Integer.MAX_VALUE}) {
+            assertFalse(TouchGesture.validSpeed(invalid));
+            gesture.setSensitivity(invalid);
+            begin();
+            gesture.end(520, 190);
+            assertArrayEquals(InputPackets.relative(28, -14), packets.get(0));
+            packets.clear();
+        }
+    }
+
+    @Test public void reducedSpeedDoesNotChangeAbsoluteDragScrollOrTrackpadClicks() {
+        gesture.setSensitivity(25);
+        begin();
+        gesture.end(500, 200);
+        assertArrayEquals(InputPackets.absolute(500, 200, 1001, 401), packets.get(0));
+        packets.clear();
+        begin();
+        gesture.move(600, 150);
+        gesture.end(600, 150);
+        assertArrayEquals(InputPackets.absolute(600, 150, 1001, 401), packets.get(2));
+        gesture.setTrackpad(true);
+        begin();
+        gesture.end(503, 201);
+        assertArrayEquals(InputPackets.button(0, true), packets.get(4));
+        assertArrayEquals(InputPackets.button(0, false), packets.get(5));
+        TouchZoom zoom = new TouchZoom();
+        zoom.resize(1001, 401, 1001, 401);
+        begin();
+        gesture.beginPair(zoom, 500, 200, 600, 200, 8);
+        assertFalse(gesture.movePair(500, 136, 600, 136));
+        assertArrayEquals(InputPackets.wheel(240), packets.get(6));
+        assertEquals(7, packets.size());
     }
 
     @Test public void trackpadReanchorsAtEachLandingAndOnlySendsRelativeTravel() {

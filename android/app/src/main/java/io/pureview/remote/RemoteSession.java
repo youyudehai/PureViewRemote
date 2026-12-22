@@ -6,6 +6,7 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
@@ -83,6 +84,13 @@ public final class RemoteSession implements AutoCloseable {
     private volatile String fallbackReason = "";
     private boolean offerSeen;
     private final MobileRecovery recovery = new MobileRecovery();
+    private final MobileFlow flow = new MobileFlow();
+    private final VideoOverlap overlap = new VideoOverlap();
+    private boolean compareEnabled, choosing, udpEnded, awaitKey, fallbackPending;
+    private int activeCodec = -1;
+    private long compareUntil;
+    private String compareId;
+    private volatile VideoOverlap.Trial wssTrial;
     private VideoPath candidate;
     private String restoredId;
     private long lastKeyRequest = Long.MIN_VALUE;
@@ -300,17 +308,20 @@ public final class RemoteSession implements AutoCloseable {
         }
 
         @Override public void onMessage(WebSocket ws, ByteString data) {
-            if (phase != Phase.ACTIVE || ws != socket || mobile != null
+            if (phase != Phase.ACTIVE || ws != socket || mobile != null && wssTrial == null
                     || data.size() <= 18 || data.getByte(0) != 1) return;
             if (data.size() > 16 * 1024 * 1024) { finish("视频帧过大，请降低画质后重试。"); return; }
             // ACK the network-order frame number before submitting to the decoder.
             send(new byte[]{0x14, data.getByte(2), data.getByte(3), data.getByte(4), data.getByte(5)});
             byte[] packet = data.toByteArray();
             synchronized (RemoteSession.this) {
-                if (phase != Phase.ACTIVE || mobile != null) return;
+                if (phase != Phase.ACTIVE) return;
+                if (mobile != null) {
+                    if (wssTrial != null) sampleWss(packet);
+                    return;
+                }
                 wssReceived++;
-                recovery.wss(packet);
-                listener.onVideo(packet);
+                present(packet);
             }
         }
 
@@ -412,6 +423,9 @@ public final class RemoteSession implements AutoCloseable {
                 }
             } else if ("mobile_offer".equals(type)) {
                 openVideo(msg);
+            } else if ("mobile_compare_begin".equals(type) || "mobile_compare_end".equals(type)
+                    || "mobile_chosen_wss".equals(type)) {
+                comparison(type, msg);
             } else if ("mobile_retry_offer".equals(type)) {
                 trialOffer(msg);
             } else if ("mobile_abort".equals(type)) {
@@ -419,8 +433,11 @@ public final class RemoteSession implements AutoCloseable {
             } else if ("mobile_init".equals(type)) {
                 configureVideo(msg);
             } else if ("mobile_wss".equals(type)) {
-                noteFallback();
-                stopVideo();
+                synchronized (this) {
+                    noteFallback();
+                    stopVideo();
+                    fallbackPending = true;
+                }
                 listener.onStatus(fallbackReason + "，正在切换到 WSS…");
             } else if ("video_init".equals(type)) {
                 configureWss(msg);
@@ -466,7 +483,13 @@ public final class RemoteSession implements AutoCloseable {
     String fallbackReason() { return fallbackReason; }
 
     synchronized String recoveryStatus() {
-        String state = recovery.status(millis(), candidate != null);
+        long now = millis();
+        String state = recovery.status(now, candidate != null);
+        if (wssTrial != null) return "\n正在比较 WSS · 继续播放 UDP";
+        if (compareEnabled && flow.prefersWss() && mobile == null && !flow.enableUdpProbe(now))
+            state = "根据画面流畅度保留 WSS";
+        if (compareEnabled && flow.quietSeconds(now) > 0)
+            state = (mobile == null ? "WSS" : "已自动恢复 UDP") + " · " + flow.quietSeconds(now) + " 秒后重新评估";
         if (state.isEmpty() && !fallbackReason.isEmpty()) state = "已切换到 WSS";
         if (state.isEmpty()) return "";
         return "\n" + (fallbackReason.isEmpty() ? "" : fallbackReason + " · ") + state;
@@ -530,6 +553,102 @@ public final class RemoteSession implements AutoCloseable {
         listener.onVideoState(config == null ? new JSONObject() : config, runtime);
     }
 
+    // The render thread supplies counts of distinct texture updates. Never
+    // substitute socket receive FPS for what the user actually saw.
+    synchronized void playback(boolean udp, long elapsed, long received, long lost, int shown,
+                               int maxGapMs, int decodeMs, int targetFps) {
+        if (phase != Phase.ACTIVE || !compareEnabled || udp != isUdpVideo()) return;
+        long now = millis();
+        if (flow.sample(now, elapsed, received, lost, shown, maxGapMs, decodeMs, targetFps)
+                && udp && wssTrial == null && now >= compareUntil && flow.compareWss(now)) {
+            compareUntil = now + 3000;
+            try {
+                sendJson(new JSONObject().put("type", "mobile_compare").put("generation", generation));
+            } catch (JSONException invalid) {
+                compareUntil = 0;
+            }
+        }
+    }
+
+    private void present(byte[] frame) {
+        if (awaitKey && (frame[1] & 1) == 0) return;
+        awaitKey = false;
+        if (!overlap.deliver(frame)) return;
+        if (compareEnabled)
+            flow.arrival(millis(), ByteBuffer.wrap(frame).getInt(6) & 0xffffffffL);
+        listener.onVideo(frame);
+    }
+
+    private void join(VideoOverlap.Trial trial) {
+        int key = trial.keyIndex();
+        if (trial.failed || key < 0 || !overlap.join(trial.packets.get(key))) {
+            // The live stream advanced to another GOP before the reply.
+            // Never feed the decoder an old reference or mismatched deltas.
+            overlap.reset();
+            awaitKey = true;
+            requestKeyFrame();
+        } else {
+            for (int i = key; i < trial.packets.size(); i++) present(trial.packets.get(i));
+        }
+        trial.packets.clear();
+    }
+
+    private void clearComparison() {
+        compareUntil = 0;
+        wssTrial = null;
+        compareId = null;
+        choosing = udpEnded = false;
+    }
+
+    private void sampleWss(byte[] frame) {
+        long now = millis();
+        wssTrial.add(frame, now);
+        if (choosing || !wssTrial.failed && !wssTrial.ready()) return;
+        choosing = !wssTrial.failed && flow.better(now, wssTrial.fps(), wssTrial.gap())
+                && overlap.canJoin(wssTrial.packets.get(wssTrial.keyIndex()));
+        try {
+            sendJson(new JSONObject().put("type", choosing ? "mobile_choose_wss" : "mobile_keep_udp")
+                    .put("id", compareId));
+        } catch (JSONException invalid) {
+            choosing = false;
+        }
+        if (!choosing) clearComparison();
+    }
+
+    private synchronized void comparison(String type, JSONObject msg) {
+        if (phase != Phase.ACTIVE || !compareEnabled || !isUdpVideo()) return;
+        String id = msg.optString("id");
+        int gen = msg.optInt("generation", -1);
+        if ("mobile_compare_begin".equals(type)) {
+            if (compareUntil == 0 || millis() >= compareUntil || wssTrial != null
+                    || gen != generation || !id.matches("[0-9a-f]{16}")) return;
+            compareUntil = 0;
+            compareId = id;
+            wssTrial = new VideoOverlap.Trial();
+        } else if (id.equals(compareId)) {
+            if ("mobile_compare_end".equals(type)) {
+                boolean interrupted = udpEnded;
+                clearComparison();
+                if (interrupted) fallback();
+            } else if (choosing && gen == generation && msg.optInt("codec_id", -1) == activeCodec) {
+                // The host has committed. No stream reset, second decoder or
+                // login. The original UDP source remained visible until now.
+                VideoOverlap.Trial winner = wssTrial;
+                clearComparison();
+                generation = -1;
+                mobile.close();
+                mobile = null;
+                nativeWss = true;
+                restoredId = null;
+                long now = millis();
+                flow.switched(now, false, true);
+                recovery.arm(gen, activeCodec, now);
+                fallbackReason = "UDP 画面持续卡顿";
+                join(winner);
+            }
+        }
+    }
+
     private synchronized void configureWss(JSONObject msg) throws JSONException {
         if (phase != Phase.ACTIVE) return;
         stopVideo();
@@ -539,7 +658,13 @@ public final class RemoteSession implements AutoCloseable {
         if (nativeWss && msg.optInt("mobile_recovery") == 1 && stream.optInt("stream_gen", -1) == gen
                 && (codec == 0 ? "avc1" : "hvc1").equals(stream.optString("codec"))) {
             recovery.arm(gen, codec, millis());
+            compareEnabled = msg.optInt("mobile_compare") == 1;
+            activeCodec = codec;
+            // Reconfiguration (resolution, HDR, etc.) on WSS is not a
+            // second outage and must not extend the anti-flap timer.
+            if (compareEnabled && fallbackPending) flow.switched(millis(), false, false);
         }
+        fallbackPending = false;
         report(msg);
         listener.onStream(stream);
     }
@@ -559,7 +684,8 @@ public final class RemoteSession implements AutoCloseable {
     }
 
     private synchronized void retryVideo(long now) throws JSONException {
-        if (phase == Phase.ACTIVE && mobile == null && candidate == null && recovery.request(now))
+        if (phase == Phase.ACTIVE && mobile == null && candidate == null
+                && (!compareEnabled || flow.enableUdpProbe(now)) && recovery.request(now))
             sendJson(new JSONObject().put("type", "mobile_retry"));
     }
 
@@ -579,6 +705,9 @@ public final class RemoteSession implements AutoCloseable {
     private synchronized void abortPromotion(String id) {
         if (phase != Phase.ACTIVE || !id.equals(restoredId)) return;
         recovery.aborted(millis());
+        if (compareEnabled) flow.switched(millis(), false, true);
+        overlap.reset();
+        awaitKey = true;
         restoredId = null;
         generation = -1;
         mobile.close();
@@ -590,6 +719,7 @@ public final class RemoteSession implements AutoCloseable {
         final MobileVideoLink link;
         final String id;
         final int gen, codec;
+        final VideoOverlap.Trial trial = new VideoOverlap.Trial();
 
         VideoPath(JSONObject offer) throws JSONException {
             if (target.port >= 65535) throw new JSONException("视频端口不可用");
@@ -617,16 +747,41 @@ public final class RemoteSession implements AutoCloseable {
             synchronized (RemoteSession.this) {
                 if (phase != Phase.ACTIVE) return;
                 if (candidate == this) {
-                    if (!recovery.promote(frame, streamGen, millis()) || !signal("mobile_promote")) return;
+                    long now = millis();
+                    trial.add(frame, now);
+                    boolean soft = flow.prefersWss();
+                    if (trial.failed || compareEnabled && (link.lostFrames() > 0 || !flow.enableUdpProbe(now))) {
+                        cancelTrial();
+                        return;
+                    }
+                    if (compareEnabled && !trial.ready()) return;
+                    if (compareEnabled && soft && !flow.better(now, trial.fps(), trial.gap())) {
+                        cancelTrial();
+                        return;
+                    }
+                    int key = trial.keyIndex();
+                    if (key < 0 || !overlap.canJoin(trial.packets.get(key))) {
+                        cancelTrial();
+                        return;
+                    }
+                    if (!recovery.promote(streamGen, now) || !signal("mobile_promote")) return;
                     candidate = null;
                     mobile = link;
                     generation = streamGen;
                     restoredId = id;
                     fallbackReason = "";
+                    if (compareEnabled) flow.switched(now, true, soft);
+                    join(trial);
+                    return;
                 }
-                if (link == mobile && streamGen == generation && recovery.deliver(frame))
-                    listener.onVideo(frame);
+                if (link == mobile && streamGen == generation) present(frame);
             }
+        }
+
+        private void cancelTrial() {
+            candidate = null;
+            link.close();
+            signal("mobile_cancel");
         }
 
         @Override public void requestKey() {
@@ -653,7 +808,8 @@ public final class RemoteSession implements AutoCloseable {
                     candidate = null;
                     signal("mobile_cancel");
                 } else if (mobile == link) {
-                    fallback();
+                    if (choosing) udpEnded = true;
+                    else fallback();
                 }
             }
         }
@@ -669,6 +825,12 @@ public final class RemoteSession implements AutoCloseable {
             fallback();
             return;
         }
+        clearComparison();
+        overlap.reset();
+        flow.resetSamples();
+        compareEnabled = msg.optInt("mobile_compare") == 1;
+        fallbackPending = false;
+        activeCodec = codec;
         generation = gen;
         stream.put("stream_gen", gen);
         // Accept fragments while the decoder is being prepared. The video
@@ -680,6 +842,11 @@ public final class RemoteSession implements AutoCloseable {
 
     private synchronized void stopVideo() {
         recovery.disable();
+        clearComparison();
+        flow.resetSamples();
+        overlap.reset();
+        awaitKey = compareEnabled = false;
+        activeCodec = -1;
         restoredId = null;
         if (candidate != null) candidate.link.close();
         candidate = null;

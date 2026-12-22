@@ -4,11 +4,14 @@ import java.util.function.Consumer;
 
 /** Gesture state is confined to the UI thread. Delay single-finger clicks until release. */
 final class TouchGesture {
+    static final int MIN_SPEED = 25, DEFAULT_SPEED = 100, MAX_SPEED = 200, SPEED_STEP = 5;
+    private static final float ORIGINAL_GAIN = 1.4f;
     private enum State { IDLE, PRESS, DRAG, MOVE, HOLD, PAIR, PINCH, SCROLL, REMAINING }
 
     private final Consumer<byte[]> send;
     private State state = State.IDLE;
     private boolean trackpad;
+    private float gain = ORIGINAL_GAIN;
     private int width, height, slop;
     private float x0, y0, lastX, lastY, remainderX, remainderY, scrollStep;
     private TouchZoom pairZoom;
@@ -16,6 +19,14 @@ final class TouchGesture {
 
     TouchGesture(Consumer<byte[]> send) {
         this.send = send;
+    }
+
+    static boolean validSpeed(int percent) {
+        return percent >= MIN_SPEED && percent <= MAX_SPEED && percent % SPEED_STEP == 0;
+    }
+
+    void setSensitivity(int percent) {
+        gain = validSpeed(percent) ? ORIGINAL_GAIN * (percent / 100f) : ORIGINAL_GAIN;
     }
 
     void setTrackpad(boolean on) {
@@ -63,8 +74,9 @@ final class TouchGesture {
         if (state == State.DRAG) {
             send.accept(InputPackets.absolute(x, y, width, height));
         } else if (state == State.MOVE) {
-            remainderX += 1.4f * (x - lastX);
-            remainderY += 1.4f * (y - lastY);
+            // Scale only relative travel. Carry sub-pixel movement between samples.
+            remainderX += gain * (x - lastX);
+            remainderY += gain * (y - lastY);
             int dx = Math.round(remainderX);
             int dy = Math.round(remainderY);
             remainderX -= dx;

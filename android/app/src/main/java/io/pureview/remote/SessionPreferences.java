@@ -159,6 +159,18 @@ final class SessionPreferences {
         storage(ui).edit().putBoolean("relative_input", pad).putBoolean("quick", quick).apply();
     }
 
+    static int sensitivity(Context ui) {
+        try {
+            int percent = storage(ui).getInt("mouse_sensitivity", TouchGesture.DEFAULT_SPEED);
+            if (TouchGesture.validSpeed(percent)) return percent;
+        } catch (ClassCastException malformed) { /* Keep the original relative speed. */ }
+        return TouchGesture.DEFAULT_SPEED;
+    }
+
+    static void rememberSensitivity(Context ui, int percent) {
+        if (TouchGesture.validSpeed(percent)) storage(ui).edit().putInt("mouse_sensitivity", percent).apply();
+    }
+
     static int deckTab(Context ui) {
         try { return storage(ui).getInt("deck_tab", 0); }
         catch (ClassCastException malformed) { return 0; }
@@ -210,7 +222,7 @@ final class SessionPreferences {
     static void resetInput(Context ui) {
         storage(ui).edit().remove("dock_right").remove("dock_height")
                 .remove("quick").remove("pinned_keys").remove("deck_tab")
-                .remove("relative_input").remove("trackpad").apply();
+                .remove("relative_input").remove("trackpad").remove("mouse_sensitivity").apply();
         QuickPad.resetLayout(ui);
     }
 

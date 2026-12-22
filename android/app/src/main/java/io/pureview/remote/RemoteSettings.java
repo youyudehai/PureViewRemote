@@ -13,8 +13,11 @@ import android.view.View;
 import android.view.Window;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+
+import java.util.function.IntConsumer;
 
 import static io.pureview.remote.MainActivity.*;
 import static io.pureview.remote.MobileQuality.Mode;
@@ -93,6 +96,9 @@ final class RemoteSettings {
             }));
         }
         ui.add(session, input, 12);
+        LinearLayout speed = ui.stack(false);
+        sensitivity(ui, speed, colors.ink, colors.accent, colors.edge, null);
+        ui.add(session, speed, 9);
         ui.add(session, ui.label("指针大小", 16, colors.ink, true), 13);
         LinearLayout sizes = track();
         String[] sizeNames = {"小", "中", "大"};
@@ -136,6 +142,55 @@ final class RemoteSettings {
             int width = ui.getResources().getDisplayMetrics().widthPixels;
             window.setLayout(Math.min(ui.dp(452), width - ui.dp(24)), WRAP);
         }
+    }
+
+    /** Shared by the home settings and the live remote panel. Only the latter owns a pointer. */
+    static void sensitivity(MainActivity ui, LinearLayout row, int ink, int accent, int track,
+                            IntConsumer live) {
+        int initial = SessionPreferences.sensitivity(ui);
+        if (live != null) live.accept(initial);
+        LinearLayout caption = ui.stack(true);
+        ui.add(caption, ui.label("鼠标灵敏度", 13, ink, true), 0);
+        TextView value = ui.label(initial + "%", 13, accent, true);
+        value.setFontFeatureSettings("tnum");
+        ui.add(caption, value, 0);
+        row.addView(caption, WRAP, WRAP);
+
+        int step = TouchGesture.SPEED_STEP;
+        SeekBar bar = new SeekBar(ui);
+        bar.setMax(TouchGesture.MAX_SPEED / step);
+        bar.setMin(TouchGesture.MIN_SPEED / step);
+        bar.setProgress(initial / step);
+        bar.setKeyProgressIncrement(1);
+        bar.setContentDescription("鼠标灵敏度，仅用于远程触控板和快捷操作");
+        if (android.os.Build.VERSION.SDK_INT >= 30) bar.setStateDescription(value.getText());
+        bar.setThumbTintList(ColorStateList.valueOf(accent));
+        bar.setProgressTintList(ColorStateList.valueOf(accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(track));
+        ui.share(row, bar);
+        bar.getLayoutParams().height = ui.dp(48);
+        TextView reset = ui.button("复位", 0, accent, () -> bar.setProgress(TouchGesture.DEFAULT_SPEED / step));
+        reset.setTextSize(13);
+        reset.setContentDescription("鼠标灵敏度恢复为 100%");
+        row.addView(reset, WRAP, WRAP);
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean dragging;
+
+            @Override public void onStartTrackingTouch(SeekBar s) { dragging = true; }
+            @Override public void onStopTrackingTouch(SeekBar s) {
+                dragging = false;
+                SessionPreferences.rememberSensitivity(ui, s.getProgress() * step);
+            }
+            @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
+                int percent = progress * step;
+                value.setText(percent + "%");
+                if (android.os.Build.VERSION.SDK_INT >= 30) s.setStateDescription(value.getText());
+                if (live != null) live.accept(percent);
+                // A reset, keyboard step or accessibility action has no finger-up event.
+                if (!dragging) SessionPreferences.rememberSensitivity(ui, percent);
+            }
+        });
     }
 
     private void replace(SessionPreferences next) {

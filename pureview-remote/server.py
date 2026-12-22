@@ -115,6 +115,17 @@ class _WssDelta:
     deadline: float
 
 
+@dataclass(slots=True)
+class _WssComparison:
+    """Brief copy of an active mobile UDP stream on its owning control socket."""
+    generation: int
+    ident: str = field(default_factory=lambda: secrets.token_hex(8))
+    timer: asyncio.TimerHandle | None = None
+    frames: int = 0
+    size: int = 0
+    key_seq: int = 0
+
+
 @dataclass
 class ClientSession:
     ws: ServerConnection
@@ -143,6 +154,10 @@ class ClientSession:
     # A negotiated WSS capability, independent of whether UDP is reachable.
     mobile_annex_b: bool = False
     mobile_recovery: bool = False
+    mobile_compare: bool = False
+    comparison: _WssComparison | None = field(default=None, repr=False)
+    compare_after: float = 0.0
+    chosen_wss: str = ""
     trial: MobileVideo | None = field(default=None, repr=False)
     trial_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     retry_after: float = 0.0
@@ -970,6 +985,7 @@ class PureViewServer:
                 return
             if ready and trial.ready and trial.last_id:
                 sess.mobile = trial
+                sess.chosen_wss = ""
                 self._end_trial(sess, trial)
                 self._clear_wss_video(sess)
                 return
@@ -979,7 +995,82 @@ class PureViewServer:
             await self._send_json(sess.ws, {"type": "mobile_abort", "id": ident})
 
     @staticmethod
+    def _clear_comparison(sess: ClientSession, *, chosen: bool = False) -> None:
+        trial = sess.comparison
+        if trial is None:
+            return
+        if trial.timer:
+            trial.timer.cancel()
+        sess.comparison = None
+        if chosen:
+            # Keep WSS sequence numbers, outstanding ACKs and queued deltas.
+            sess.chosen_wss = trial.ident
+        else:
+            PureViewServer._clear_wss_video(sess)
+
+    def _expire_comparison(self, sess: ClientSession, trial: _WssComparison) -> None:
+        if sess.comparison is not trial:
+            return
+        self._clear_comparison(sess)
+        if not self._stopping and self.clients.get(sess.ws) is sess and not self._account_revoked(sess.grant):
+            asyncio.create_task(self._send_json(sess.ws, {"type": "mobile_compare_end", "id": trial.ident}))
+
+    async def _mobile_compare(self, sess: ClientSession, msg: dict) -> None:
+        if (not sess.mobile_compare or self._stopping or self.clients.get(sess.ws) is not sess
+                or self._account_revoked(sess.grant)):
+            return
+        kind = msg["type"]
+        trial = sess.comparison
+        path = sess.mobile
+        ready = (path is not None and path.ready and sess.last_init is not None
+                 and sess.last_init is self.video.init_info and self._can_recover_mobile(sess))
+        if kind == "mobile_compare":
+            now = time.monotonic()
+            gen = msg.get("generation")
+            if (not ready or trial or sess.trial or now < sess.compare_after or self._write_busy(sess)
+                    or type(gen) is not int or gen != self.udp._stream_gen):
+                return
+            sess.compare_after = now + 4
+            trial = _WssComparison(gen)
+            # No binary samples before the phone receives the trial boundary.
+            try:
+                await sess.ws.send(json.dumps({"type": "mobile_compare_begin",
+                                               "id": trial.ident, "generation": gen}))
+            except Exception:
+                return
+            if (self._stopping or self.clients.get(sess.ws) is not sess or self._account_revoked(sess.grant)
+                    or sess.mobile is not path or not path.ready or gen != self.udp._stream_gen
+                    or sess.last_init is not self.video.init_info):
+                return
+            self._clear_wss_video(sess)
+            sess.comparison = trial
+            trial.timer = asyncio.get_running_loop().call_later(2, self._expire_comparison, sess, trial)
+            self._recover_mobile(sess, time.monotonic())
+            return
+
+        ident = msg.get("id")
+        if not isinstance(ident, str) or len(ident) != 16 or ident == sess.chosen_wss:
+            return
+        if trial is not None and ident == trial.ident:
+            if kind == "mobile_keep_udp":
+                self._clear_comparison(sess)
+                return
+            # The first reference must already have reached this same viewer.
+            if (ready and trial.generation == self.udp._stream_gen
+                    and 0 < trial.key_seq <= sess.last_acked_seq):
+                self._clear_comparison(sess, chosen=True)
+                sess.mobile = None
+                path.close()
+                await self._send_json(sess.ws, {"type": "mobile_chosen_wss", "id": ident,
+                                               "generation": trial.generation, "codec_id": self.udp._codec_id})
+                return
+            self._clear_comparison(sess)
+        if kind == "mobile_choose_wss":
+            await self._send_json(sess.ws, {"type": "mobile_compare_end", "id": ident})
+
+    @staticmethod
     def _close_mobile(sess: ClientSession) -> None:
+        PureViewServer._clear_comparison(sess)
         PureViewServer._end_trial(sess, sess.trial)
         if sess.mobile_timer:
             sess.mobile_timer.cancel()
@@ -1039,6 +1130,8 @@ class PureViewServer:
                 or self.video.init_info is not None and self.video.init_info is not info):
             return
         path = sess.mobile
+        self._clear_comparison(sess)
+        sess.chosen_wss = ""
         self._end_trial(sess, sess.trial)
         recovery = self._can_recover_mobile(sess)
         if path is not None or (sess.mobile_annex_b and not info.init_segment) or recovery:
@@ -1053,6 +1146,8 @@ class PureViewServer:
             msg = {"type": "video_init", "stream": {
                 "codec": "hvc1" if codec == CODEC_HEVC else "avc1",
                 "width": info.width, "height": info.height, "annex_b": True, "description_b64": ""}}
+            if recovery and sess.mobile_compare:
+                msg["mobile_compare"] = 1
             if path is not None:
                 msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec, mobile_nack=1)
             elif recovery:
@@ -1096,8 +1191,10 @@ class PureViewServer:
             try:
                 if elem is None:
                     elem = self.udp.video_payload(sample)
-                if path is sess.trial and (self._account_revoked(sess.grant)
-                        or sess.trial_bytes + len(elem) > 2 * 1024 * 1024 or path.last_id >= 32):
+                if self._stopping or self._account_revoked(sess.grant):
+                    self._close_mobile(sess)
+                    continue
+                if path is sess.trial and (sess.trial_bytes + len(elem) > 2 * 1024 * 1024 or path.last_id >= 32):
                     self._end_trial(sess, path)
                     continue
                 sent = path.send(elem, sample.is_keyframe, self.udp._codec_id, self.udp._stream_gen,
@@ -1118,7 +1215,7 @@ class PureViewServer:
                 self._end_trial(sess, path)
             else:
                 asyncio.create_task(self._fallback_mobile(sess, path))
-        if not any(s.mobile is None and (sample.raw_fragment or s.mobile_annex_b)
+        if not any(s.comparison or (s.mobile is None and (sample.raw_fragment or s.mobile_annex_b))
                    for s in self.clients.values()):
             return
 
@@ -1132,7 +1229,7 @@ class PureViewServer:
         if any(session.sending_video for session in self.clients.values()):
             await asyncio.sleep(0)
         for sess in list(self.clients.values()):
-            if sess.mobile is not None:
+            if sess.mobile is not None and sess.comparison is None:
                 continue
             if sess.mobile_annex_b:
                 # A new WSS decoder must see its description before the IDR.
@@ -1143,6 +1240,21 @@ class PureViewServer:
                     if elem is None:
                         elem = self.udp.video_payload(sample)
                     payload = elem
+                trial = sess.comparison
+                if trial is not None:
+                    if not trial.frames and not sample.is_keyframe:
+                        continue
+                    # Account for queued samples too. A slow WSS path must
+                    # not create prolonged competing traffic on the same link.
+                    packet_bytes = len(payload) + 18  # Include the WebCodecs header as on Android.
+                    if trial.frames >= 48 or trial.size + packet_bytes > 2 * 1024 * 1024:
+                        self._expire_comparison(sess, trial)
+                        continue
+                    if not trial.frames:
+                        trial.timer.cancel()
+                        trial.timer = asyncio.get_running_loop().call_later(1, self._expire_comparison, sess, trial)
+                    trial.frames += 1
+                    trial.size += packet_bytes
                 self._phone_wss_frame(sess, payload, sample, capture_ts_ms, now)
                 continue
             if not sample.raw_fragment:
@@ -1181,8 +1293,11 @@ class PureViewServer:
         sess.wss_damaged = False
         sess.needs_keyframe = True
 
-    @staticmethod
-    def _drop_wss(sess: ClientSession, now: float, count: int = 1) -> None:
+    def _drop_wss(self, sess: ClientSession, now: float, count: int = 1) -> None:
+        if sess.comparison is not None:
+            # The alternate path failed. Leave UDP and its bitrate alone.
+            self._expire_comparison(sess, sess.comparison)
+            return
         count += len(sess.wss_tail)
         sess.wss_tail.clear()
         sess.dropped_frames += count
@@ -1204,6 +1319,8 @@ class PureViewServer:
             sess.wss_tail.clear()  # A new reference supersedes the waiting chain.
         elif sess.wss_tail:
             self._drain_wss(sess, now)
+            if sess.mobile is not None and sess.comparison is None:
+                return
         busy = self._phone_wss_busy(sess)
         if not sample.is_keyframe and sess.needs_keyframe:
             # Count the entire outage, not just the first lost frame. Otherwise
@@ -1230,7 +1347,8 @@ class PureViewServer:
         self._start_wss_send(sess, data, int(sample.is_keyframe), capture_ms, sample.timestamp_us, now)
 
     def _phone_wss_active(self, sess: ClientSession) -> bool:
-        return (not self._stopping and self.clients.get(sess.ws) is sess and sess.mobile is None
+        return (not self._stopping and self.clients.get(sess.ws) is sess
+                and (sess.mobile is None or sess.comparison is not None)
                 and sess.last_init is self.video.init_info and not self._account_revoked(sess.grant))
 
     def _drain_wss(self, sess: ClientSession, now: float) -> None:
@@ -1273,6 +1391,8 @@ class PureViewServer:
                                         or sess.last_acked_seq >= sess.last_sent_seq):
                 return
             await sess.ws.send(pkt)
+            if sess.comparison and not sess.comparison.key_seq and pkt[1] & 1:
+                sess.comparison.key_seq = struct.unpack_from(">I", pkt, 2)[0]
             sess.sent_frames += 1
             sess.window_sent += 1
         except Exception:
@@ -1350,8 +1470,9 @@ class PureViewServer:
         """Dedicated low-latency control/input/ACK WebSocket completely isolated from video traffic."""
         self._configure_low_latency_socket(ws)
         sess = self._sessions_by_id.get(sid)
-        # Account-authenticated mobile clients have one pinned TLS socket.
-        if sess is None or (sess.grant and sess.grant.policy == "account"):
+        # Account and mobile comparison clients use one pinned TLS socket
+        # for both ACKs and transport decisions.
+        if sess is None or sess.mobile_compare or (sess.grant and sess.grant.policy == "account"):
             await ws.close(4003, "Invalid session")
             return
         sess.ctrl_ws = ws
@@ -1551,6 +1672,7 @@ class PureViewServer:
         if self._can_offer_mobile(sess, auth):
             sess.mobile = MobileVideo(_UdpPacer())
             sess.mobile_recovery = sess.mobile_annex_b and auth.get("mobile_recovery") == 1
+            sess.mobile_compare = sess.mobile_recovery and auth.get("mobile_compare") == 1
         self.clients[ws] = sess
         self._sessions_by_id[sess.session_id] = sess
         log.info("Client connected from %s (%s, mode=%s, total=%d)", client_name, ip, mode, len(self.clients))
@@ -1716,6 +1838,8 @@ class PureViewServer:
             })
         elif mtype in ("mobile_retry", "mobile_cancel", "mobile_promote") and reply_ws is sess.ws:
             await self._mobile_retry(sess, msg)
+        elif mtype in ("mobile_compare", "mobile_choose_wss", "mobile_keep_udp") and reply_ws is sess.ws:
+            await self._mobile_compare(sess, msg)
         elif mtype == "mobile_nack":
             if (reply_ws is sess.ws and not self._stopping and self.clients.get(sess.ws) is sess
                     and sess.mobile is not None and sess.last_init is not None

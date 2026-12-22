@@ -6,6 +6,7 @@ import static org.junit.Assert.*;
 
 public class MobileRecoveryTest {
     private final MobileRecovery recovery = new MobileRecovery();
+    private final VideoOverlap overlap = new VideoOverlap();
 
     private static byte[] sample(boolean key, int seq, int capture) {
         return ByteBuffer.allocate(24).put((byte)1).put((byte)(key ? 1 : 0))
@@ -37,38 +38,76 @@ public class MobileRecoveryTest {
 
     @Test public void wssAheadHasNoDuplicateKeyOrSequenceGap() {
         recovery.arm(4, 0, 1);
-        recovery.wss(sample(true, 102, 70));
-        recovery.wss(sample(false, 103, 71));
-        assertFalse(recovery.promote(sample(false, 2, 71), 4, 2));
-        assertFalse(recovery.promote(sample(true, 1, 69), 4, 2));
-        assertFalse(recovery.promote(sample(true, 1, 70), 3, 2));
-        assertTrue(recovery.promote(sample(true, 1, 70), 4, 2));
-        assertFalse(recovery.deliver(sample(true, 1, 70)));
-        assertFalse(recovery.deliver(sample(false, 2, 71)));
+        overlap.deliver(sample(true, 102, 70));
+        overlap.deliver(sample(false, 103, 71));
+        assertFalse(overlap.join(sample(false, 2, 71)));
+        assertFalse(overlap.join(sample(true, 1, 69)));
+        assertFalse(recovery.promote(3, 2));
+        assertTrue(recovery.promote(4, 2) && overlap.join(sample(true, 1, 70)));
+        assertFalse(overlap.deliver(sample(true, 1, 70)));
+        assertFalse(overlap.deliver(sample(false, 2, 71)));
         byte[] next = sample(false, 3, 72);
-        assertTrue(recovery.deliver(next));
+        assertTrue(overlap.deliver(next));
         assertArrayEquals(sample(false, 104, 72), next);
         byte[] key = sample(true, 4, 73);
-        assertTrue(recovery.deliver(key));
+        assertTrue(overlap.deliver(key));
         assertArrayEquals(sample(true, 4, 73), key);
         assertFalse(recovery.request(120_000));
     }
 
     @Test public void udpAheadFirstKeyGoesStraightToDecoderAndLateAbortRearms() {
         recovery.arm(1, 1, 1);
-        recovery.wss(sample(true, 100, 40));
+        overlap.deliver(sample(true, 100, 40));
         assertTrue(recovery.request(4001));
         assertTrue(recovery.accept(1, 1, 4010));
         byte[] key = sample(true, 1, 41);
-        assertTrue(recovery.promote(key, 1, 5000));
-        assertTrue(recovery.deliver(key));
+        assertTrue(recovery.promote(1, 5000) && overlap.join(key));
+        assertTrue(overlap.deliver(key));
         recovery.aborted(5400);
         assertFalse(recovery.request(13_399));
         assertTrue(recovery.request(13_400));
         assertTrue(recovery.accept(1, 1, 13_500));
-        assertTrue(recovery.promote(sample(true, 1, 45), 1, 14_500));
+        assertTrue(recovery.promote(1, 14_500) && overlap.join(sample(true, 1, 45)));
         recovery.disable();
         recovery.arm(1, 1, 40_000);
         assertTrue(recovery.request(44_000));
+    }
+
+    @Test public void trialNeedsContiguousFramesAndElapsedTime() {
+        VideoOverlap.Trial trial = new VideoOverlap.Trial();
+        for (int i = 0; i < 6; i++) trial.add(sample(i == 0, i + 1, i), i * 20);
+        assertFalse(trial.ready());
+        trial.add(sample(false, 7, 6), 120);
+        assertTrue(trial.ready());
+        assertEquals(50, trial.fps());
+        assertEquals(20, trial.gap());
+        trial.add(sample(false, 9, 8), 130);
+        assertTrue(trial.failed);
+        assertFalse(trial.ready());
+    }
+
+    @Test public void stallAndMissingKeyCannotWinEvenWithFastLaterFrames() {
+        VideoOverlap.Trial trial = new VideoOverlap.Trial();
+        trial.add(sample(false, 1, 0), 0);
+        assertTrue(trial.failed);
+        trial = new VideoOverlap.Trial();
+        trial.add(sample(true, 1, 0), 0);
+        trial.add(sample(false, 2, 1), 170);
+        assertTrue(trial.failed);
+    }
+
+    @Test public void twoWayJoinCanUseSameGopWithDifferentWireSequences() {
+        overlap.deliver(sample(true, 4, 10));
+        overlap.deliver(sample(false, 5, 11));
+        assertTrue(overlap.join(sample(true, 100, 10)));
+        assertFalse(overlap.deliver(sample(false, 101, 11)));
+        byte[] wss = sample(false, 102, 12);
+        assertTrue(overlap.deliver(wss));
+        assertEquals(6, ByteBuffer.wrap(wss).getInt(2));
+        assertTrue(overlap.join(sample(true, 1, 10)));
+        assertFalse(overlap.deliver(sample(false, 3, 12)));
+        byte[] udp = sample(false, 4, 13);
+        assertTrue(overlap.deliver(udp));
+        assertEquals(7, ByteBuffer.wrap(udp).getInt(2));
     }
 }

@@ -55,6 +55,19 @@ public final class TouchControllerTest implements TouchController.Listener {
         assertArrayEquals(InputPackets.button(0, false), packets.get(3));
     }
 
+    @Test public void quickButtonDragUsesAdjustedSpeedWithoutChangingButtonState() {
+        TouchController.Pad pad = new TouchController.Pad(this::send);
+        pad.setSensitivity(50);
+        pad.button(0, true);
+        pad.begin(100, 100, 500, 300, 5, 1);
+        pad.move(120, 90);
+        pad.button(0, false);
+        assertEquals(3, packets.size());
+        assertArrayEquals(InputPackets.button(0, true), packets.get(0));
+        assertArrayEquals(InputPackets.relative(14, -7), packets.get(1));
+        assertArrayEquals(InputPackets.button(0, false), packets.get(2));
+    }
+
     @Test public void noActionsBeforePlaybackDuringZoomOrAfterDisconnect() {
         blocked();
         controller.setPlaying(true);

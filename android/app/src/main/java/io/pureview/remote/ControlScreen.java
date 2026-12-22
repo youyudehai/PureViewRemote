@@ -66,7 +66,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final Runnable videoDeadline = this::videoLate;
     private final Runnable statsTick = this::showStats;
     private long statsStartMs, previousTexture = Long.MIN_VALUE;
-    private int updates;
+    private int updates, longestGap;
+    private long lastUpdate;
 
     ControlScreen(MainActivity ui, Pairing pc, DeviceCode firstContact, AccountTrust trust, long startedAt) {
         if ((pc == null) == (firstContact == null)) throw new IllegalArgumentException();
@@ -149,6 +150,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         shortcuts = deck.button(pointers, "快捷操作", this::togglePad);
         shortcuts.setEnabled(false);
         highlightPointer();
+
+        RemoteSettings.sensitivity(ui, deck.row(), WHITE, RemoteDeck.SKY, 0xff354e75, input::setSensitivity);
 
         deck.label("悬浮工具");
         LinearLayout more = deck.row();
@@ -656,8 +659,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             if (videoWidth > 0) title.setText(sourceTitle());
             adaptive.newTransport();
         }
-        updates = 0;
-        statsStartMs = elapsedRealtime();
+        updates = longestGap = 0;
+        lastUpdate = statsStartMs = elapsedRealtime();
         statsUdp = udp;
         receivedAtTick = socket.receivedFrames();
         lostAtTick = socket.lostFrames();
@@ -686,6 +689,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         String loss = count + gaps > 0
                 ? String.format(Locale.ROOT, "%.1f%%", gaps * 100.0 / (count + gaps)) : "—";
         int delay = updates == 0 ? -1 : current.receiveToDecodeMs();
+        int displayGap = Math.max(longestGap, (int)Math.min(5000, now - lastUpdate));
+        longestGap = 0;
+        socket.playback(statsUdp, elapsed, count, gaps, updates, displayGap, delay, video.config.optInt("fps", 60));
         socket.fileMedia.sample(System.nanoTime() / 1_000_000L, rtt, count, gaps, updates, delay);
         String decoding = delay < 0 ? "—" : delay + " ms";
         metrics = fps + " FPS · RTT " + latency + "\n丢帧 " + loss + " · 收帧到解码 " + decoding;
@@ -792,6 +798,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                         + "\n\n智能模式优先铺满，裁切过多时显示完整画面。铺满屏幕会等比裁边，拉伸可能改变比例。"
                         + "\n\n点「平移」后单指拖动画面查看边缘，再点「结束平移」操作电脑。点「复位」恢复当前显示模式的初始比例。"
                         + "\n\n点「操作 → 固定快捷栏」保留键盘、鼠标、桌面和任务视图。先点电脑输入框，再点键盘输入文字。点「发送」后文字才会传到电脑。"
+                        + "\n\n「鼠标灵敏度」只调整触控板和快捷操作的指针移速。点「复位」恢复原速，电脑鼠标设置保持不变。"
                         + "\n\n点快捷栏「鼠标」可显示底部左右键和右侧滚轮。上下滑动滚轮或轻点两端可滚屏。按住左键，用另一指滑动可拖动窗口。点「编辑布局」可移动按键、调整大小和透明度。"
                         + "\n\n拖动设置按钮可换边。返回依次关闭面板和虚拟鼠标，再返回或切到后台会断开连接。")
                 .setPositiveButton("知道了", null).create());
@@ -914,7 +921,12 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
         if (authenticated && firstFrameMs < 0) firstFrameMs = elapsedRealtime() - startedAt;
         long stamp = texture.getTimestamp();
-        if (stamp != previousTexture || stamp == 0) updates++;
+        if (stamp != previousTexture || stamp == 0) {
+            updates++;
+            long now = elapsedRealtime();
+            if (lastUpdate > 0) longestGap = Math.max(longestGap, (int)Math.min(5000, now - lastUpdate));
+            lastUpdate = now;
+        }
         previousTexture = stamp;
     }
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {

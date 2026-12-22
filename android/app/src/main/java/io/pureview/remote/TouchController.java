@@ -91,6 +91,11 @@ public final class TouchController implements View.OnTouchListener {
         fitVideo(sourceWidth, sourceHeight);
     }
 
+    void setSensitivity(int percent) {
+        gesture.setSensitivity(percent);
+        pad.setSensitivity(percent);
+    }
+
     public void setFitMode(int value) {
         if (value < FILL || value > AUTO) throw new IllegalArgumentException();
         mode = value;
@@ -320,6 +325,8 @@ public final class TouchController implements View.OnTouchListener {
         }
 
         boolean held() { return held != 0; }
+
+        void setSensitivity(int percent) { motion.setSensitivity(percent); }
 
         void button(int id, boolean down) {
             if (id != 0 && id != 2) return;

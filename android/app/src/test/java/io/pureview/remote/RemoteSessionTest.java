@@ -336,6 +336,24 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         assertTrue(session.recoveryStatus().isEmpty());
     }
 
+    @Test public void changingQualityOnWssDoesNotCountAsAnotherUdpOutage() throws Exception {
+        begin("pin", "123456");
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("mobile_compare"));
+        ws.receive.onMessage(ws, OK);
+        ws.receive.onMessage(ws, new JSONObject().put("type", "mobile_wss").toString());
+        JSONObject init = new JSONObject(STREAM).put("mobile_recovery", 1)
+                .put("mobile_compare", 1).put("codec_id", 0);
+        for (int gen = 1; gen <= 2; gen++) {
+            init.put("generation", gen);
+            init.getJSONObject("stream").put("annex_b", true).put("codec", "avc1")
+                    .put("stream_gen", gen).put("width", gen * 960);
+            ws.receive.onMessage(ws, init.toString());
+            assertTrue(session.isNativeWss());
+            assertTrue(session.recoveryStatus().contains("重试 UDP"));
+        }
+        assertEquals(1, authenticated);
+    }
+
     @Test public void streamAndChangesExposeOnlyVideoState() throws Exception {
         begin("pin", "123456");
         ws.receive.onMessage(ws, OK);
