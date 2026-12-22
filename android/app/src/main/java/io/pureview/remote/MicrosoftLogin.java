@@ -367,6 +367,11 @@ final class MicrosoftLogin {
         return session.state.getLastAuthorizationResponse().request.state;
     }
 
+    AccountTrust.Route route(AccountTrust trust, Pairing known, Pairing cloud) throws Exception {
+        Session session = load();
+        return trust.route(session.id, binding(session, trust.version), key(false), known, cloud);
+    }
+
     AccountAccess.Grant resume(Session session, AccountTrust trust, Pairing known, Pairing cloud)
             throws AccountAccess.Failure {
         try {

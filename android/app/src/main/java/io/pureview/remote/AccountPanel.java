@@ -40,6 +40,7 @@ final class AccountPanel {
     private final MainActivity ui;
     private final LocalDirectory local;
     private final MicrosoftLogin login;
+    final DevicePreconnect preconnect;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private AccountPage page;
     private String progressNote = "", accountNote = "";
@@ -125,6 +126,7 @@ final class AccountPanel {
         this.ui = ui;
         local = new LocalDirectory(ui);
         login = new MicrosoftLogin(ui);
+        preconnect = new DevicePreconnect(ui, login, main);
         ui.profile().bind(login, false);
     }
 
@@ -191,7 +193,17 @@ final class AccountPanel {
                 valid && !fileCatalog && current(catalogVersion));
     }
 
+    void prepareRecent(RecentPairings history, List<HomeDevice> rows) {
+        if (!disposed && !busy && !open() && ui.deviceListVisible() && current(catalogVersion)) {
+            HomeDevice candidate = DevicePreconnect.recent(history, rows, this::hasTrust);
+            if (candidate != null && presence(candidate.id) != DevicePresence.State.OFFLINE) {
+                preconnect.visit(candidate, catalogVersion);
+            }
+        }
+    }
+
     private void clearCatalog() {
+        preconnect.leave();
         cancelPresence();
         acceptPresence(null);
         catalog = Collections.emptyList();
@@ -444,7 +456,10 @@ final class AccountPanel {
 
     boolean hasTrust(HomeDevice row) { return row.account && login.hasTrust(row.id); }
 
-    void forgetTrust(String did) { login.forgetTrust(did); }
+    void forgetTrust(String did) {
+        preconnect.stop();
+        login.forgetTrust(did);
+    }
 
     void trustResult(HomeDevice row, AccountTrust trust) {
         if (row != null && row.id.equals(trust.deviceId) && current(trust.version) && validOrigin(row))
@@ -478,6 +493,7 @@ final class AccountPanel {
             ui.directoryMessage("请先核对电脑身份并扫码配对，或刷新设备列表。");
             return;
         }
+        if (choice != Method.ACCOUNT || reverify || !preconnect.targets(row.id)) preconnect.stop();
         if (choice == Method.ACCOUNT) {
             if (device == null || !current(catalogVersion)) {
                 clearCatalog();
@@ -562,6 +578,7 @@ final class AccountPanel {
 
         private void authorizeRequest(MicrosoftLogin.Session session) {
             if (!active() || !session.appFolder) { finish(null, SIGN_IN); return; }
+            preconnect.stop();
             state.setText("正在通过 OneDrive 验证…");
             try {
                 login.access(session, token -> {
@@ -612,6 +629,8 @@ final class AccountPanel {
                 } else if (grant == null) ui.accountUnavailable(row, message);
                 else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret, trust, startedAt);
             } finally {
+                // If adopted, ownership has already moved to ControlScreen.
+                preconnect.stop();
                 ui.endLandscapeIfIdle();
             }
         }
@@ -623,6 +642,7 @@ final class AccountPanel {
 
         void cancel() {
             if (cancelled) return;
+            preconnect.stop();
             stopRequest();
             ui.endLandscapeIfIdle();
         }
@@ -813,6 +833,7 @@ final class AccountPanel {
     void refresh() {
         if (disposed || busy || !linked()) return;
         if (login.waiting()) { show(); return; }
+        preconnect.leave();
         progress();
         cancelPresence();
         loading = true;
@@ -881,6 +902,7 @@ final class AccountPanel {
 
     void close() {
         disposed = true;
+        preconnect.stop();
         if (connection != null) connection.dismiss();
         leavePage();
         nextRedirect = null;

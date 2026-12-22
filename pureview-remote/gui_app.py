@@ -6,6 +6,10 @@ import sys
 
 # The single-file EXE also hosts the isolated F8 dialog. Start it before
 # importing the launcher, networking, capture and media stacks.
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--viewer-files":
+    from file_window import run_panel
+    raise SystemExit(run_panel(int(sys.argv[2])))
+
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--viewer-settings":
     from viewer_settings import run_panel
     raise SystemExit(run_panel(int(sys.argv[2])))
@@ -46,6 +50,7 @@ from pairing import (
     parse_connect_token,
 )
 from paths import RESOURCE_DIR
+from preconnect import Preconnect
 from server import PureViewServer
 from tray_icon import TrayIcon
 from version_info import PRODUCT_NAME, VERSION
@@ -350,7 +355,8 @@ class _DeviceRow(Surface):
             part.bind("<Double-Button-1>", lambda event: connect())
 
     def set_status(self, status):
-        text, fg = {"online": ("● 在线", SUCCESS), "offline": ("● 离线", MUTED)}.get(status, ("○ 未知", MUTED))
+        text, fg = {"online": ("● 在线", SUCCESS), "offline": ("● 离线", MUTED),
+                    "warming": ("◌ 预连接中", ACCENT), "ready": ("● 已就绪", SUCCESS)}.get(status, ("○ 未知", MUTED))
         if text != self.status["text"]:
             self.status.configure(text=text, fg=themed(self, fg))
 
@@ -365,6 +371,8 @@ class _DeviceRow(Surface):
 
 
 class PureViewGUI:
+    _preconnect = None
+
     def __init__(self) -> None:
         enable_dpi_awareness()
         self.config = AppConfig.load(CONFIG_PATH)
@@ -392,6 +400,7 @@ class PureViewGUI:
                 pass
 
         self._build_ui()
+        self._preconnect = Preconnect(self)
         self._devices().start()
 
         self.host = _HostEngine(
@@ -579,6 +588,7 @@ class PureViewGUI:
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=36, fill=CARD, radius=11).pack(side="right")
         self.btn_theme = self._action(header, "浅色模式", self._switch_theme, symbol="sun", pixels=36, fill=CARD, radius=11)
         self.btn_theme.pack(side="right", padx=p(9))
+        self._action(header, "文件收发", self._file_folders, pixels=36, fill=CARD, radius=11).pack(side="right")
         self.lbl_hw = self._caption(header, "正在读取显示设备…", anchor="e", width=1)
         self.lbl_hw.pack(side="right", fill="x", expand=True, padx=p(10))
         self._hardware = ()
@@ -1299,6 +1309,10 @@ class PureViewGUI:
         if cleaned != self.config.pin:
             self._request_access_change(False, cleaned)
 
+    def _file_folders(self):
+        from file_window import host_folders
+        host_folders(self)
+
     def _set_password(self) -> None:
         if self._changing_access or self._exiting:
             return
@@ -1569,7 +1583,8 @@ class PureViewGUI:
         # Query only the snapshot supplied on Tk, never ping from a widget.
         center = getattr(self, "_device_center", None)
         for row in self._device_rows:
-            row.set_status(center.device_status(row.did) if center else "unknown")
+            prepared = self._preconnect.status(row.did) if self._preconnect and self._home_mode == "synced" else None
+            row.set_status(prepared or (center.device_status(row.did) if center else "unknown"))
 
     def _synced_row(self, center, did, name):
         provider = center.state.mode
@@ -1752,13 +1767,15 @@ class PureViewGUI:
             enable_kcp=self.config.easytier.enable_kcp,
             on_status=lambda state, msg: self._client_status_from_thread(state, msg, client),
         )
-        self.client_tunnel = client
+        prepared = self._preconnect.take(client, attempt) if self._preconnect else None
+        self.client_tunnel = prepared or client
         self._connection_view(True, account=bool(account))
         self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
         self.var_target_pin.set("")
         self._saved_selection = None
         self.var_remember.set(False)
-        client.start(auto_open_window=True)
+        if prepared is None:
+            client.start(auto_open_window=True)
 
     def _reset_client(self) -> None:
         self._account_session = self._quick_attempt = None
@@ -1788,6 +1805,10 @@ class PureViewGUI:
                 return
             self.lbl_client_status.configure(text=msg, fg=themed(self.root, colors.get(state, MUTED)))
             if state == "authenticated":
+                attempt = getattr(self, "_quick_attempt", None)
+                if attempt:
+                    threading.Thread(target=attempt.mark_used, args=(self._devices().service,),
+                                     name="Recent-Trusted", daemon=True).start()
                 self._quick_attempt = None
                 # Failed attempts retain the choice. Never consume a later
                 # selection made while this viewer was waiting for approval.
@@ -2042,6 +2063,7 @@ class PureViewGUI:
         )
         dual_stack = tk.BooleanVar(value=current.dual_stack)
         shanghai = tk.BooleanVar(value=current.shanghai_relay)
+        preconnect = tk.BooleanVar(value=self.config.preconnect)
 
         peers_card = Surface(body)
         peers_card.pack(fill="x")
@@ -2099,8 +2121,10 @@ class PureViewGUI:
                 bd=0,
                 cursor="hand2",
             ).pack(in_=options, anchor="w", padx=inset, pady=(gap, p(3)))
-            self._caption(options, detail, justify="left").pack(anchor="w", padx=inset, pady=(0, gap))
+            if detail:
+                self._caption(options, detail, justify="left").pack(anchor="w", padx=inset, pady=(0, gap))
 
+        option("自动预连接最近使用的信任设备", "", preconnect, "preconnect")
         option("扩展直连  ·  IPv4 / IPv6", "允许多网卡尝试直连。检测到代理 TUN 时沿用原策略。",
                dual_stack, "dual_stack")
         tk.Frame(options, bg=BORDER, height=1).pack(fill="x", padx=inset)
@@ -2108,7 +2132,7 @@ class PureViewGUI:
                f"{SHANGHAI_RELAY}  ·  带宽未公布，延迟可能波动。\n"
                "勾选后将连接此第三方节点，请在两端同时启用。",
                shanghai, "shanghai")
-        self._caption(body, "修改后将重启本机组网服务，控制端下次连接时生效。").pack(anchor="w")
+        self._caption(body, "修改节点或直连选项会重启本机组网服务，控制端下次连接时生效。").pack(anchor="w")
 
         def addresses():
             return list(
@@ -2163,6 +2187,11 @@ class PureViewGUI:
                     parent=dlg,
                 )
                 return
+            changed = self.config.preconnect != preconnect.get()
+            if changed or chosen != self.config.easytier:
+                self.config.preconnect = preconnect.get()
+                if self._preconnect:
+                    self._preconnect.clear()
             if chosen != self.config.easytier:
                 self._log_from_thread("正在后台应用节点设置…")
                 self.host.save_settings(
@@ -2171,6 +2200,8 @@ class PureViewGUI:
                     dual_stack=chosen.dual_stack,
                     shanghai=chosen.shanghai_relay,
                 )
+            elif changed:
+                self.host.save_settings()
             dlg.destroy()
 
         def reset():
@@ -2213,6 +2244,8 @@ class PureViewGUI:
             return
         self.root.deiconify()
         self.root.lift()
+        if self._preconnect:
+            self._preconnect.update()
         if self._approval_window is not None:
             self._approval_window.lift()
 
@@ -2229,6 +2262,8 @@ class PureViewGUI:
             return
         self.show_pin = False
         self._render_pin()
+        if self._preconnect:
+            self._preconnect.clear()
         if self.tray.available:
             self.root.withdraw()
         else:
@@ -2239,6 +2274,8 @@ class PureViewGUI:
         if self._exiting:
             return
         self._exiting = True
+        if self._preconnect:
+            self._preconnect.clear()
         if getattr(self, "_device_center", None):
             self._device_center.stop()
         if getattr(self, "_diagnostics", None):
@@ -2257,6 +2294,7 @@ class PureViewGUI:
 
         def finish():
             waiting = (not stop.done() or (client_stop is not None and client_stop.is_alive())
+                       or (self._preconnect and self._preconnect.closing())
                        or any(not future.done() for future in getattr(self, "_history_jobs", ())))
             if waiting and time.monotonic() < deadline:
                 self.root.after(50, finish)
@@ -2416,6 +2454,17 @@ def _run_self_test() -> int:
             demo._paint_theme()
             root.update_idletasks()
         assert demo._brand.width() > 0
+        # The file dialog gets only a private pipe, never needs to open a
+        # host folder, socket, or chooser as part of the build self-test.
+        from file_window import Files
+        from file_client import Operation
+        assert callable(Operation.run)
+        panel = tk.Toplevel(root)
+        panel.withdraw()
+        files = Files(panel, {}, None)
+        root.update_idletasks()
+        assert str(files.upload.cget("state")) == "disabled"
+        checks.append("file_window_ok=True")
         root.destroy()
         checks.append("gui_tk_pil_ok=True")
 

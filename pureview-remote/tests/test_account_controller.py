@@ -139,10 +139,11 @@ class AccountTunnelTests(unittest.TestCase):
 
 
 class AccountProofTests(unittest.TestCase):
-    def exchange(self, *replies, **options):
+    def exchange(self, *replies, files_port=0, **options):
         with (patch.object(viewer.socket, "socket"), patch.object(viewer, "disable_udp_connreset"),
               patch.object(viewer, "_detect_preferred_hwaccel", return_value=None)):
             v = viewer.NativeRemoteViewer(*TARGET, "", account_key=KEY, device_id=DEVICE, **options)
+        v._files_port = files_port
         self.events = []
         self.c = client(on_account_trusted=lambda: self.events.append("saved"),
                         on_status=lambda state, _: self.events.append(state), **options)
@@ -156,6 +157,34 @@ class AccountProofTests(unittest.TestCase):
         self.c._viewer_active()
         packets = [call.args[0] for call in v.sock.sendto.call_args_list]
         return v, [json.loads(pkt[3:]) for pkt in packets if pkt[2] == viewer.C_AUTH]
+
+    def test_file_proof_is_only_for_tls_and_not_in_udp_or_settings(self):
+        from file_channel import proof_bytes
+        pin = "a" * 43 + "="
+        raw = response(viewer.S_AUTH_PENDING, dict(type="auth_challenge", proof_mode="account",
+                                                   device_id=DEVICE, nonce=NONCE, files_pin=pin))
+        v, sent = self.exchange(raw, response(viewer.S_AUTH_OK, {"files_v": 1}), files_port=18343,
+                                account_resume=True)
+        self.assertTrue(v.authenticated)
+        self.assertEqual(sent[0]["files_v"], 1)
+        proof = v._files_options["proof"]
+        KEY.public_key().verify(bytes.fromhex(proof), proof_bytes(NONCE, pin))
+        self.assertNotIn(proof, json.dumps(sent))
+        self.assertNotIn(proof, json.dumps(v._settings_initial()))
+        self.assertNotIn(SEED, str(v._files_options))
+        self.assertIsNone(v._account_key)
+        with patch.object(viewer, "SettingsSession") as create:
+            v._settings_command({"op": "files"}, {})
+            self.assertTrue(create.call_args.kwargs["files"])
+            self.assertEqual(create.call_args.args[0]["port"], 18343)
+            v._open_files()
+            create.assert_called_once()
+
+    def test_legacy_host_missing_file_support_preserves_video(self):
+        v, _ = self.exchange(challenge("account"), response(viewer.S_AUTH_OK), files_port=18343,
+                             account_resume=True)
+        self.assertTrue(v.authenticated)
+        self.assertIsNone(v._files_options)
 
     def test_first_frame_time_uses_actual_presentation_and_is_reported_once(self):
         v, _ = self.exchange(challenge("account"), response(viewer.S_AUTH_OK), account_resume=True)

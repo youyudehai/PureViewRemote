@@ -10,6 +10,15 @@ public final class AuthProofTest {
     private static final String NONCE = "abababababababababababababababababababababababababababababababab";
     private final Pairing target = Pairing.parse(PairingTest.LINK);
 
+    static void assertSameFields(JSONObject first, JSONObject second) throws org.json.JSONException {
+        assertEquals(first.length(), second.length());
+        java.util.Iterator<String> names = first.keys();
+        while (names.hasNext()) {
+            String name = names.next();
+            assertEquals(first.get(name), second.get(name));
+        }
+    }
+
     private JSONObject challenge() throws org.json.JSONException {
         return new JSONObject().put("type", "auth_challenge").put("device_id", target.deviceId)
                 .put("proof_mode", "password").put("nonce", NONCE);
@@ -26,7 +35,7 @@ public final class AuthProofTest {
         assertEquals("610d567d819a3f87cd97486969305c35ed86aa9647fc2aa4ad36b7b36b87772e"
                    + "ec3b9a133b67caa2df991a8445b3a7f7bee8764e491f7e96435cffbb0392910d",
                    answer.remove("signature"));
-        assertEquals(initial.toString(), answer.toString());
+        AuthProofTest.assertSameFields(initial, answer);
         assertFalse(initial.toString().contains(PASSWORD));
         assertThrows(IllegalStateException.class, () -> proof.respond(challenge()));
     }

@@ -138,6 +138,21 @@ final class SessionPreferences {
                 .putFloat("dock_height", anchor.fraction()).apply();
     }
 
+    static boolean preconnect(Context context) {
+        try { return storage(context).getBoolean("preconnect", true); }
+        catch (ClassCastException malformed) { return false; }
+    }
+
+    static boolean allowMetered(Context context) {
+        try { return storage(context).getBoolean("preconnect_metered", false); }
+        catch (ClassCastException malformed) { return false; }
+    }
+
+    static void rememberPreconnect(Context context, boolean enabled, boolean metered) {
+        storage(context).edit().putBoolean("preconnect", enabled)
+                .putBoolean("preconnect_metered", metered).apply();
+    }
+
     static void resetInput(Context ui) {
         storage(ui).edit().remove("dock_right").remove("dock_height")
                 .remove("quick").remove("relative_input").remove("trackpad").apply();

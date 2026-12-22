@@ -73,8 +73,34 @@ final class AccountTrust {
 
     boolean resuming() { return publicKey == null; }
 
+    // A speculative route never materializes the signing seed as a String.
+    static final class Route {
+        final Pairing pc;
+        final String secret;
+
+        Route(Pairing pc, String secret) {
+            this.pc = pc;
+            this.secret = secret;
+        }
+    }
+
+    private interface Reader<T> {
+        T read(Pairing pc, String meshSecret, byte[] plain);
+    }
+
+    Route route(String client, String state, SecretKey key, Pairing known, Pairing cloud)
+            throws GeneralSecurityException, AccountAccess.Failure {
+        return unseal(client, state, key, known, cloud, (pc, secret, plain) -> new Route(pc, secret));
+    }
+
     AccountAccess.Grant open(String client, String state, SecretKey key, Pairing known, Pairing cloud)
             throws GeneralSecurityException, AccountAccess.Failure {
+        return unseal(client, state, key, known, cloud,
+                (pc, secret, plain) -> new AccountAccess.Grant(pc, AuthProof.hex(plain, 32), secret));
+    }
+
+    private <T> T unseal(String client, String state, SecretKey key, Pairing known, Pairing cloud,
+                         Reader<T> reader) throws GeneralSecurityException, AccountAccess.Failure {
         if (!resuming() || sealed == null || sealed.length() > 256) throw new GeneralSecurityException();
         String[] parts = sealed.split("\\.", -1);
         if (parts.length != 2) throw new GeneralSecurityException();
@@ -89,7 +115,7 @@ final class AccountTrust {
             Pairing pc = Pairing.mesh(deviceId, Integer.parseInt(fields[1]), fields[2]);
             if (pc.port > 65534 || !matches(pc, known) || !matches(pc, cloud))
                 throw new AccountAccess.Failure("电脑证书或设备信息已变更。请先核对电脑身份，再重新配对。");
-            return new AccountAccess.Grant(pc, AuthProof.hex(plain, 32), fields[0]);
+            return reader.read(pc, fields[0], plain);
         } finally {
             Arrays.fill(plain, (byte) 0);
         }

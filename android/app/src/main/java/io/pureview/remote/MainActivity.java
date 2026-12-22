@@ -39,6 +39,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static io.pureview.remote.HomeDevice.Method;
 import static io.pureview.remote.MainTabs.Tab;
@@ -124,7 +125,10 @@ public final class MainActivity extends Activity {
     }
 
     void openSettings() {
-        if (tabs != null && control == null) RemoteSettings.show(this);
+        if (tabs != null && control == null) {
+            directory.preconnect.leave();
+            RemoteSettings.show(this);
+        }
     }
 
     Drawable icon(int resource, int color) {
@@ -321,6 +325,7 @@ public final class MainActivity extends Activity {
     }
 
     private void mount(Tab tab, View content) {
+        if (tab != Tab.DEVICES) directory.preconnect.leave();
         if (tab != Tab.ACCOUNT) directory.leavePage();
         if (root.getWindowToken() != null)
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
@@ -362,7 +367,10 @@ public final class MainActivity extends Activity {
     }
 
     void updateDevices() {
-        if (devices != null && control == null && !isDestroyed()) devices.display(recent);
+        if (devices == null || control != null || isDestroyed()) return;
+        List<HomeDevice> rows = directory.rows(recent);
+        directory.prepareRecent(recent, rows);
+        devices.display(rows);
     }
 
     void directoryMessage(String message) {
@@ -520,6 +528,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (control != null && control.fileResult(request, result, data)) return;
         if (profile.result(request, result, data)) return;
         if (directory.result(request, result, data)) return;
         IntentResult scanned = IntentIntegrator.parseActivityResult(request, result, data);
@@ -611,6 +620,8 @@ public final class MainActivity extends Activity {
         deviceChooser = check;
         present(check);
     }
+
+    boolean deviceListVisible() { return atHome() && dialog == null; }
 
     boolean atHome() {
         return devices != null && control == null && resumed && !isFinishing() && !isDestroyed();
@@ -784,7 +795,11 @@ public final class MainActivity extends Activity {
         // local unlock, directory-version check and target pin comparison.
         MeshLink.Opening opening = null;
         if (trust != null && trust.resuming() && "account".equals(authMode)) {
-            opening = new MeshLink(getApplicationContext(), pc).prepareTrusted(trust, value);
+            opening = directory.preconnect.take(trust, pc);
+            if (opening == null) opening = new MeshLink(getApplicationContext(), pc).prepareTrusted(trust, value);
+            else pc = opening.pairing();
+        } else {
+            directory.preconnect.stop();
         }
         try {
             mountControl(pc, firstContact, authMode, value, trust, startedAt, opening);
@@ -846,6 +861,7 @@ public final class MainActivity extends Activity {
             if (deviceChooser == window) deviceChooser = null;
             if (dialog != window) return;
             dialog = null;
+            if (atHome()) root.post(this::updateDevices);
             if (immersive != null && !isDestroyed()) immersive.hide();
         });
         window.show();
@@ -860,7 +876,7 @@ public final class MainActivity extends Activity {
     void dismissDialog() { if (dialog != null) dialog.dismiss(); }
 
     void license() {
-        StringBuilder text = new StringBuilder("跨网仅转发本次远控连接。切到后台或断开时，内置组网随之关闭。\n\n");
+        StringBuilder text = new StringBuilder("设备页可为最近的信任电脑预先组网，点击后才开始远控。切到后台时停止预连接。\n\n");
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
                 getAssets().open("easytier.txt"), StandardCharsets.UTF_8))) {
             for (String line; (line = r.readLine()) != null;) text.append(line).append('\n');
@@ -880,13 +896,16 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (control == null) directory.preconnect.leave();
         directory.resumed();
+        updateDevices();
         if (manualOrigin != null && !directory.validOrigin(manualOrigin))
             home("登录状态或设备信息已更改，请重新选择电脑。");
     }
 
     @Override protected void onPause() {
         resumed = false;
+        directory.preconnect.stop();
         if (control != null) control.releaseInput();
         super.onPause();
     }
@@ -894,7 +913,8 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         directory.stopped();
         if (deviceChooser != null) deviceChooser.dismiss();
-        disconnect(control, "已在进入后台时断开连接。");
+        if (control != null && !control.pauseForFiles())
+            disconnect(control, "已在进入后台时断开连接。");
         if (secret != null) secret.setText("");
         super.onStop();
     }

@@ -1,4 +1,4 @@
-"""Private F8 window channel. No pickle, network listener or session credentials."""
+"""Private child window channels. The F8 form never receives file credentials."""
 from __future__ import annotations
 
 import json
@@ -40,11 +40,11 @@ def open_child(handle):
     return Connection(handle)
 
 
-def _launch(handle):
+def _launch(handle, option="--viewer-settings"):
     cmd = [sys.executable]
     if not is_frozen():
         cmd.append(str(RESOURCE_DIR / "gui_app.py"))
-    cmd.extend(("--viewer-settings", str(handle)))
+    cmd.extend((option, str(handle)))
     if os.name != "nt":
         return subprocess.Popen(cmd, pass_fds=(handle,), close_fds=True)
     info = subprocess.STARTUPINFO()
@@ -60,7 +60,8 @@ def _launch(handle):
 class SettingsSession:
     """One Tk process per open. SDL only drains a bounded in-memory queue."""
 
-    def __init__(self, initial, status):
+    def __init__(self, initial, status, *, files=False):
+        self.files = files
         self.initial = initial
         self._status = status
         self._commands = Queue(maxsize=32)
@@ -101,7 +102,8 @@ class SettingsSession:
             parent, child = Pipe()
             with parent:
                 with child:
-                    self.proc = _launch(child.fileno())
+                    self.proc = (_launch(child.fileno(), "--viewer-files") if self.files
+                                 else _launch(child.fileno()))
                 send(parent, self.initial)
                 while not self._stop.is_set():
                     if not parent.poll(0.08):

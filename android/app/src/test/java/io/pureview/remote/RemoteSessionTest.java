@@ -89,6 +89,39 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         ws.receive.onOpen(ws, null);
     }
 
+    @Test public void fileSocketRequiresAnAuthenticatedCapabilityAndClosesWithDesktop() throws Exception {
+        begin("pin", "123456");
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("files_v"));
+        assertFalse(session.filesEnabled());
+        assertThrows(java.io.IOException.class, session::newTransfer);
+        ws.receive.onMessage(ws, new JSONObject().put("type", "auth_ok")
+                .put("files_token", "ab".repeat(32)).toString());
+        assertTrue(session.filesEnabled());
+        FileTransfer files = session.newTransfer();
+        assertThrows(java.io.IOException.class, session::newTransfer);
+        files.close();
+        FileTransfer next = session.newTransfer();
+        session.close();
+        assertTrue(next.closed());
+        assertThrows(java.io.IOException.class, session::newTransfer);
+    }
+
+    @Test public void oldPcOrMalformedFilesTokenCannotCreateAFileChannel() throws Exception {
+        for (String token : new String[]{"", "no", "12".repeat(31), "AB".repeat(32), "aa".repeat(33)}) {
+            FakeSocket mock = new FakeSocket();
+            try (RemoteSession test = new RemoteSession(target, this, mock)) {
+                test.connect("pin", "123456");
+                assertTrue(mock.ready.await(3, TimeUnit.SECONDS));
+                mock.receive.onOpen(mock, null);
+                JSONObject ok = new JSONObject().put("type", "auth_ok");
+                if (!token.isEmpty()) ok.put("files_token", token);
+                mock.receive.onMessage(mock, ok.toString());
+                assertFalse(test.filesEnabled());
+                assertThrows(java.io.IOException.class, test::newTransfer);
+            }
+        }
+    }
+
     @Test public void requiresLocalGrantThenAcksFramesAndReleasesOnClose() throws Exception {
         begin("token", target.token);
         assertEquals(target.token, new JSONObject(ws.text.get(0)).getString("token"));

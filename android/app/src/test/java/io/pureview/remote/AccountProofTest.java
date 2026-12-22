@@ -39,7 +39,7 @@ public final class AccountProofTest {
             assertEquals("fe9fdbf1957ae6bb418ccf1e71e9a811ffa86dc42f07f019298c351592d22cf4"
                     + "a7dab8e9c797dd74a06fbdf959b33363fbd309edfcbd8cb7cc73cfd2ea1b6a08",
                     signed.remove("signature"));
-            assertEquals(first.toString(), signed.toString());
+            AuthProofTest.assertSameFields(first, signed);
             assertThrows(IllegalStateException.class, () -> auth.respond(challenge()));
             assertThrows(IllegalStateException.class, auth::initial);
         }

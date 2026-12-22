@@ -55,7 +55,7 @@ public final class AccountTrustTest {
             assertFalse(signed.toString().contains(SEED) || signed.toString().contains(MESH));
             signed.remove("signature");
             signed.remove("nonce");
-            assertEquals(initial.toString(), signed.toString());
+            AuthProofTest.assertSameFields(initial, signed);
         }
         // Saving a refreshed access token rotates the token ciphertext IV but
         // preserves the original interactive login (STATE).
@@ -140,5 +140,26 @@ public final class AccountTrustTest {
         Pairing changed = Pairing.mesh(PC.deviceId, PC.port, "B" + PC.pin.substring(1));
         assertThrows(AccountAccess.Failure.class, () -> cached.open(CLIENT, STATE, key, changed, PC));
         assertThrows(AccountAccess.Failure.class, () -> cached.open(CLIENT, STATE, key, PC, changed));
+    }
+
+    @Test public void preconnectUnlocksOnlyAnExistingPinnedRouteForTheSameLogin() throws Exception {
+        SecretKey key = key();
+        AccountTrust first = AccountTrust.prepare(FIRST, CLIENT, STATE, "v", key);
+        assertThrows(GeneralSecurityException.class, () -> first.route(CLIENT, STATE, key, PC, null));
+        AccountTrust trust = AccountTrust.resume(PC.deviceId, "v", first.sealed);
+        AccountTrust.Route route = trust.route(CLIENT, STATE, key, PC, PC);
+        assertEquals(PC.pin, route.pc.pin);
+        assertEquals(PC.port, route.pc.port);
+        assertEquals(MESH, route.secret);
+        assertThrows(GeneralSecurityException.class, () -> trust.route(CLIENT, "different", key, PC, null));
+        Pairing conflict = Pairing.mesh(PC.deviceId, PC.port, "B" + "A".repeat(42));
+        assertThrows(AccountAccess.Failure.class, () -> trust.route(CLIENT, STATE, key, PC, conflict));
+        assertThrows(AccountAccess.Failure.class, () -> trust.route(CLIENT, STATE, key, conflict, null));
+        assertTrue(DevicePreconnect.same(trust, AccountTrust.resume(PC.deviceId, "v", first.sealed)));
+        assertFalse(DevicePreconnect.same(trust, first));
+        assertFalse(DevicePreconnect.same(trust, null));
+        assertFalse(DevicePreconnect.same(trust, AccountTrust.resume(PC.deviceId, "new", first.sealed)));
+        assertFalse(DevicePreconnect.same(trust, AccountTrust.resume(PC.deviceId, "v", "replaced")));
+        assertFalse(DevicePreconnect.same(trust, AccountTrust.resume("87654321", "v", first.sealed)));
     }
 }

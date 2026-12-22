@@ -5,7 +5,9 @@ import java.io.File;
 import java.io.IOException;
 import java.net.BindException;
 import java.net.ConnectException;
+import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.SocketTimeoutException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -18,6 +20,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
@@ -84,27 +87,30 @@ public final class MeshLink implements AutoCloseable {
         }
     }
 
-    private ProcessBuilder command(String mode, String secret, int port) throws GeneralSecurityException {
-        String id = deviceId;
-        if (id.startsWith("PV")) id = id.substring(2);
-        String meshSecret;
+    private String networkId() {
+        return deviceId.startsWith("PV") ? deviceId.substring(2) : deviceId;
+    }
+
+    private String deriveSecret(String mode, String secret) throws GeneralSecurityException {
         if ("account".equals(mode)) {
             if (!AuthProof.validAccount(target, secret)) {
                 throw new IllegalArgumentException("本次账号授权无效，请刷新设备列表后重试。");
             }
             // The host already derived this value. The signing seed stays in the app.
-            meshSecret = secret.substring(64);
-        } else {
-            String pin;
-            if ("password".equals(mode)) {
-                pin = AuthProof.meshPin(deviceId, secret);
-            } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
-                pin = secret.trim();
-            } else {
-                throw new IllegalArgumentException("请输入授权码或连接密码。");
-            }
-            meshSecret = digest("pureview-et-sec-v2:" + id + ":" + pin, 12);
+            return secret.substring(64);
         }
+        String pin;
+        if ("password".equals(mode)) {
+            pin = AuthProof.meshPin(deviceId, secret);
+        } else if ("pin".equals(mode) && secret != null && !secret.trim().isEmpty() && secret.length() <= 256) {
+            pin = secret.trim();
+        } else {
+            throw new IllegalArgumentException("请输入授权码或连接密码。");
+        }
+        return digest("pureview-et-sec-v2:" + networkId() + ":" + pin, 12);
+    }
+
+    private ProcessBuilder command(String meshSecret, int port) throws GeneralSecurityException {
         ProcessBuilder builder = new ProcessBuilder(executable.getAbsolutePath(),
                 "--no-tun", "--use-smoltcp", "--no-listener", "--private-mode=true",
                 "--disable-encryption=false", "--disable-p2p=false", "--disable-upnp=true",
@@ -119,7 +125,7 @@ public final class MeshLink implements AutoCloseable {
         env.put("PUREVIEW_PARENT_PIPE", "1");
         // Match pairing.py without putting passwords, mesh secrets or routing
         // parameters in the command line, a file or application diagnostics.
-        env.put("ET_NETWORK_NAME", "pv2-" + digest("pureview-et-net-v2:" + id, 7));
+        env.put("ET_NETWORK_NAME", "pv2-" + digest("pureview-et-net-v2:" + networkId(), 7));
         env.put("ET_NETWORK_SECRET", meshSecret);
         env.put("ET_PEERS", PEERS);
         env.put("ET_STUN_SERVERS", STUN);
@@ -162,15 +168,58 @@ public final class MeshLink implements AutoCloseable {
      */
     final class Opening {
         private final CompletableFuture<Integer> port = new CompletableFuture<>();
-        private Opening(String grant) {
+        private volatile boolean claimed;
+        private Opening(String meshSecret, Consumer<Boolean> probe) {
             new Thread(() -> {
+                int number;
                 try {
-                    port.complete(openForwarder("account", grant));
+                    number = launch(() -> meshSecret, false).localPort;
                 } catch (Exception failure) {
                     port.complete(0);
+                    return;
                 }
+                port.complete(number);
+                if (probe != null && !claimed) probe.accept(reachable(number));
             }, "PureView-Link").start();
         }
+
+        // Same unauthenticated, three-byte reachability check as Windows.
+        // Never perform TLS, send a login or allocate a video session here.
+        private boolean reachable(int number) {
+            InetSocketAddress endpoint = new InetSocketAddress(LOCAL, number);
+            try (DatagramSocket socket = new DatagramSocket(new InetSocketAddress(LOCAL, 0))) {
+                socket.setSoTimeout(600);
+                DatagramPacket hello = new DatagramPacket(new byte[]{'P', 'V', 5}, 3, endpoint);
+                for (int i = 0; i < 8 && !claimed && forwarding(target, number); i++) {
+                    socket.send(hello);
+                    byte[] reply = new byte[4];
+                    DatagramPacket packet = new DatagramPacket(reply, reply.length);
+                    try {
+                        socket.receive(packet);
+                    } catch (SocketTimeoutException waiting) {
+                        continue;
+                    }
+                    if (endpoint.equals(packet.getSocketAddress()) && packet.getLength() == 3
+                            && reply[0] == 'P' && reply[1] == 'V' && reply[2] == (byte)0x87) return true;
+                }
+            } catch (IOException | SecurityException ignored) { /* User tap can start a fresh route. */ }
+            return false;
+        }
+
+        // The click re-opens the sealed record independently. Return the exact
+        // original object required by forwarding() after matching every field.
+        Pairing claim(Pairing pc) {
+            synchronized (MeshLink.this) {
+                if (claimed || cancelled.getCount() == 0 || (process != null && !process.isAlive())
+                        || pc == null || !pc.mesh || !pc.token.isEmpty() || !target.host.equals(pc.host)
+                        || !target.deviceId.equals(pc.deviceId) || !target.pin.equals(pc.pin)
+                        || target.port != pc.port) return null;
+                claimed = true;
+                return target;
+            }
+        }
+
+        Pairing pairing() { return target; }
 
         MeshLink link() { return MeshLink.this; }
 
@@ -184,7 +233,13 @@ public final class MeshLink implements AutoCloseable {
                 || !AuthProof.validAccount(target, grant)) {
             throw new IllegalArgumentException("请重新验证同账号。");
         }
-        return new Opening(grant);
+        return new Opening(grant.substring(64), null);
+    }
+
+    Opening preconnect(AccountTrust.Route route, Consumer<Boolean> probe) {
+        if (target == null || route.pc != target || !route.secret.matches("[0-9a-f]{24}")
+                || target.port > 65534 || probe == null) throw new IllegalArgumentException();
+        return new Opening(route.secret, probe);
     }
 
     synchronized boolean forwarding(Pairing pc, int port) {
@@ -206,7 +261,16 @@ public final class MeshLink implements AutoCloseable {
         return launch(mode, secret, true);
     }
 
+    private interface RouteSecret {
+        String derive() throws GeneralSecurityException;
+    }
+
     private Preview launch(String mode, String secret, boolean probe)
+            throws IOException, GeneralSecurityException, InterruptedException {
+        return launch(() -> deriveSecret(mode, secret), probe);
+    }
+
+    private Preview launch(RouteSecret secret, boolean probe)
             throws IOException, GeneralSecurityException, InterruptedException {
         synchronized (this) {
             if (started) throw new IllegalStateException("请新建组网连接。");
@@ -226,7 +290,7 @@ public final class MeshLink implements AutoCloseable {
                 try (ServerSocket tcp = new ServerSocket();
                      DatagramSocket udp = remotePort < 65535 ? new DatagramSocket(null) : null) {
                     port = reserve(tcp, udp);
-                    builder = command(mode, secret, port);
+                    builder = command(secret.derive(), port);
                     client = !probe || target == null ? null : RemoteSession.client(target, port);
                     break;
                 } catch (BindException busy) {

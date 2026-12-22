@@ -100,8 +100,8 @@ final class DeviceHome extends LinearLayout {
         directory.refresh();
     }
 
-    void display(RecentPairings recent) {
-        cards.rows = directory.rows(recent);
+    void display(List<HomeDevice> rows) {
+        cards.rows = rows;
         boolean empty = cards.rows.isEmpty(), linked = directory.linked();
         boolean loading = directory.loading(), waiting = directory.waitingForLogin();
         boolean canRefresh = linked && !waiting && !loading;
@@ -205,7 +205,9 @@ final class DeviceHome extends LinearLayout {
         DevicePresence.State state = presence(device);
         row.addView(badge(device, state));
         boolean concise = device.conflict || compact() || state == DevicePresence.State.UNKNOWN;
-        TextView source = ui.label(concise ? "" : device.subtitle, 13, theme.muted, false);
+        String route = directory.preconnect.status(device.id);
+        TextView source = route.isEmpty() ? ui.label(concise ? "" : device.subtitle, 13, theme.muted, false)
+                : ui.label(route, 13, theme.accent, true);
         source.setSingleLine();
         source.setEllipsize(TextUtils.TruncateAt.END);
         source.setPadding(dp(3), 0, 0, 0);

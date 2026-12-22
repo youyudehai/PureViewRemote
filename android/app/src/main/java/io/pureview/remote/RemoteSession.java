@@ -52,6 +52,9 @@ public final class RemoteSession implements AutoCloseable {
     private final MeshLink forwarder;
     private ScheduledFuture<?> handshakeDeadline;
     private OkHttpClient meshClient;
+    private WebSocket.Factory filesFactory;
+    private String filesToken;
+    private FileTransfer transfer;
     private boolean peerVerified;
     private int openingFailures;
     private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, job -> {
@@ -119,13 +122,19 @@ public final class RemoteSession implements AutoCloseable {
                     // Keep OkHttp's default SAN verifier and the same pinned trust
                     // manager. Record success before OkHttp writes its HTTP upgrade.
                     OkHttpClient pinned = client(target, loopbackPort);
+                    // File WSS uses the very same pin, SAN, host and loopback forwarding.
+                    // Only the main socket owns the initial retry handshake callback.
+                    filesFactory = pinned;
                     meshClient = pinned.newBuilder().hostnameVerifier((name, session) ->
                             pinned.hostnameVerifier().verify(name, session) && verified()).build();
                     openMesh(request);
                 } else {
                     WebSocket.Factory factory = transport != null ? transport : client(target, loopbackPort);
                     synchronized (this) {
-                        if (phase == Phase.OPENING) socket = factory.newWebSocket(request, incoming);
+                        if (phase == Phase.OPENING) {
+                            filesFactory = factory;
+                            socket = factory.newWebSocket(request, incoming);
+                        }
                     }
                 }
             } catch (GeneralSecurityException | RuntimeException failure) {
@@ -352,6 +361,8 @@ public final class RemoteSession implements AutoCloseable {
             synchronized (this) {
                 if (phase != Phase.AUTH) throw new GeneralSecurityException();
                 enrolled = auth.trustResult(msg);
+                Object token = msg.opt("files_token");
+                if (token instanceof String value && value.matches("[0-9a-f]{64}")) filesToken = value;
                 auth.close();
                 auth = null;
                 phase = Phase.ACTIVE;
@@ -392,6 +403,18 @@ public final class RemoteSession implements AutoCloseable {
                 }
             }
         }
+    }
+
+    synchronized boolean filesEnabled() {
+        return phase == Phase.ACTIVE && filesToken != null && filesFactory != null
+                && (forwarder == null || forwarder.forwarding(target, loopbackPort));
+    }
+
+    synchronized FileTransfer newTransfer() throws IOException {
+        if (!filesEnabled() || (transfer != null && !transfer.closed())) throw new IOException();
+        Request request = new Request.Builder().url("wss://" + target.host + ":" + target.port + "/ws/files").build();
+        transfer = new FileTransfer(filesFactory, request, filesToken);
+        return transfer;
     }
 
     public boolean isUdpVideo() { return generation >= 0; }
@@ -551,6 +574,10 @@ public final class RemoteSession implements AutoCloseable {
             if (phase == Phase.CLOSED) return;
             boolean active = phase == Phase.ACTIVE;
             phase = Phase.CLOSED;
+            filesToken = null;
+            filesFactory = null;
+            if (transfer != null) transfer.close();
+            transfer = null;
             stopVideo();
             if (auth != null) auth.close();
             auth = null;

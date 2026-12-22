@@ -221,6 +221,8 @@ class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     easytier: EasyTierConfig = field(default_factory=EasyTierConfig)
     recent_devices: list[dict[str, str]] = field(default_factory=list, repr=False)
+    preconnect: bool = True
+    file_transfer_enabled: bool = True
 
     @property
     def password_active(self) -> bool:
@@ -446,6 +448,8 @@ class AppConfig:
                     audio=audio,
                     easytier=easytier,
                     recent_devices=recent,
+                    preconnect=raw.get("preconnect", True) is True,
+                    file_transfer_enabled=raw.get("file_transfer_enabled", True) is True,
                 )
                 need_save = cfg.ensure_secrets() or recent != recent_raw
                 if (raw.get("require_approval") is not cfg.require_approval

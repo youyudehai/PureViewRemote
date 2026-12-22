@@ -68,7 +68,7 @@ final class AuthProof implements AutoCloseable {
 
     private JSONObject request() throws JSONException {
         return new JSONObject().put("type", "auth").put("mode", "webcodecs").put("mobile_video", 1)
-                .put("mobile_cursor", 1)
+                .put("mobile_cursor", 1).put("files_v", 1)
                 .put("client_name", "PureView Android").put("audio", false);
     }
 

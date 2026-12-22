@@ -106,6 +106,19 @@ final class RemoteSettings {
         }
         ui.add(session, sizes, 10);
 
+        LinearLayout routing = section(body, "智能预连接");
+        Switch warm = toggle(routing, "预连接最近的信任设备", SessionPreferences.preconnect(ui));
+        line(routing);
+        Switch data = toggle(routing, "允许移动数据和计费网络", SessionPreferences.allowMetered(ui));
+        data.setEnabled(warm.isChecked());
+        warm.setOnCheckedChangeListener((v, on) -> {
+            data.setEnabled(on);
+            SessionPreferences.rememberPreconnect(ui, on, data.isChecked());
+        });
+        data.setOnCheckedChangeListener((v, on) ->
+                SessionPreferences.rememberPreconnect(ui, warm.isChecked(), on));
+        ui.add(routing, ui.label("仅在设备页预连接 30 秒，点击后才开始远控。", 13, colors.muted, false), 3);
+
         LinearLayout display = section(body, "远控显示");
         toggle(display, "保持屏幕常亮", saved.awake, true);
         line(display);
@@ -177,6 +190,7 @@ final class RemoteSettings {
                     SessionPreferences.resetDisplay(ui);
                     SessionPreferences.resetQuality(ui);
                     SessionPreferences.resetInput(ui);
+                    SessionPreferences.rememberPreconnect(ui, true, false);
                     replace(SessionPreferences.DEFAULTS);
                 })
                 .setNegativeButton("取消", (d, i) -> show(ui))
@@ -230,7 +244,7 @@ final class RemoteSettings {
         parent.addView(divider, FILL, Math.max(1, ui.dp(1)));
     }
 
-    private void toggle(LinearLayout box, String label, boolean checked, boolean awake) {
+    private Switch toggle(LinearLayout box, String label, boolean checked) {
         Switch control = new Switch(ui);
         control.setText(label);
         control.setTextColor(colors.ink);
@@ -243,11 +257,15 @@ final class RemoteSettings {
         control.setTrackTintList(new ColorStateList(states, new int[]{
                 (colors.accent & 0xffffff) | 0x55000000, colors.edge}));
         control.setChecked(checked);
-        control.setOnCheckedChangeListener((v, on) -> {
+        ui.add(box, control, 0);
+        return control;
+    }
+
+    private void toggle(LinearLayout box, String label, boolean checked, boolean awake) {
+        toggle(box, label, checked).setOnCheckedChangeListener((v, on) -> {
             SessionPreferences now = SessionPreferences.read(ui);
             new SessionPreferences(now.theme, now.quality, now.trackpad,
                     awake ? on : now.awake, awake ? now.stats : on).save(ui);
         });
-        ui.add(box, control, 0);
     }
 }

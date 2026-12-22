@@ -403,6 +403,10 @@ class NativeRemoteViewer(ViewerPath):
         self.fullscreen = False
         self.pointer_locked = False
         self.mouse_sens = 1.0
+        self._files_port = 0
+        self._files_lan = False
+        self._files_options = None
+        self._files_panel = None
         self._settings_open = False
         self._settings: SettingsSession | None = None
         self._pending_clipboard_text: str | None = None
@@ -1204,6 +1208,9 @@ class NativeRemoteViewer(ViewerPath):
         auth = {"client_name": self.client_name, "audio": self.audio_enabled, "single_cursor": True}
         if self._relay_options and self._session_pipe is not None and self.host == "127.0.0.1":
             auth["path_v"] = 1
+        if self._files_port:
+            auth["files_v"] = 1
+        file_options = None
         requires_proof = self._password_mode or self._account_mode
         if self._account_mode:
             auth.update(proof_mode="account", public_key=access_keys.public_key_hex(self._account_key))
@@ -1394,6 +1401,8 @@ class NativeRemoteViewer(ViewerPath):
                 if self._profile_gen is None:
                     self._hot_bitrate = st.get("hot_bitrate") is True
                 self._authed_ts = now
+                if st.get("files_v") == 1:
+                    self._files_options = file_options
                 self.authenticated = True
                 if signed_challenge and auth.get("path_v"):
                     self._enable_path(st.get("path_key"))
@@ -1439,6 +1448,15 @@ class NativeRemoteViewer(ViewerPath):
                         except (ValueError, TypeError):
                             self.auth_error = "无法完成身份验证，请检查连接凭据。"
                             return
+                        if self._files_port and msg.get("files_pin"):
+                            from file_channel import proof_bytes
+                            try:
+                                pin = msg["files_pin"]
+                                proof = key.sign(proof_bytes(nonce, pin)).hex()
+                                file_options = dict(host=self.host, port=self._files_port, token=nonce,
+                                                    proof=proof, pin=pin, lan=self._files_lan)
+                            except ValueError:
+                                pass  # File support is optional. Keep the video session independent.
                         self._password = None
                         del key
                         signed_challenge = (device_id, nonce)
@@ -1764,7 +1782,9 @@ class NativeRemoteViewer(ViewerPath):
     def _settings_command(self, message, original):
         """Translate only recognized local controls, on the SDL thread."""
         op = message.get("op")
-        if op == "relay":
+        if op == "files":
+            self._open_files()
+        elif op == "relay":
             if tuple(message["options"]) == self._relay_options:
                 self._choose_relay(message["index"])
         elif op == "hdr":
@@ -1812,6 +1832,16 @@ class NativeRemoteViewer(ViewerPath):
             self.send_ctrl_reliable({"type": "clipboard_set", "text": message["text"]})
         elif op == "paste":
             self.send_ctrl_reliable({"type": "clipboard_get"})
+
+    def _open_files(self):
+        if not self.authenticated or (self._files_panel and self._files_panel.worker.is_alive()):
+            return
+        try:
+            panel = SettingsSession(self._files_options or {}, lambda: {}, files=True)
+            panel.start()
+            self._files_panel = panel
+        except (OSError, RuntimeError):
+            self._settings_notice = " [文件收发窗口未能打开]"
 
     def _open_settings_popup(self) -> None:
         if self._settings_open:
@@ -2078,6 +2108,11 @@ class NativeRemoteViewer(ViewerPath):
                         ctrl_shift = bool(mod & sdl2.KMOD_CTRL) and bool(mod & sdl2.KMOD_SHIFT)
                         if sc in local_keys:
                             continue
+                        if ctrl_shift and sc == sdl2.SDL_SCANCODE_F:
+                            local_keys.add(sc)
+                            self._pending_move = None
+                            self._open_files()
+                            continue
                         if sc == sdl2.SDL_SCANCODE_F8 or (ctrl_shift and sc == sdl2.SDL_SCANCODE_S):
                             local_keys.add(sc)
                             self._pending_move = None
@@ -2313,6 +2348,9 @@ class NativeRemoteViewer(ViewerPath):
             return 0
         finally:
             self._stop_evt.set()
+            if self._files_panel:
+                self._files_panel.cancel()
+            self._files_options = None
             self._close_settings()
             if self.authenticated or self._auth_sent:
                 # Also cancel a pending host-side approval when the viewer closes.
@@ -2436,6 +2474,8 @@ def _run_viewer(argv, prepared=None, resume=None):
     parser = argparse.ArgumentParser(description="PureView Native Direct3D11 Remote Viewer", allow_abbrev=False)
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--files-port", type=int, default=0)
+    parser.add_argument("--files-lan", action="store_true")
     credentials = parser.add_mutually_exclusive_group(required=prepared is None)
     credentials.add_argument("--pin")
     credentials.add_argument("--auth-pipe", type=int, help=argparse.SUPPRESS)
@@ -2486,6 +2526,9 @@ def _run_viewer(argv, prepared=None, resume=None):
         resolution_override=args.resolution_override,
     )
     del code, account_key
+    if has_session and 0 < args.files_port <= 65535:
+        viewer._files_port = args.files_port
+        viewer._files_lan = args.files_lan
     if args.route_channel:
         from route_channel import open_reader
         viewer._read_route = open_reader(args.route_channel)

@@ -492,9 +492,15 @@ def build_settings(win, initial, status, submit) -> None:
         ("获取远端剪贴板", lambda: submit({"op": "paste"})),
     ))
 
+    def _files():
+        submit({"op": "files"})
+        win.destroy()
+
     # A fixed footer keeps the only form submit action reachable at any DPI.
     footer = tk.Frame(win, name="footer", bg=PAPER, padx=margin, pady=px(11))
     footer.pack(side="bottom", fill="x")
+    tk.Button(footer, text="文件收发" + ("  Ctrl+Shift+F" if wide else ""),
+              command=_files, padx=px(10), **button).pack(side="left", padx=(0, px(8)))
     tk.Button(footer, text="应用设置", command=_apply, padx=px(23), **primary).pack(side="right")
     tk.Button(footer, text="关闭", command=win.destroy, padx=px(18), **button).pack(
         side="right", padx=(0, px(8)))

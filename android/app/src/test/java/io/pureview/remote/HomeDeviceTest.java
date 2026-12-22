@@ -108,4 +108,29 @@ public class HomeDeviceTest {
             assertEquals(id, HomeDevice.displayId(id));
         }
     }
+
+    @Test public void onlyMostRecentTrustedSyncedDeviceMayPreconnect() throws Exception {
+        RecentPairings history = new RecentPairings("", "");
+        assertNull(DevicePreconnect.recent(history, HomeDevice.rows(synced(), history, true), row -> true));
+        for (String id : List.of(ID, "87654321", "33333333"))
+            history.remember(Pairing.mesh(id, 8443, CERT_PIN));
+        List<HomeDevice> rows = HomeDevice.rows(synced(), history, true);
+        assertEquals("87654321", DevicePreconnect.recent(history, rows, row -> true).id);
+        assertEquals(ID, DevicePreconnect.recent(history, rows, row -> ID.equals(row.id)).id);
+        assertNull(DevicePreconnect.recent(history, rows, row -> false));
+        assertNull(DevicePreconnect.recent(history, HomeDevice.rows(synced(), history, false), row -> true));
+        history.remember(Pairing.mesh(ID, 8443, "B" + CERT_PIN.substring(1)));
+        assertEquals("87654321", DevicePreconnect.recent(history, HomeDevice.rows(synced(), history, true),
+                row -> true).id);
+    }
+
+    @Test public void mobileAndMeteredRequireExplicitOptIn() {
+        assertTrue(DevicePreconnect.allowed(false, false, true));
+        assertFalse(DevicePreconnect.allowed(false, true, true));
+        assertFalse(DevicePreconnect.allowed(false, false, false));
+        assertFalse(DevicePreconnect.allowed(false, true, false));
+        assertTrue(DevicePreconnect.allowed(true, true, false));
+        assertTrue(DevicePreconnect.allowed(true, false, false));
+        assertEquals(30000, DevicePreconnect.WINDOW_MS);
+    }
 }

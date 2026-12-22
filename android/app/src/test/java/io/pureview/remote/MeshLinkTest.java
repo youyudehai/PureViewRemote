@@ -431,4 +431,78 @@ public final class MeshLinkTest {
             assertTrue(child.stopped);
         }
     }
+
+    @Test public void preconnectSendsOnlyHelloAndHandsOffOneAlreadyRunningProcess() throws Exception {
+        try (DatagramSocket listener = new DatagramSocket(null); ServerSocket tcp = new ServerSocket()) {
+            String secret = GRANT.substring(64);
+            link = new MeshLink(target, FAKE, null, builder -> {
+                int port = localPort(builder, target);
+                assertEquals(secret, builder.environment().get("ET_NETWORK_SECRET"));
+                assertFalse(builder.environment().toString().contains(GRANT.substring(0, 64)));
+                assertFalse(builder.command().contains(secret));
+                listener.bind(new InetSocketAddress("127.0.0.1", port));
+                tcp.bind(listener.getLocalSocketAddress());
+                return child;
+            });
+            CompletableFuture<Boolean> ready = new CompletableFuture<>();
+            MeshLink.Opening opening = link.preconnect(new AccountTrust.Route(target, secret), ready::complete);
+            CompletableFuture<Integer> port = new CompletableFuture<>();
+            opening.whenReady(port::complete);
+            assertTrue(port.get(3, TimeUnit.SECONDS) > 0);
+            listener.setSoTimeout(2500);
+            DatagramPacket request = new DatagramPacket(new byte[100], 100);
+            for (int i = 0; i < 2; i++) {
+                listener.receive(request);
+                assertEquals(3, request.getLength());
+                assertArrayEquals(new byte[]{'P', 'V', 5}, java.util.Arrays.copyOf(request.getData(), 3));
+                assertFalse(ready.isDone());
+                listener.send(new DatagramPacket(new byte[]{'P', 'V', (byte) 0x87, 0}, 4-i,
+                        request.getSocketAddress()));
+            }
+            assertTrue(ready.get(3, TimeUnit.SECONDS));
+            tcp.setSoTimeout(100);
+            assertThrows(java.net.SocketTimeoutException.class, tcp::accept);
+            assertNull(opening.claim(Pairing.mesh("12340000", target.port, target.pin)));
+            assertNull(opening.claim(Pairing.mesh(target.deviceId, target.port + 1, target.pin)));
+            assertNull(opening.claim(Pairing.mesh(target.deviceId, target.port, "B" + "A".repeat(42))));
+            assertSame(target, opening.claim(Pairing.parse(MESH)));
+            assertNull(opening.claim(target));
+            assertTrue(opening.link().forwarding(opening.pairing(), port.get()));
+            opening.link().close();
+            assertTrue(child.stopped);
+        }
+    }
+
+    @Test public void userCanAdoptInFlightForwarderBeforeProcessLaunchReturns() throws Exception {
+        CountDownLatch running = new CountDownLatch(1), allow = new CountDownLatch(1);
+        link = new MeshLink(target, FAKE, null, builder -> {
+            running.countDown();
+            try { assertTrue(allow.await(3, TimeUnit.SECONDS)); }
+            catch (InterruptedException interrupted) { throw new IOException(interrupted); }
+            return child;
+        });
+        CompletableFuture<Boolean> ready = new CompletableFuture<>();
+        MeshLink.Opening opening = link.preconnect(new AccountTrust.Route(target, GRANT.substring(64)), ready::complete);
+        assertTrue(running.await(3, TimeUnit.SECONDS));
+        assertSame(target, opening.claim(Pairing.parse(MESH)));
+        allow.countDown();
+        CompletableFuture<Integer> port = new CompletableFuture<>();
+        opening.whenReady(port::complete);
+        assertTrue(link.forwarding(target, port.get(3, TimeUnit.SECONDS)));
+        assertFalse(ready.isDone());
+    }
+
+    @Test public void discardedOrExitedSpeculationCannotBeAdopted() throws Exception {
+        for (boolean cancelled : new boolean[]{true, false}) {
+            child.stopped = false;
+            link = new MeshLink(target, FAKE, null, builder -> child);
+            MeshLink.Opening opening = link.preconnect(new AccountTrust.Route(target, GRANT.substring(64)), ok -> {});
+            CompletableFuture<Integer> port = new CompletableFuture<>();
+            opening.whenReady(port::complete);
+            assertTrue(port.get(3, TimeUnit.SECONDS) > 0);
+            if (cancelled) link.close(); else child.destroy();
+            assertNull(opening.claim(target));
+            link.close();
+        }
+    }
 }

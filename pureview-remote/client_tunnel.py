@@ -348,7 +348,7 @@ class EasyTierClientTunnel:
             self._terminate(proc)
 
     def _prepare_resume(self):
-        if not self._account_resume or self._stop_evt.is_set() or not is_frozen():
+        if self._prepared or not self._account_resume or self._stop_evt.is_set() or not is_frozen():
             return
         try:
             self._prepared = _prepare_viewer([sys.executable, "--viewer"])
@@ -387,6 +387,10 @@ class EasyTierClientTunnel:
             "--label", label,
             "--resolution-mode", self.resolution_mode,
         ]
+        if self.local_tcp_port:
+            base_args += ["--files-port", str(self.local_tcp_port)]
+            if self.is_direct_lan:
+                base_args.append("--files-lan")
         if self.resolution_override:
             base_args.append("--resolution-override")
         if self._channel and self._channel.name:
@@ -739,6 +743,9 @@ class EasyTierClientTunnel:
             # Don't block HELLO on diagnostic CLI subprocesses in the first
             # two seconds of a resume. UDP readiness still gates every launch.
             next_inspect = time.monotonic() + 2.0 if self._account_resume else 0.0
+            if self._account_resume and not auto_open:
+                # Idle preparation only needs HELLO, not CLI snapshots.
+                next_inspect = float("inf")
             while not self._stop_evt.is_set() and (left := deadline - time.monotonic()) > 0:
                 if self._proc.poll() is not None:
                     if index + 1 < len(profiles):

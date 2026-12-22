@@ -83,9 +83,29 @@ class Attempt:
             if not _current(service, self.login, conn.did):
                 return False
             targets = vault.records(self.login)
+            # The last key records the most recently acknowledged device.
+            # Keep that hint inside the existing local, user-protected vault.
+            targets.pop(conn.did, None)
             targets[conn.did] = dict(seed=self.candidate, port=conn.port, mesh=conn.mesh)
             vault.save(self.login, targets)
         return True
+
+    def mark_used(self, service):
+        """Only a successful resume may update the most recent target."""
+        if not self.resume or not service.local.path:
+            return
+        vault = _Vault(service.local)
+        did = self.connection.did
+        try:
+            with vault.lock():
+                targets = vault.records(self.login)
+                item = targets.get(did)
+                if (isinstance(item, dict) and item.get("seed") == self.connection.seed
+                        and next(reversed(targets)) != did and _current(service, self.login, did)):
+                    targets[did] = targets.pop(did)
+                    vault.save(self.login, targets)
+        except UserSyncError:
+            pass  # A history update is optional and must never block a session.
 
     def forget(self, service):
         """A delayed rejection must not delete a newer enrollment."""
@@ -109,6 +129,16 @@ def prepare(service, login, connection):
     return Attempt(login, connection, candidate=key.private_bytes_raw().hex())
 
 
+def recent(service, login):
+    """Select one local device. No network lookup or unlock of the cloud mailbox."""
+    if not login or not service.local.path or service.graph_login != login:
+        return None
+    targets = _Vault(service.local).records(login)
+    did = next(reversed(targets), None)
+    if did and _current(service, login, did):
+        return _validated(login, did, targets[did])
+
+
 def resume(service, login, did):
     if not _current(service, login, did):
         return None
@@ -118,6 +148,10 @@ def resume(service, login, did):
         # A damaged vault cannot authorize a session. Let the caller use
         # the full OneDrive path without overwriting unreadable records.
         return None
+    return _validated(login, did, data)
+
+
+def _validated(login, did, data):
     if (type(data) is not dict or type(data.get("port")) is not int
             or not 1 <= data["port"] <= 65534 or type(data.get("seed")) is not str
             or not re.fullmatch("[0-9a-f]{64}", data["seed"]) or type(data.get("mesh")) is not str

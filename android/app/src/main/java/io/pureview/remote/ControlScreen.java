@@ -40,7 +40,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private final TextView title, status, direct, pad, shortcuts, editLayout, zoom, hdr;
     private final TextView[] fitButtons = new TextView[4];
     private final RemoteDeck deck;
-    private boolean authenticated;
+    private boolean authenticated, restoreAfterPicker;
+    private FilePanel files;
     private boolean displayLoaded, landscape;
     private final MobileVideoState video = new MobileVideoState();
     private final MobileBitrate adaptive = new MobileBitrate();
@@ -122,12 +123,13 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         shortcuts.setEnabled(false);
         highlightPointer();
 
-        deck.label("画面工具");
+        deck.label("常用工具");
         LinearLayout video = deck.row();
         deck.tool(video, "画质", R.drawable.remote_quality, this::quality);
         hdr = deck.tool(video, "HDR", R.drawable.remote_hdr, this::hdrSettings);
         zoom = deck.tool(video, "缩放", R.drawable.remote_zoom, () -> zoom(!zoomMode));
         deck.tool(video, "复位", R.drawable.remote_reset, this::resetZoom);
+        deck.tool(video, "文件", R.drawable.remote_files, this::openFiles);
 
         deck.label("键盘与鼠标");
         LinearLayout shortcuts = deck.row();
@@ -180,6 +182,50 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (!quick) return false;
         hidePad();
         return true;
+    }
+
+    private void openFiles() {
+        if (!authenticated || socket == null || !socket.filesEnabled()) {
+            Toast.makeText(ui, "请升级电脑端，并开启安全连接和文件收发。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (files == null) files = new FilePanel(ui, this, socket);
+        files.show();
+    }
+
+    // The system document picker temporarily covers our Activity. Release the
+    // decoder while it is hidden; a new Surface must not establish a new login.
+    boolean pauseForFiles() {
+        if (files == null || !files.picking()) return false;
+        restoreAfterPicker = true;
+        stage.removeCallbacks(statsTick);
+        stage.removeCallbacks(videoDeadline);
+        synchronized (decoderLock) {
+            if (player != null) player.close();
+            player = null;
+        }
+        if (surface != null) surface.release();
+        surface = null;
+        return true;
+    }
+
+    boolean fileResult(int request, int result, android.content.Intent data) {
+        if (files == null || !files.result(request, result, data)) return false;
+        if (restoreAfterPicker && ui.active(this) && screen.isAvailable())
+            restoreVideo(screen.getSurfaceTexture());
+        return true;
+    }
+
+    private void restoreVideo(SurfaceTexture texture) {
+        if (texture == null || socket == null) return;
+        restoreAfterPicker = false;
+        surface = new Surface(texture);
+        synchronized (decoderLock) {
+            player = new VideoPlayer(surface, this);
+            if (metadata != null) player.configure(metadata);
+        }
+        waitForVideo("正在恢复画面…");
+        socket.requestKeyFrame();
     }
 
     private void cursorSize() {
@@ -272,7 +318,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int w, int h) {
-        if (!ui.active(this) || begin == null) return;
+        if (!ui.active(this)) return;
+        if (restoreAfterPicker && !files.picking()) { restoreVideo(texture); return; }
+        if (begin == null) return;
         surface = new Surface(texture);
         player = new VideoPlayer(surface, this);
         if (resuming()) player.prepareDecoders();
@@ -409,9 +457,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onStream(JSONObject stream) {
         synchronized (decoderLock) {
+            metadata = stream;
             VideoPlayer current = player;
             if (current == null) return;
-            metadata = stream;
             current.configure(stream);
         }
         active(this::applyPreset);
@@ -738,7 +786,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         previousTexture = stamp;
     }
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
-        active(() -> ui.disconnect(this, "画面窗口已关闭。"));
+        if (!restoreAfterPicker && !pauseForFiles()) active(() -> ui.disconnect(this, "画面窗口已关闭。"));
         return true;
     }
 
@@ -751,6 +799,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         enableInput(false);
         screen.setOnTouchListener(null);
         screen.setSurfaceTextureListener(null);
+        if (files != null) files.close();
         if (socket != null) socket.close();
         if (link != null) link.close();
         if (player != null) player.close();

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from cursor_win import WindowsCursorTracker
 import session_path
+from file_channel import disconnect_files
 from mp4_parser import MediaSample, StreamInitInfo
 from udp_proto import (
     C_AUTH,
@@ -81,6 +82,8 @@ class UdpClient:
     last_video_id: int = 0
     monitor_count: int | None = None
     account_trust: bool = False
+    files_nonce: str = field(default="", repr=False)
+    files_ws: object | None = field(default=None, repr=False)
 
 
 class _UdpPacer:
@@ -310,6 +313,7 @@ class PureViewUdpServer:
     def _drop_client(self, addr: tuple[str, int]) -> UdpClient | None:
         client = self.clients.pop(addr, None)
         if client and client.grant:
+            disconnect_files(client)
             self.parent._release_account(client.grant)
         return client
 
@@ -464,6 +468,8 @@ class PureViewUdpServer:
             client.monitor_count = len(state.get("monitors", ()))
         if client and client.path and addr[0] == "127.0.0.1":
             state = dict(state, path_key=client.path.key.hex())
+        if client and client.files_nonce:
+            state = dict(state, files_v=1)
         if client and client.account_trust:
             state = dict(state, account_trust=True)
         self._send_json(addr, S_AUTH_OK, state)
@@ -730,7 +736,11 @@ class PureViewUdpServer:
                 if len(self._challenges) >= _MAX_CHALLENGES and addr not in self._challenges:
                     self._challenges.pop(next(iter(self._challenges)))
                 self._challenges[addr] = challenge
-            self._send_json(addr, S_AUTH_PENDING, challenge.payload())
+            payload = challenge.payload()
+            cfg = self.parent.config
+            if (msg.get("files_v") == 1 and cfg.use_tls and cfg.cert_spki_pin and cfg.file_transfer_enabled):
+                payload = dict(payload, files_pin=cfg.cert_spki_pin)
+            self._send_json(addr, S_AUTH_PENDING, payload)
             return
 
         # Consume before verification, including on signature failure. There
@@ -788,6 +798,9 @@ class PureViewUdpServer:
                 self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
                 return
             client.auth_retry_until = time.monotonic() + 12.0
+            if (grant.public_key and challenge and msg.get("files_v") == 1
+                    and self.parent.config.use_tls and self.parent.config.file_transfer_enabled):
+                client.files_nonce = challenge.nonce
             if addr[0] == "127.0.0.1" and msg.get("path_v") == 1 and grant.public_key:
                 client.path = session_path.SessionPath(self._access_state())
         finally:

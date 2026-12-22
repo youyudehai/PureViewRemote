@@ -26,6 +26,7 @@ from audio import AudioStreamer
 from config import BASE_DIR, CONFIG_PATH, AppConfig, AudioConfig, VideoConfig
 from cursor_win import mobile_cursor
 from easytier_mgr import EasyTierManager
+from file_channel import disconnect_files, serve_files
 from encoder import VideoEncoderPipeline
 from input_win import WindowsInputController
 from lan_discovery import LanDiscoveryResponder
@@ -111,6 +112,8 @@ class ClientSession:
     remote_ip: str
     session_id: str = field(default_factory=lambda: secrets.token_hex(12))
     ctrl_ws: ServerConnection | None = None
+    files_token: str = field(default="", repr=False)
+    files_ws: ServerConnection | None = field(default=None, repr=False)
     mode: str = "webcodecs"       # webcodecs | mse
     audio_enabled: bool = True
     needs_keyframe: bool = True
@@ -419,6 +422,10 @@ class PureViewServer:
         parsed = urlparse(request.path)
         path = parsed.path
 
+        if path == "/ws/files":
+            # The file protocol uses 64 KiB chunks, never a video-sized frame.
+            connection.protocol.max_size = 65536
+            return None
         if path in ("/ws", "/ws/ctrl"):
             return None  # Proceed with WebSocket handshake
 
@@ -1121,6 +1128,9 @@ class PureViewServer:
         # Route dedicated control channel /ws/ctrl?sid=...
         req_path = ws.request.path if getattr(ws, "request", None) is not None else "/ws"
         parsed = urlparse(req_path)
+        if parsed.path == "/ws/files":
+            await serve_files(self, ws)
+            return
         if parsed.path == "/ws/ctrl":
             sid = (parse_qs(parsed.query).get("sid") or [""])[0]
             await self._handle_ctrl_ws(ws, sid)
@@ -1239,6 +1249,9 @@ class PureViewServer:
                 self._watch_account(grant, lambda: self.clients.get(ws) is sess, lambda: self._revoke_account_ws(sess))
                 if self.clients.get(ws) is not sess:
                     return
+            if mobile_viewer and auth.get("files_v") == 1 and self.config.file_transfer_enabled:
+                sess.files_token = secrets.token_hex(32)
+                state = dict(state, files_token=sess.files_token)
             await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **state})
             if sess.mobile is not None:
                 path = sess.mobile
@@ -1269,6 +1282,7 @@ class PureViewServer:
             log.debug("Client session ended (%s): %s", ip, exc)
         finally:
             self.clients.pop(ws, None)
+            disconnect_files(sess)
             if pointer_task is not None:
                 pointer_task.cancel()
                 await asyncio.gather(pointer_task, return_exceptions=True)

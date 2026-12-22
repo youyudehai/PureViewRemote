@@ -142,6 +142,8 @@ class DeviceCenter:
             self.root.after_cancel(self._presence_timer)
             self._presence_timer = None
         self._refresh_presence()
+        if getattr(self.app, "_preconnect", None):
+            self.app._preconnect.update()
         if enabled and not self._presence_timer:
             self._presence_timer = self.root.after(2000, self._tick_presence)
 
@@ -149,6 +151,8 @@ class DeviceCenter:
         self._presence_timer = None
         if not self.stopped and self.state.uses_account:
             self._refresh_presence()
+            if getattr(self.app, "_preconnect", None):
+                self.app._preconnect.update()
             self._presence_timer = self.root.after(2000, self._tick_presence)
 
     def _refresh_presence(self):
@@ -182,6 +186,8 @@ class DeviceCenter:
             return
         if job in ("switch", "unlink"):
             self._profile(clear=True)
+        if job in ("switch", "unlink", "setup", "edit") and getattr(self.app, "_preconnect", None):
+            self.app._preconnect.clear()
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None

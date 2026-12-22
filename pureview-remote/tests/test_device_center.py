@@ -447,6 +447,53 @@ class DeviceCenterTests(unittest.TestCase):
             self.assertIsNone(g._pending_history)
             recall.assert_not_called()
 
+    def test_ready_badge_uses_one_prepared_mesh_and_rereads_trust_on_click(self):
+        import account_quick
+        from account_access import Connection
+        import cloud_directory
+        import preconnect
+
+        g, dc = self.gui, self.center
+        g.host.running = False
+        records = cloud_directory.change(cloud_directory.change({}, FIRST, "家"), OTHER, "工作")
+        dc.service.local.write(dict(mode="account_graph", location=MICROSOFT_CLIENT_ID,
+                                    writer="a"*32, identity="owner", account="test", cache="fake",
+                                    sources=[], records=records, checked=1))
+        dc.service.load()
+        dc.state = dc.service.state
+        login = dc.service.graph_login
+        grant = Connection(OTHER, 9555, "a"*64, "b"*24)
+        self.assertTrue(account_quick.prepare(dc.service, login, grant).confirm(dc.service))
+        g._preconnect = preconnect.Preconnect(g)
+        g._refresh_recent_list()
+        with (patch.object(dc._presence, "update", return_value=True), patch.object(dc, "_profile"),
+              patch.object(preconnect.EasyTierClientTunnel, "start") as launch,
+              patch("account_host.connect") as cloud):
+            dc.update_presence()
+            until = time.monotonic() + 3
+            while not launch.called and time.monotonic() < until:
+                g.root.update()
+                time.sleep(.01)
+            launch.assert_called_once_with(auto_open_window=False)
+            prepared = g._preconnect.tunnel
+            self.assertIn("预连接中", g._device_rows[0].status["text"])
+            self.assertIsNone(prepared._account_seed)
+            prepared.ready = True
+            dc.update_presence()
+            self.assertIn("已就绪", g._device_rows[0].status["text"])
+            # The network secret is still valid but the signing key changed.
+            newest = account_quick.prepare(dc.service, login, grant)
+            self.assertTrue(newest.confirm(dc.service))
+            g._device_rows[0].connect.invoke()
+            self.drain()
+            self.assertIs(g.client_tunnel, prepared)
+            self.assertIsNone(g._preconnect.tunnel)
+            self.assertEqual(prepared._account_seed, newest.candidate)
+            self.assertIsNotNone(prepared._account_started)
+            launch.assert_called_once()
+            cloud.assert_not_called()
+            g._disconnect_client()
+
     def test_trusted_reconnect_while_refresh_pending_and_sign_out(self):
         from account_access import Connection
         import cloud_directory
