@@ -40,6 +40,7 @@ public class MobileQualityTest {
     }
 
     @Test public void officeRequiresHardwareHevcAndRequestsNativeHqOnlyWhenItFits() throws Exception {
+        assertTrue(ORIGINAL.adaptive());
         assertTrue(OFFICE.adaptive());
         assertTrue(SMART.adaptive());
         assertFalse(UHD.adaptive());

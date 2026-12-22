@@ -111,9 +111,15 @@ public final class AccountTrustTest {
             auth.initial();
             JSONObject fail = new JSONObject().put("type", "auth_fail");
             assertNull(auth.trustResult(fail));
+            assertFalse(auth.canRetryTrust(fail));
             assertNull(auth.trustResult(fail.put("code", "account_unavailable")));
+            assertTrue(auth.canRetryTrust(fail));
+            try (AuthProof fresh = new AuthProof(PC, "account", SEED + MESH, entry)) {
+                assertFalse(fresh.canRetryTrust(fail));
+            }
             assertNull(auth.trustResult(new JSONObject().put("type", "auth_ok").put("account_trust", true)));
             assertSame(cached, auth.trustResult(fail.put("code", "invalid_credentials")));
+            assertFalse(auth.canRetryTrust(fail));
         }
     }
 

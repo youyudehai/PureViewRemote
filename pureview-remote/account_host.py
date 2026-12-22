@@ -156,6 +156,12 @@ class Grants:
     def valid(self, key):
         return self.authority(key) is not None
 
+    def occupies(self, trusted_key, public, session):
+        """A first login holds a one-use public key and a distinct enrollment."""
+        with self._lock:
+            return (trusted_key in self._trusted
+                    and self._active.get(public) == (session, trusted_key))
+
     def unknown(self, key):
         """A client may discard its key only after a definitive registry miss."""
         with self._lock:

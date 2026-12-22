@@ -147,11 +147,12 @@ public final class VideoPlayer implements AutoCloseable {
     // reference chain was actually broken or the local decoder had to reset.
     private void recoverIfBroken(Stream s) {
         synchronized (gate) {
+            long now = millis();
             if (s != current || s.lastPacketMs == Long.MIN_VALUE
-                    || millis() - s.lastPacketMs > 400 || !s.frames.takeRecovery()) return;
+                    || now - s.lastPacketMs > 400 || !s.frames.takeRecovery(now)) return;
         }
         // Never call the session while holding the queue lock. An arriving key
-        // cancels a queued recovery, and further deltas cannot repeat it.
+        // cancels any pending retry.
         listener.onMissingKeyFrame();
     }
 

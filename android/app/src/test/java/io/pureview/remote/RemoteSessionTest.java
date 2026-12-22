@@ -29,7 +29,7 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         final List<ByteString> packets = new ArrayList<>();
         Request request;
         WebSocketListener receive;
-        boolean closed;
+        boolean closed, cancelled;
 
         @Override public WebSocket newWebSocket(Request request, WebSocketListener listener) {
             this.request = request;
@@ -42,7 +42,7 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         @Override public boolean send(String s) { text.add(s); return true; }
         @Override public boolean send(ByteString bytes) { packets.add(bytes); return true; }
         @Override public boolean close(int code, String reason) { closed = true; return true; }
-        @Override public void cancel() { closed = true; }
+        @Override public void cancel() { closed = cancelled = true; }
     }
 
     private final FakeSocket ws = new FakeSocket();
@@ -162,11 +162,57 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         session.send(new byte[]{0x12, 1, 1});
         assertEquals(2, ws.packets.size());
         session.close();
-        assertEquals("release_all", new JSONObject(ws.text.get(ws.text.size() - 1)).getString("type"));
+        assertEquals("release_all", new JSONObject(ws.text.get(ws.text.size() - 2)).getString("type"));
+        assertEquals("mobile_disconnect", new JSONObject(ws.text.get(ws.text.size() - 1)).getString("type"));
         session.send(new byte[]{0x12, 1, 1});
         assertEquals(2, ws.packets.size());
         assertTrue(ws.closed);
         ws.receive.onClosed(ws, 1000, "remote");
+        assertEquals(1, closures);
+    }
+
+    @Test public void authenticatedRouteStaysAliveUntilCloseConfirmedExactlyOnce() throws Exception {
+        begin("pin", "123456");
+        ws.receive.onMessage(ws, OK);
+        CountDownLatch release = new CountDownLatch(1);
+        session.closeAndDrain().thenRun(release::countDown);
+        assertTrue(ws.closed);
+        assertFalse(ws.cancelled);
+        assertEquals(1, closures);
+        assertEquals(1, release.getCount());
+        ws.receive.onClosed(new FakeSocket(), 1000, "stale");
+        assertEquals(1, release.getCount());
+        ws.receive.onClosing(ws, 1000, "remote");
+        ws.receive.onClosed(ws, 1000, "remote");
+        assertEquals(0, release.getCount());
+        session.close();
+        assertEquals(3, ws.text.size());
+        assertEquals(1, closures);
+    }
+
+    @Test public void failedTransportReleasesClosingRoutePromptly() throws Exception {
+        begin("pin", "123456");
+        ws.receive.onMessage(ws, OK);
+        var completion = session.closeAndDrain().toCompletableFuture();
+        assertFalse(completion.isDone());
+        ws.receive.onFailure(ws, new java.io.IOException(), null);
+        assertTrue(completion.isDone());
+        assertEquals(1, closures);
+    }
+
+    @Test public void missingCloseAckCannotLeakAnEasyTierProcess() throws Exception {
+        begin("pin", "123456");
+        ws.receive.onMessage(ws, OK);
+        session.closeAndDrain().toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertTrue(ws.cancelled);
+        assertEquals(1, closures);
+    }
+
+    @Test public void cancellingBeforeAuthenticationRequiresNoDrainOrDisconnectMessage() throws Exception {
+        begin("pin", "123456");
+        assertTrue(session.closeAndDrain().toCompletableFuture().isDone());
+        assertTrue(ws.cancelled);
+        assertEquals(1, ws.text.size());
         assertEquals(1, closures);
     }
 

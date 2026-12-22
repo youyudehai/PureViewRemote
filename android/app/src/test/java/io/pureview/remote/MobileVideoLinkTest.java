@@ -278,6 +278,26 @@ public final class MobileVideoLinkTest {
         }
     }
 
+    @Test public void unchangedHostStaysOnUdpButNewFramesCannotMaskABrokenPath() throws Exception {
+        try (Peer peer = new Peer()) {
+            peer.connect();
+            peer.link.configure(1, 0, true);
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 1, 1));
+            peer.expect(1);
+            for (int i = 0; i < 5; i++) {
+                peer.link.hostSent(1, System.nanoTime() / 1_000_000L);
+                assertFalse(peer.failed.await(850, TimeUnit.MILLISECONDS));
+            }
+            assertEquals(0, peer.keys.get());
+            peer.send(VideoDatagramsTest.deltaPacket(KEY, 1, 2));
+            peer.expect(2);
+            peer.link.hostSent(3, System.nanoTime() / 1_000_000L);
+            assertTrue(peer.keyRequest.await(1, TimeUnit.SECONDS));
+            assertTrue(peer.failed.await(5, TimeUnit.SECONDS));
+            assertEquals(1, peer.failures.get());
+        }
+    }
+
     @Test public void closingDuringCallbackDoesNotWaitForTheWorkerOrTriggerFallback() throws Exception {
         try (Peer peer = new Peer()) {
             peer.connect();

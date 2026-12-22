@@ -20,6 +20,29 @@ public class PadLayoutTest {
         }
     }
 
+    @Test public void bottomButtonsAndRightWheelRespectSideAndCustomOverrides() {
+        for (int[] size : new int[][]{{844, 390}, {568, 296}, {2400, 1000}, {380, 740}, {486, 232}}) {
+            int w = size[0], h = size[1];
+            int scale = w > 2000 ? 3 : 1;
+            for (int side : new int[]{0, w - 52 * scale}) {
+                Box rail = new Box(side, 0, 52 * scale, Math.min(h, 302 * scale));
+                Box[] d = PadLayout.defaults(w, h, rail, scale);
+                PadLayout layout = new PadLayout();
+                Box[] normal = layout.place(w, h, rail, d, 4 * scale, -1);
+                safe(normal, rail, w, h);
+                assertEquals(normal[0].y, normal[2].y);
+                assertTrue(normal[0].y >= h * .65);
+                assertEquals(w / 2f, (normal[0].x + normal[2].x + normal[2].w) / 2f, 1);
+                assertTrue(normal[1].x > w * .65);
+                assertEquals(h / 2f, normal[1].y + normal[1].h / 2f, 1);
+                layout.move(1, w * .34f, h * .30f, w, h);
+                Box[] custom = layout.place(w, h, rail, d, 4 * scale, -1);
+                assertEquals(w * .34f, custom[1].x + custom[1].w / 2f, 1);
+                safe(custom, rail, w, h);
+            }
+        }
+    }
+
     @Test public void untouchedKeysRetainTheirPositions() {
         int w = 780, h = 375;
         PadLayout s = new PadLayout();

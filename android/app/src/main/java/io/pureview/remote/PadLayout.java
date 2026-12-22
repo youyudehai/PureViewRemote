@@ -15,6 +15,23 @@ final class PadLayout {
         }
     }
 
+    /** Safe-area defaults. A custom layout always wins in place(). */
+    static Box[] defaults(int width, int height, Box rail, float density) {
+        int gap = Math.min(Math.round(12 * density), width / 12);
+        int buttonW = Math.min(Math.round(64 * density), width / 4);
+        int buttonH = Math.min(Math.round(60 * density), height / 3);
+        int x = (width - 2 * buttonW - gap) / 2;
+        int y = height - buttonH - Math.min(height / 12, Math.round(24 * density));
+        int wheelW = Math.min(Math.round(48 * density), width / 5);
+        int wheelH = Math.min(Math.round(108 * density), height / 3);
+        // The wheel stays on the right when the settings handle moves left.
+        int right = rail.x > 0 ? rail.x : width;
+        int wx = Math.max(0, right - gap - wheelW);
+        return new Box[]{new Box(x, y, buttonW, buttonH),
+                new Box(wx, (height - wheelH) / 2, wheelW, wheelH),
+                new Box(x + buttonW + gap, y, buttonW, buttonH)};
+    }
+
     void copy(PadLayout other) {
         for (int i = 0; i < COUNT; i++) {
             x[i] = other.x[i];

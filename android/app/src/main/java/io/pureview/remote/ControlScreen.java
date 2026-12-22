@@ -20,6 +20,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /** One foreground session. Only the video and network workers see encoded frames. */
 final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteSession.Listener,
@@ -93,6 +95,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         deck.installPad(new QuickPad.Actions() {
             public void hide() { hidePad(); pinKeys(false); }
             public void keyboard() { typeText(); }
+            public void toggleMouse() { togglePad(); }
             public void desktop() { input.showDesktop(); }
             public void overview() { input.taskView(); }
             public void button(int id, boolean down) { input.padButton(id, down); }
@@ -594,15 +597,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 video.runtime.optBoolean("hot_bitrate"), video.runtime.optInt("viewer_count"));
     }
 
-    // The default Original profile keeps the host's dimensions, frame rate and
-    // bitrate ceiling. Only protect it while on the new native WSS fallback.
-    private boolean adaptiveMode() {
-        return selected.adaptive() || (selected == Mode.ORIGINAL && socket != null && socket.isNativeWss());
-    }
-
     private String bitrateState() {
         String name = selected.label;
-        if (!adaptiveMode()) return name;
+        if (!selected.adaptive()) return name;
         if (!smartAllowed()) return name + " · 调码暂停（需独享并支持实时调码）";
         return name + " · 动态调码中";
     }
@@ -648,7 +645,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             title.setText(sourceTitle() + " · " + fps + " FPS · RTT " + latency
                     + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now));
         }
-        if (adaptiveMode()) {
+        if (selected.adaptive()) {
             int rate = adaptive.sample(now, elapsed, count, gaps, updates, socket.adaptiveRttMs(), delay,
                     video.config.optInt("bitrate_mbps"), smartAllowed(), socket.repairedFrames());
             if (rate > 0) {
@@ -754,8 +751,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setMessage("双指张开或捏合即可连续缩放，双指同向上下滑动可滚动页面。轻点点击，长按右键。直接触控时单指滑动可拖拽，触控板模式下只移动鼠标。"
                         + "\n\n智能模式优先铺满，裁切过多时显示完整画面。铺满屏幕会等比裁边，拉伸可能改变比例。"
                         + "\n\n点「平移」后单指拖动画面查看边缘，再点「结束平移」操作电脑。点「复位」恢复当前显示模式的初始比例。"
-                        + "\n\n点「操作 → 固定快捷栏」保留键盘、桌面和任务视图。先点电脑输入框，再点键盘输入文字。点「发送」后文字才会传到电脑。"
-                        + "\n\n「快捷操作」可显示虚拟鼠标。按住左键，用另一指滑动可拖动窗口。点「编辑布局」可移动按键、调整大小和透明度。"
+                        + "\n\n点「操作 → 固定快捷栏」保留键盘、鼠标、桌面和任务视图。先点电脑输入框，再点键盘输入文字。点「发送」后文字才会传到电脑。"
+                        + "\n\n点快捷栏「鼠标」可显示底部左右键和右侧滚轮。上下滑动滚轮或轻点两端可滚屏。按住左键，用另一指滑动可拖动窗口。点「编辑布局」可移动按键、调整大小和透明度。"
                         + "\n\n拖动设置按钮可换边。返回依次关闭面板和虚拟鼠标，再返回或切到后台会断开连接。")
                 .setPositiveButton("知道了", null).create());
     }
@@ -884,7 +881,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         return true;
     }
 
-    void close() {
+    boolean accountSession() { return authenticated && trust != null; }
+
+    boolean canRetryTrust() { return socket != null && socket.canRetryTrust(); }
+
+    CompletionStage<Void> close() {
         stage.removeCallbacks(openingDeadline);
         stage.removeCallbacks(statsTick);
         stage.removeCallbacks(videoDeadline);
@@ -895,11 +896,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         screen.setOnTouchListener(null);
         screen.setSurfaceTextureListener(null);
         if (files != null) files.close();
-        if (socket != null) socket.close();
-        if (link != null) link.close();
+        CompletionStage<Void> ended = socket == null
+                ? CompletableFuture.completedFuture(null) : socket.closeAndDrain();
+        if (link != null) ended = ended.thenRun(link::close);
+        link = null;
         if (player != null) player.close();
         if (surface != null) surface.release();
         socket = null;
         player = null;
+        return ended;
     }
 }

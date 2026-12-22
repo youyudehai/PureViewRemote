@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 
 import static io.pureview.remote.HomeDevice.Method;
 import static io.pureview.remote.MainTabs.Tab;
@@ -739,15 +740,20 @@ public final class MainActivity extends Activity {
     }
 
     void deviceOptions(HomeDevice device) {
-        showMethods(device, null);
+        showMethods(device, null, false);
     }
 
     void accountUnavailable(HomeDevice device, String message) {
-        directoryMessage(message);
-        if ((device.account || device.offers(Method.PIN)) && directory.validOrigin(device)) showMethods(device, message);
+        accountUnavailable(device, message, false);
     }
 
-    private void showMethods(HomeDevice device, String error) {
+    private void accountUnavailable(HomeDevice device, String message, boolean retryTrust) {
+        directoryMessage(message);
+        if ((device.account || device.offers(Method.PIN)) && directory.validOrigin(device))
+            showMethods(device, message, retryTrust && directory.hasTrust(device));
+    }
+
+    private void showMethods(HomeDevice device, String error, boolean retryTrust) {
         if (!atHome() || deviceChooser != null) return;
         if (device.synced != null && !directory.currentRow(device)) {
             directoryMessage("登录状态已更改，请刷新设备列表。");
@@ -766,9 +772,9 @@ public final class MainActivity extends Activity {
         if (retry) add(options, label(error, 14, theme.warning, false), 10);
         if (device.conflict) add(options, label("电脑证书指纹已变更。请先核实电脑身份，再移除旧配对。", 14, theme.warning, false), 10);
         for (Method choice : Method.values()) {
-            if (!device.offers(choice) || (retry && choice == Method.ACCOUNT)) continue;
-            boolean primary = !retry && choice == device.preferred();
-            String title = retry ? "改用" + choice.label : choice.label;
+            if (!device.offers(choice) || (retry && !retryTrust && choice == Method.ACCOUNT)) continue;
+            boolean primary = (!retry || retryTrust) && choice == device.preferred();
+            String title = !retry ? choice.label : choice == Method.ACCOUNT ? "重试连接" : "改用" + choice.label;
             add(options, button(title, primary ? theme.primary : theme.tint,
                     primary ? 0xffffffff : theme.accent, () -> {
                 if (!atHome() || !chooser.isShowing() || deviceChooser != chooser) return;
@@ -890,15 +896,17 @@ public final class MainActivity extends Activity {
     void connectionFailed(ControlScreen page, String reason) {
         if (!active(page)) return;
         HomeDevice failed = pendingAccount;
+        boolean retryTrust = page.canRetryTrust();
         disconnect(page, reason);
-        if (failed != null && resumed) accountUnavailable(failed, reason);
+        if (failed != null && resumed) accountUnavailable(failed, reason, retryTrust);
     }
 
     void disconnect(ControlScreen page, String reason) {
         if (page == null || !active(page)) return;
         control = null;
         if (dialog != null) dialog.dismiss();
-        page.close();
+        CompletionStage<Void> released = page.close();
+        if (resumed && page.accountSession()) directory.preconnect.afterDisconnect(released);
         if (immersive != null) immersive.restore();
         immersive = null;
         endLandscapeIfIdle();
@@ -979,8 +987,9 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         directory.close();
         profile.close();
-        if (control != null) control.close();
+        ControlScreen previous = control;
         control = null;
+        if (previous != null) previous.close();
         immersive = null;
         if (dialog != null) dialog.dismiss();
         super.onDestroy();

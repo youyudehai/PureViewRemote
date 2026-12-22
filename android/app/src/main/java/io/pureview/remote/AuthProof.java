@@ -61,6 +61,11 @@ final class AuthProof implements AutoCloseable {
     }
 
     boolean isAccount() { return mode.equals("account"); }
+    boolean canRetryTrust(JSONObject msg) {
+        return trust != null && trust.resuming() && "auth_fail".equals(msg.opt("type"))
+                && "account_unavailable".equals(msg.opt("code"));
+    }
+
     AccountTrust trustResult(JSONObject msg) {
         return trust != null && (trust.accepted(msg) || trust.rejected(msg)) ? trust : null;
     }

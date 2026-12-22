@@ -18,16 +18,18 @@ final class VideoDatagrams {
     private static final int CHUNK = 1180, GROUP = 8, DATA_HEADER = 17, FEC_HEADER = 20;
     private static final int TAG = 16, MAX_SEALED = VideoFormat.MAX_PACKET + TAG;
     private static final int MAX_CHUNKS = (MAX_SEALED + CHUNK - 1) / CHUNK;
-    // Six consecutive references fit VideoFormat.Frames. Leave room for a
-    // delayed key, a replacement key and incomplete out-of-order packets.
+    // Bound the reorder window; allow a short, larger burst while repairing
+    // a partial IDR so later deltas cannot evict the referenced key too soon.
     private static final int WINDOW = 6, MAX_FRAMES = 10, MAX_BYTES = 12 * 1024 * 1024;
-    private static final int REORDER_MS = 70, KEY_MS = 300;
+    private static final int REORDER_MS = 70, REPAIR_MS = 140, KEY_MS = 300;
 
     private final byte[] key;
     private final ArrayList<Assembly> frames = new ArrayList<>(MAX_FRAMES);
     private boolean closed, stalled, waiting = true;
     private int generation = -1, codec, buffered;
     private long through, received, repaired, lost, lastOutput;
+    private long nextRepair, lastRepair;
+    private int tries;
 
     VideoDatagrams(byte[] key) {
         if (key == null || key.length != 32) throw new IllegalArgumentException("Expected AES-256 key");
@@ -113,6 +115,7 @@ final class VideoDatagrams {
         // Reserve one full chunk per retained packet. A recovered chunk uses
         // its parity block's reservation and may even use the block itself.
         frame.bytes += CHUNK;
+        frame.progress = nowMs;
         buffered += CHUNK;
         frame.repair(group);
         if (frame.count == total) {
@@ -159,13 +162,17 @@ final class VideoDatagrams {
         long newest = through;
         int ready = 0;
         boolean expired = false;
+        long oldest = nowMs;
+        long pendingKey = 0;
         for (int i = frames.size() - 1; i >= 0; --i) {
             Assembly f = frames.get(i);
             if (f.plain == null) {
                 if (f.expired(nowMs)) remove(i);
+                else if (f.isKey() && f.count > 0) pendingKey = Math.max(pendingKey, f.id);
                 continue;
             }
             ready++;
+            oldest = Math.min(oldest, f.created);
             newest = Math.max(newest, f.id);
             if (f.expired(nowMs)) expired = true;
             else if (f.isKey() && (next == null || f.id > next.id)) next = f;
@@ -182,7 +189,20 @@ final class VideoDatagrams {
         }
         // In a newly configured stream, a delta may precede its key and the
         // previous generation may have ended with an arbitrarily large gap.
-        if (expired || ready >= WINDOW || (!waiting && newest - through > WINDOW)) {
+        // A requested repair on cellular can take longer than the normal
+        // 70 ms reorder window. Only give the blocked chain this grace;
+        // complete frames in order are always returned immediately above.
+        long pending = pendingKey > 0 ? pendingKey
+                : !waiting && lastRepair == through + 1 ? lastRepair : 0;
+        boolean hold = pending > 0 && pending < newest && newest - pending < MAX_FRAMES
+                && ready < MAX_FRAMES - 1 && nowMs - oldest < REPAIR_MS;
+        if (hold) {
+            for (int i = 0; i < frames.size(); i++) {
+                Assembly f = frames.get(i);
+                if (f.plain != null && f.id > pending) f.repairWindow = true;
+            }
+        }
+        if (!hold && (expired || ready >= WINDOW || (!waiting && newest - through > WINDOW))) {
             // Never hand the decoder dependent frames following a lost reference.
             lost += newest - through;
             waiting = true;
@@ -206,6 +226,65 @@ final class VideoDatagrams {
     }
 
     boolean needsKeyframe() { return !closed && generation >= 0 && (waiting || stalled); }
+    long deliveredId() { return waiting ? 0 : through; }
+
+    static final class Repair {
+        final long id;
+        final int[] parts;
+
+        Repair(long id, int[] parts) {
+            this.id = id;
+            this.parts = parts;
+        }
+    }
+
+    /** Request only a blocked reference. Leave time for reordering and local XOR repair. */
+    Repair repair(long now) {
+        if (closed || frames.isEmpty() || now < nextRepair) return null;
+        nextRepair = now + 5; // Bound scans even during a large keyframe.
+        Assembly blocked = null;
+        long id = through + 1;
+        long successor = Long.MAX_VALUE;
+        for (int i = 0; i < frames.size(); i++) {
+            Assembly f = frames.get(i);
+            if (f.plain != null) {
+                if (f.id > id) successor = Math.min(successor, f.created);
+            } else if (f.id == id || (f.isKey() && f.id > id)) {
+                blocked = f;
+                id = f.id;
+            }
+        }
+        if (id == lastRepair && tries >= 2) return null;
+        int[] parts;
+        if (blocked == null) {
+            // A complete, authenticated successor demonstrates a gap even
+            // when the (often single datagram) reference was entirely lost.
+            if (waiting || successor > now - 8) return null;
+            parts = new int[0];
+        } else {
+            if (blocked.expired(now) || (waiting && !blocked.isKey())
+                    || now - blocked.progress < 8 || blocked.count == 0) return null;
+            int holes = blocked.parts.length - blocked.count;
+            if (holes > 24 || holes <= 0) return null;
+            blocked.repairWindow = true;
+            parts = new int[Math.min(holes, 12)];
+            for (int i = 0, n = 0; i < blocked.parts.length && n < parts.length; i++) {
+                if (blocked.parts[i] == null) parts[n++] = i;
+            }
+        }
+        tries = id == lastRepair ? tries + 1 : 1;
+        lastRepair = id;
+        nextRepair = now + 50;
+        return new Repair(id, parts);
+    }
+
+    boolean keyArriving(long now) {
+        for (int i = 0; i < frames.size(); i++) {
+            Assembly f = frames.get(i);
+            if (f.isKey() && f.count > 0 && now - f.progress < REPAIR_MS && now - f.created < 1000) return true;
+        }
+        return false;
+    }
     long receivedFrames() { return received; }
     long repairedFrames() { return repaired; }
     long lostFrames() { return lost; }
@@ -229,7 +308,8 @@ final class VideoDatagrams {
         byte[][] parts, parity;
         byte[] plain;
         int count, bytes;
-        boolean repaired;
+        long progress;
+        boolean repaired, repairWindow;
 
         Assembly(long id, long capture, int flags, int total, long now) {
             this.id = id;
@@ -242,7 +322,12 @@ final class VideoDatagrams {
         }
 
         boolean isKey() { return (flags & 1) != 0; }
-        boolean expired(long now) { return now - created >= (isKey() ? KEY_MS : REORDER_MS); }
+        boolean expired(long now) {
+            // A large IDR can take longer than 300 ms to traverse a mobile
+            // uplink. Keep receiving while it is making bounded progress.
+            if (isKey()) return now - progress >= KEY_MS || now - created >= 1000;
+            return now - created >= (repairWindow ? REPAIR_MS : REORDER_MS);
+        }
 
         void repair(int group) {
             recover(group);

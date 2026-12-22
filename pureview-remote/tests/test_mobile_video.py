@@ -73,6 +73,52 @@ class MobileTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _ = self.video.offer
 
+    def test_repairs_only_missing_original_ciphertext_on_confirmed_path(self):
+        self.connect()
+        with patch("mobile_video.time.monotonic", return_value=1) as clock:
+            self.assertTrue(self.send(IDR * 4))
+            self.assertEqual(self.video.last_id, 1)
+            expected = [p for p in self.pacer.enqueue.call_args.args[1] if p[2] == S_VIDEO_CHUNK]
+            for fid, parts in ((True, [0]), (1.0, [1]), (1, [True]), (2, [0]), (1, [1, 1]),
+                               (1, [0.0]), (1, [-1]), (1, [len(expected)]), (1, "1"),
+                               (1, [None]), (1, list(range(13))), (1, [])):
+                self.video.repair(fid, parts, 1)
+            self.video.repair(1, [0], 2)  # wrong stream
+            self.pacer.enqueue_retransmit.assert_not_called()
+            self.video.repair(1, [0, 8], 1)
+            self.video.repair(1, [2], 1)  # rate limited
+            self.pacer.enqueue_retransmit.assert_called_once_with(PHONE, [expected[0], expected[8]])
+            clock.return_value = 1.1
+            self.video.repair(1, [1], 1)
+            clock.return_value = 1.2
+            self.video.repair(1, [2], 1)  # at most twice per frame
+            self.assertEqual(self.pacer.enqueue_retransmit.call_count, 2)
+            self.assertTrue(self.send(DELTA, False))
+            self.video.repair(2, [], 1)
+            self.pacer.enqueue_retransmit.assert_called_with(PHONE, self.pacer.enqueue.call_args.args[1])
+            clock.return_value = 1.4
+            self.video.repair(2, [], 1)  # stale
+            self.assertEqual(self.pacer.enqueue_retransmit.call_count, 3)
+            self.assertEqual(self.video.last_id, 2)
+
+    def test_repair_window_never_crosses_gop_generation_or_close(self):
+        self.connect()
+        with patch("mobile_video.time.monotonic", return_value=1):
+            self.send()
+            for _ in range(12):
+                self.send(DELTA, False)
+            self.assertLessEqual(len(self.video._cache), 12)
+            self.video.repair(1, [0], 1)
+            self.send()
+            self.video.repair(13, [], 1)
+            self.assertFalse(self.send(DELTA, False, gen=2))
+            self.video.repair(14, [0], 2)
+            self.send(gen=2)
+            self.video.close()
+            self.video.repair(15, [0], 2)
+            self.assertEqual(self.video._stored, 0)
+            self.pacer.enqueue_retransmit.assert_not_called()
+
     def test_no_response_to_unauthenticated_or_malformed_probes(self):
         valid = self.probe()
         for packet in (b"", valid[:-1], valid + b"!", corrupt(valid),

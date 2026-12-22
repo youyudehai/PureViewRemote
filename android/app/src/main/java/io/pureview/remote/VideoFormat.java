@@ -141,12 +141,16 @@ final class VideoFormat {
     /** Called under the player's queue lock. Never skip a reference and resume on a delta. */
     static final class Frames {
         private static final int MAX_FRAMES = 6;
+        // A single repair can unblock a full UDP window before the codec
+        // worker runs. Permit these references without growing a paced queue.
+        private static final int BURST_FRAMES = 12, BURST_MS = 48;
+        private static final int RECOVERY_RETRY_MS = 600;
         // Prefer decoding a short burst to waiting for a periodic keyframe.
         private static final int MAX_AGE_MS = 180;
         private final ArrayDeque<Frame> queue = new ArrayDeque<>();
-        private int bytes, next;
+        private int bytes, next, requests;
+        private long firstRequest;
         private boolean needsKey = true;
-        private boolean requested;
 
         void discard() {
             queue.clear();
@@ -159,6 +163,11 @@ final class VideoFormat {
             return first != null && now - first.receivedMs >= MAX_AGE_MS;
         }
 
+        private boolean full(long now) {
+            return queue.size() >= BURST_FRAMES || (queue.size() >= MAX_FRAMES
+                    && now - queue.getFirst().receivedMs >= BURST_MS);
+        }
+
         boolean offer(byte[] packet, long now) {
             if (!valid(packet)) {
                 discard();
@@ -168,8 +177,9 @@ final class VideoFormat {
             if ((packet[1] & 1) != 0) {
                 queue.clear();
                 bytes = 0;
-                needsKey = requested = false;
-            } else if (needsKey || seq != next || queue.size() >= MAX_FRAMES
+                needsKey = false;
+                requests = 0;
+            } else if (needsKey || seq != next || full(now)
                     || bytes + packet.length > MAX_PACKET || expired(now)) {
                 discard();
                 return false;
@@ -187,10 +197,13 @@ final class VideoFormat {
             return frame;
         }
 
-        /** One request per broken reference chain, even if deltas keep arriving. */
-        boolean takeRecovery() {
-            if (!needsKey || requested) return false;
-            requested = true;
+        /** A second break can hit the shared 500 ms IDR cooldown. Retry once,
+         * only while packets still arrive, and never after a fresh key. */
+        boolean takeRecovery(long now) {
+            if (!needsKey || requests >= 2) return false;
+            if (requests == 0) firstRequest = now;
+            else if (now - firstRequest < RECOVERY_RETRY_MS) return false;
+            requests++;
             return true;
         }
     }

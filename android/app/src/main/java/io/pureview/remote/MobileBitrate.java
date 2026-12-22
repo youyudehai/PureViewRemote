@@ -2,8 +2,12 @@ package io.pureview.remote;
 
 /** One observation per UI statistics tick. Never change resolution, FPS or the host profile. */
 final class MobileBitrate {
-    private int ceiling, target, previousStable, framePressure, queuePressure, clean;
+    private int ceiling, target, previousStable, framePressure, queuePressure, lossHistory, clean;
     private long minRtt, reducedRtt, changedAt, probeAfter, repairedAtTick;
+
+    private void clearPressure() {
+        framePressure = queuePressure = lossHistory = clean = 0;
+    }
 
     void reset(long now, int rate) {
         ceiling = target = rate;
@@ -13,7 +17,7 @@ final class MobileBitrate {
         probeAfter = now;
         repairedAtTick = -1;
         previousStable = 0;
-        framePressure = queuePressure = clean = 0;
+        clearPressure();
     }
 
     static boolean eligible(boolean supportedTransport, boolean hot, int viewers) {
@@ -30,7 +34,7 @@ final class MobileBitrate {
         boolean severe = lost >= 2 && lost * 4 >= received + lost;
         if (!allowed || ceiling < 2 || rate != target || elapsed < 700 || elapsed > 2000
                 || (sparse && !severe)) {
-            framePressure = queuePressure = clean = 0;
+            clearPressure();
             if (!allowed || elapsed > 2000) {
                 minRtt = Long.MAX_VALUE;
                 reducedRtt = 0;
@@ -50,6 +54,11 @@ final class MobileBitrate {
         queuePressure = growing ? queuePressure + 1 : 0;
         boolean struggling = loss >= .025 || (behind && (decodeMs > 45 || shown == 0));
         framePressure = struggling ? framePressure + 1 : 0;
+        // A missing reference followed by a clean second can repeat forever
+        // without two consecutive bad ticks. Require multiple *lost* frames
+        // on both sides of the gap, never just FEC repairs or one slow render.
+        lossHistory = ((lossHistory << 1) | (lost >= 2 && loss >= .025 ? 1 : 0)) & 0b111;
+        boolean recurringLoss = lossHistory == 0b101;
 
         // Repaired and authenticated frames are already in received. A burst
         // of repairs defers the next upward probe but never lowers the rate.
@@ -58,7 +67,8 @@ final class MobileBitrate {
                 && decodeMs >= 0 && decodeMs < 40;
         clean = healthy ? clean + 1 : 0;
         int next = rate;
-        if ((framePressure >= 2 || queuePressure >= 2) && now - changedAt >= (severe ? 2_000 : 5_000)) {
+        if ((framePressure >= 2 || queuePressure >= 2 || recurringLoss)
+                && now - changedAt >= (severe ? 2_000 : 5_000)) {
             int floor = Math.min(ceiling, Math.max(3, ceiling / 3));
             next = Math.min(rate, Math.max(floor, rate * (loss >= .10 ? 70 : 82) / 100));
             if (inflated) reducedRtt = rtt;
@@ -74,7 +84,7 @@ final class MobileBitrate {
         target = next;
         previousStable = next > rate ? rate : 0;
         changedAt = now;
-        framePressure = queuePressure = clean = 0;
+        clearPressure();
         return next;
     }
 }

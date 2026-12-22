@@ -133,22 +133,63 @@ public class VideoFormatTest {
     @Test public void queueBoundsLatencyAndRecoversOnlyFromAKeyFrame() {
         VideoFormat.Frames frames = new VideoFormat.Frames();
         assertFalse(frames.offer(packet(0, false, 1), 0));
-        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65), i));
-        assertFalse(frames.offer(packet(7, false, 65), 7));
-        assertNull(frames.poll(7));
-        assertTrue(frames.takeRecovery());
-        assertFalse(frames.offer(packet(8, false, 65), 8));
-        assertFalse(frames.takeRecovery());
+        // Even at 120 Hz a paced queue still has its six-frame limit.
+        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65), i * 8));
+        assertFalse(frames.offer(packet(7, false, 65), 56));
+        assertNull(frames.poll(56));
+        assertTrue(frames.takeRecovery(56));
+        assertFalse(frames.offer(packet(8, false, 65), 57));
+        assertFalse(frames.takeRecovery(57));
         byte[] key = packet(9,true,101);
-        assertTrue(frames.offer(key, 9));
-        assertSame(key, frames.poll(9).packet);
-        assertNull(frames.poll(9));
-        assertFalse(frames.takeRecovery());
-        assertFalse(frames.offer(packet(11,false,65), 10));
-        assertTrue(frames.takeRecovery());
-        assertFalse(frames.offer(packet(10,false,65), 11));
-        assertTrue(frames.offer(packet(-1,true,101), 12));
-        assertTrue(frames.offer(packet(0,false,65), 13));
+        assertTrue(frames.offer(key, 58));
+        assertSame(key, frames.poll(58).packet);
+        assertNull(frames.poll(58));
+        assertFalse(frames.takeRecovery(58));
+        assertFalse(frames.offer(packet(11,false,65), 59));
+        assertTrue(frames.takeRecovery(59));
+        assertFalse(frames.offer(packet(10,false,65), 60));
+        assertTrue(frames.offer(packet(-1,true,101), 61));
+        assertTrue(frames.offer(packet(0,false,65), 62));
+    }
+
+    @Test public void repairedWindowDrainsInOrderWithoutRequestingAnotherIdr() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        // Delayed key plus nine now-decodable UDP references in one receive tick.
+        for (int i = 1; i <= 10; i++) assertTrue(frames.offer(packet(i, i == 1, 65), 100));
+        for (int i = 1; i <= 10; i++)
+            assertEquals(i, ByteBuffer.wrap(frames.poll(100 + i * 2).packet).getInt(2));
+        assertNull(frames.poll(121));
+        assertFalse(frames.takeRecovery(121));
+        assertTrue(frames.offer(packet(11, false, 65), 122));
+    }
+
+    @Test public void shortBurstsKeepHardFrameAndMemoryBounds() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        for (int i = 1; i <= 12; i++) assertTrue(frames.offer(packet(i, i == 1, 65), i));
+        assertFalse(frames.offer(packet(13, false, 65), 13));
+        assertNull(frames.poll(13));
+        byte[] large = Arrays.copyOf(packet(14, true, 65), VideoFormat.MAX_PACKET);
+        assertTrue(frames.offer(large, 14));
+        assertFalse(frames.offer(packet(15, false, 65), 14));
+        assertNull(frames.poll(14));
+    }
+
+    @Test public void cooldownCanOnlyTriggerOneRetryAndFreshKeyCancelsIt() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        assertTrue(frames.offer(packet(1, true, 65), 0));
+        assertFalse(frames.offer(packet(3, false, 65), 10));
+        assertTrue(frames.takeRecovery(10));
+        for (int i = 4; i < 44; i++) {
+            int now = 10 + (i - 3) * 20;
+            assertFalse(frames.offer(packet(i, false, 65), now));
+            assertEquals(now == 610, frames.takeRecovery(now));
+        }
+        assertFalse(frames.takeRecovery(2_000));
+        assertTrue(frames.offer(packet(44, true, 65), 2_010));
+        assertFalse(frames.offer(packet(46, false, 65), 2_020));
+        assertTrue(frames.takeRecovery(2_020));
+        assertTrue(frames.offer(packet(47, true, 65), 2_030));
+        assertFalse(frames.takeRecovery(2_620));
     }
 
     @Test public void slowDecoderDropsExpiredChainAtInputAndOutput() {
@@ -157,12 +198,12 @@ public class VideoFormatTest {
         assertTrue(frames.offer(packet(11,false,65), 150));
         assertEquals(100, frames.poll(279).receivedMs);
         assertNull(frames.poll(330));
-        assertTrue(frames.takeRecovery());
+        assertTrue(frames.takeRecovery(330));
         assertFalse(frames.offer(packet(12,false,65), 331));
         assertTrue(frames.offer(packet(13,true,101), 332));
         assertFalse(frames.offer(packet(14,false,65), 512));
         assertNull(frames.poll(512));
-        assertTrue(frames.takeRecovery());
+        assertTrue(frames.takeRecovery(512));
     }
 
     @Test public void newerKeySupersedesStaleOrCorruptFramesAndCancelsRecovery() {
@@ -171,13 +212,13 @@ public class VideoFormatTest {
         byte[] key = packet(2,true,101);
         assertTrue(frames.offer(key, 500));
         assertSame(key, frames.poll(500).packet);
-        assertFalse(frames.takeRecovery());
+        assertFalse(frames.takeRecovery(500));
         assertFalse(frames.offer(new byte[0], 501));
         assertFalse(frames.offer(packet(3,false,65), 502));
         assertTrue(frames.offer(packet(10,true,101), 503));
-        assertFalse(frames.takeRecovery());
+        assertFalse(frames.takeRecovery(503));
         frames.discard();
         assertFalse(frames.offer(packet(11,false,65), 504));
-        assertTrue(frames.takeRecovery());
+        assertTrue(frames.takeRecovery(504));
     }
 }

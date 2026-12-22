@@ -8,10 +8,11 @@ from __future__ import annotations
 import hmac
 import secrets
 import struct
+import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from udp_proto import CODEC_H264, CODEC_HEVC, MAGIC, pack_video_chunks
+from udp_proto import CODEC_H264, CODEC_HEVC, MAGIC, S_VIDEO_CHUNK, pack_video_chunks
 
 _HELLO = MAGIC + b"\x30"
 _CHALLENGE = MAGIC + b"\xb0"
@@ -22,6 +23,8 @@ _MIN_INTERVAL = 0.2
 _AAD = struct.Struct(">BBII")
 _VIDEO = struct.Struct(">BBIIQ")
 _MAX_FID = 0xFFFFFFFF
+_MAX_REPAIR_CHUNKS = 12
+_MAX_STORED_CHUNKS = 2560  # <= 3 MiB of ciphertext payload per active session
 
 
 class MobileVideo:
@@ -41,6 +44,10 @@ class MobileVideo:
         # reply may still arrive while a fresh probe is already in flight.
         self._challenges: dict[bytes, tuple[tuple[str, int], bytes, float]] = {}
         self._fid = 0
+        self.last_id = 0
+        self._cache: dict[int, tuple[float, list[bytes], int]] = {}
+        self._stored = 0
+        self._next_repair = float("-inf")
         self._stream = None
         self._need_key = True
 
@@ -66,6 +73,7 @@ class MobileVideo:
 
     def close(self) -> None:
         self._addr = None
+        self._reset_cache()
         self._challenges.clear()
         self._key = self._proof = b""
         self._cipher = None
@@ -103,6 +111,52 @@ class MobileVideo:
             self._challenges.clear()
         return None
 
+    def _reset_cache(self) -> None:
+        self._cache.clear()
+        self._stored = 0
+
+    def _remember(self, fid: int, chunks: list[bytes], keyframe: bool) -> None:
+        # Retain references to the original wire bytes. No re-encryption,
+        # parity retransmission or cross-GOP repairs.
+        if keyframe:
+            self._reset_cache()
+        if len(chunks) > _MAX_STORED_CHUNKS:
+            return
+        data = [chunk for chunk in chunks if chunk[2] == S_VIDEO_CHUNK]
+        now = time.monotonic()
+        for old in tuple(self._cache):
+            expires, packets, _ = self._cache[old]
+            if expires <= now or len(self._cache) >= 12 or self._stored + len(data) > _MAX_STORED_CHUNKS:
+                del self._cache[old]
+                self._stored -= len(packets)
+        self._cache[fid] = (now + (0.8 if keyframe else 0.16), data, 0)
+        self._stored += len(data)
+
+    def repair(self, fid, parts, generation: int) -> None:
+        """Only called for the owning WSS. Never use an address supplied by the requester."""
+        if (not self.ready or not self._started or self._stream is None or self._stream[0] != generation
+                or type(fid) is not int or fid not in self._cache or not isinstance(parts, list)
+                or len(parts) > _MAX_REPAIR_CHUNKS):
+            return
+        now = time.monotonic()
+        expires, packets, tries = self._cache[fid]
+        if now < self._next_repair or now >= expires or tries >= 2:
+            return
+        # An empty list denotes a completely lost *small* frame, including
+        # single-packet deltas with no XOR parity.
+        if not parts:
+            if len(packets) > _MAX_REPAIR_CHUNKS:
+                return
+            selected = packets
+        elif (any(type(i) is not int or not 0 <= i < len(packets) for i in parts)
+              or len(set(parts)) != len(parts)):
+            return
+        else:
+            selected = [packets[i] for i in parts]
+        self._next_repair = now + 0.04
+        self._cache[fid] = expires, packets, tries + 1
+        self._pacer.enqueue_retransmit(self._addr, selected)
+
     def send(self, data: bytes, keyframe: bool, codec_id: int, generation: int,
              capture_ms: int, pts_us: int, fps: int) -> bool:
         """Queue only authenticated ciphertext. Never wrap the per-key nonce."""
@@ -113,6 +167,7 @@ class MobileVideo:
             return False
         stream = (generation, codec_id)
         if stream != self._stream:
+            self._reset_cache()
             if self._stream is not None:
                 self._pacer.clear_pending()
             self._stream = stream
@@ -142,5 +197,7 @@ class MobileVideo:
         if not chunks:
             return False
         self._pacer.enqueue([self._addr], chunks, bool(key), fps)
+        self.last_id = fid
+        self._remember(fid, chunks, bool(key))
         self._need_key = False
         return True

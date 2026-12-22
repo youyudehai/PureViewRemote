@@ -2,9 +2,15 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.2/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.8.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.3/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.3/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.8.3 · 手机重连、画面稳定与鼠标快捷键
+
+- **断开后再连接** 在设备页直接点刚使用的电脑。手机会先通知电脑结束上次会话，再关闭组网。电脑会等待旧连接释放并重新验证本次请求。信任快连暂不可用时可点「重试连接」。
+- **鼠标操作** 点快捷栏「鼠标」即可显示底部左右键和右侧滚轮。上下滑动滚轮或轻点两端可滚屏。保留原有自定义布局，想改用新版排列可在「操作 → 编辑布局」点「恢复默认」并保存。[查看效果](android/screenshots/quickpad.png)
+- **减少画面停顿** 两端升级后，手机可核对电脑最后发送的画面序号，静止桌面不再仅因数秒无变化而切换 WSS。丢失少量数据时先请求补发，持续断流时仍会回退。原画模式在独享且支持实时调码的 UDP 连接上也可临时调整码率，保持原有分辨率和目标帧率。
 
 ## v2.8.2 · 安卓远控和视频恢复
 
@@ -123,7 +129,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ![Windows 设备侧栏，示例数据](pureview-remote/screenshots/home-light.png)
 
-**手机单手操作**。点侧边按钮，选「操作 → 快捷操作」即可使用浮动鼠标、滚轮、键盘、桌面和任务视图。拖动侧边按钮可换到另一侧。点「收起」恢复之前的操作方式。[查看完整操作说明](android/README.md#操作电脑)
+**手机单手操作**。点快捷栏「鼠标」或选择「操作 → 快捷操作」即可使用浮动鼠标、滚轮、键盘、桌面和任务视图。拖动侧边按钮可换到另一侧。点「收起」恢复之前的操作方式。[查看完整操作说明](android/README.md#操作电脑)
 
 ![安卓快捷操作，示例画面](android/screenshots/quickpad.png)
 
@@ -132,7 +138,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑和安卓手机也更新到 v2.8.2，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
+2. 另一台电脑和安卓手机也更新到 v2.8.3，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 首次验证和重新验证时，软件通过微软返回的账号身份核对请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -171,7 +177,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.2 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.3 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。

@@ -58,6 +58,7 @@ IN_FRAME_ACK = 0x14
 _ABR_LADDER = [3, 5, 8, 12, 18, 28, 40]
 _DIRECT_LEASE_SECONDS = 2.0
 _CHALLENGE_TTL = 15.0
+_MOBILE_DRAIN_SECONDS = 1.5
 _AUTH_MAX_BYTES = 8192
 _AUTH_MAX_IPS = 1024
 # Match Android MobileQuality.patch. Never restore monitor or capture settings
@@ -130,6 +131,7 @@ class ClientSession:
     mobile: MobileVideo | None = field(default=None, repr=False)
     # A negotiated WSS capability, independent of whether UDP is reachable.
     mobile_annex_b: bool = False
+    detached: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     next_mobile_idr: float = 0.0
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     last_init: StreamInitInfo | None = field(default=None, repr=False)
@@ -973,7 +975,7 @@ class PureViewServer:
                 "codec": "hvc1" if codec == CODEC_HEVC else "avc1",
                 "width": info.width, "height": info.height, "annex_b": True, "description_b64": ""}}
             if path is not None:
-                msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec)
+                msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec, mobile_nack=1)
         elif info.init_segment:
             msg = {"type": "video_init", "stream": info.to_meta_dict()}
         else:
@@ -1185,6 +1187,28 @@ class PureViewServer:
             if sess.ctrl_ws is ws:
                 sess.ctrl_ws = None
 
+    async def _wait_mobile_detach(self, ip: str, auth: dict) -> None:
+        """Allow the previous phone's close to race its next TLS handshake.
+
+        This is a wait only. Never evict a live connection on the basis of
+        an unsigned hello. Normal challenge, signature and revocation checks
+        still run after the wait, even on timeout or a concurrent logout.
+        """
+        key = auth.get("public_key")
+        grants = getattr(self.config, "account_grants", None)
+        if (ip != "127.0.0.1" or auth.get("mobile_video") != 1 or self._stopping
+                or not valid_public_key(key) or not grants):
+            return
+        for previous in self.clients.values():
+            grant = previous.grant
+            if (grant and grant.policy == "account"
+                    and grants.occupies(key, grant.public_key, grant.response_hash)):
+                try:
+                    await asyncio.wait_for(previous.detached.wait(), _MOBILE_DRAIN_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                return
+
     async def _handle_ws(self, ws: ServerConnection) -> None:
         # Route dedicated control channel /ws/ctrl?sid=...
         req_path = ws.request.path if getattr(ws, "request", None) is not None else "/ws"
@@ -1227,6 +1251,8 @@ class PureViewServer:
             auth = None
         if files_only and auth and auth.get("proof_mode") not in ("password", "device"):
             auth = None
+        if auth and auth.get("proof_mode") == "account":
+            await self._wait_mobile_detach(ip, auth)
         if auth and "proof_mode" in auth:
             challenge = self._issue_challenge(ip, auth)
             if challenge:
@@ -1386,25 +1412,31 @@ class PureViewServer:
                 if isinstance(msg, (bytes, bytearray)):
                     self._handle_binary_input(sess, msg)
                 elif isinstance(msg, str):
-                    await self._handle_json_message(sess, msg, reply_ws=ws)
+                    if await self._handle_json_message(sess, msg, reply_ws=ws) and mobile_viewer:
+                        break
         except ConnectionClosed:
             pass
         except Exception as exc:
             log.debug("Client session ended (%s): %s", ip, exc)
         finally:
             self.clients.pop(ws, None)
+            self._sessions_by_id.pop(sess.session_id, None)
             disconnect_files(sess)
+            self._close_mobile(sess)
+            self.input_ctrl.release_all()
+            # Drop the old lease before waiting for pointer, socket or GPU
+            # shutdown. The outer finally also handles failures before registration.
+            # Release checks the response hash, so late cleanup cannot revoke a new lease.
+            self._release_account(grant)
+            sess.detached.set()
             if pointer_task is not None:
                 pointer_task.cancel()
                 await asyncio.gather(pointer_task, return_exceptions=True)
-            self._close_mobile(sess)
-            self._sessions_by_id.pop(sess.session_id, None)
             if sess.ctrl_ws is not None:
                 try:
                     await sess.ctrl_ws.close(1000, "Main closed")
                 except Exception:
                     pass
-            self.input_ctrl.release_all()
             log.info("Client disconnected from %s (remaining=%d)", ip, len(self.clients))
             if self.on_event:
                 self.on_event(f"远程设备已断开：{client_name}（剩余 {len(self.clients)} 台）")
@@ -1471,7 +1503,8 @@ class PureViewServer:
                 await self.easytier.restart(ec)
             return True
 
-    async def _handle_json_message(self, sess: ClientSession, raw: str, reply_ws: ServerConnection | None = None) -> None:
+    async def _handle_json_message(self, sess: ClientSession, raw: str, reply_ws: ServerConnection | None = None) -> bool | None:
+        """Return True only for a main-channel disconnect from this session."""
         out_ws = reply_ws or sess.ctrl_ws or sess.ws
         try:
             msg = json.loads(raw)
@@ -1485,8 +1518,10 @@ class PureViewServer:
         if mtype == "ping":
             if "rtt" in msg and isinstance(msg.get("rtt"), (int, float)) and msg["rtt"] >= 0:
                 sess.rtt_ms = float(msg["rtt"])
+            mobile = sess.mobile if reply_ws is sess.ws else None
             await self._send_json(out_ws, {
                 "type": "pong",
+                **({"mobile_last_id": mobile.last_id} if mobile and mobile.ready else {}),
                 "t": msg.get("t", 0),
                 "server_fps": self.video.measured_fps,
                 "encoder": self.video.active_encoder,
@@ -1496,6 +1531,11 @@ class PureViewServer:
                 "cur_mbps": self.video.config.bitrate_mbps,
                 "runtime": self._viewer_status(),
             })
+        elif mtype == "mobile_nack":
+            if (reply_ws is sess.ws and not self._stopping and self.clients.get(sess.ws) is sess
+                    and sess.mobile is not None and sess.last_init is not None
+                    and sess.last_init is self.video.init_info and not self._account_revoked(sess.grant)):
+                sess.mobile.repair(msg.get("id"), msg.get("parts"), self.udp._stream_gen)
         elif mtype == "mobile_fallback" and reply_ws is sess.ws and sess.mobile is not None:
             await self._fallback_mobile(sess, sess.mobile)
         elif mtype == "key":
@@ -1510,6 +1550,8 @@ class PureViewServer:
             text = str(msg.get("text", ""))
             if text:
                 self.input_ctrl.type_text(text)
+        elif mtype == "mobile_disconnect" and reply_ws is sess.ws:
+            return True
         elif mtype == "release_all":
             self.input_ctrl.release_all()
         elif mtype == "set_mode":

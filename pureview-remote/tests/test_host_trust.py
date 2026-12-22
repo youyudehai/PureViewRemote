@@ -1,8 +1,9 @@
 """Fresh Graph exchange followed by account-bound, local challenge reconnects."""
 
 import asyncio
+import json
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -48,6 +49,92 @@ class HostTrustTests(harness.GraphFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.messages[1]["account_trust"], True)
         self.assertTrue(self.grants.valid(self.public))
         self.assertFalse(self.grants.valid(public_key_hex(self.key)))
+
+    async def open_phone(self, request, key):
+        """A still-connected WSS viewer, including the initial enrollment path."""
+        ws = MagicMock()
+        ws.request.path = "/ws"
+        ws.remote_address = self.addr
+        messages, queue = [], asyncio.Queue()
+        hello = dict(request, type="auth", mobile_video=1, mobile_annex_b=True)
+        connected = asyncio.Event()
+
+        async def receive():
+            return json.dumps(hello if not messages else transport.signed(hello, messages[-1], key))
+
+        async def stream():
+            connected.set()
+            while True:
+                yield await queue.get()
+
+        ws.recv = receive
+        ws.send = AsyncMock(side_effect=lambda raw: messages.append(json.loads(raw)))
+        ws.__aiter__.side_effect = stream
+        task = asyncio.create_task(self.host._handle_ws(ws))
+        self.addCleanup(task.cancel)
+        await asyncio.wait_for(connected.wait(), 2)
+        self.assertIn("auth_ok", [m["type"] for m in messages])
+        return task, queue, self.host.clients[ws]
+
+    async def test_immediate_phone_reconnect_while_enrollment_session_is_still_draining(self):
+        old, queue, session = await self.open_phone(self.first, self.key)
+        self.assertNotEqual(session.grant.public_key, self.public)
+        stopping, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            if not stopping.is_set():
+                stopping.set()
+                await finish.wait()
+
+        self.host._maybe_stop_pipelines_if_idle.side_effect = stop
+        retry = asyncio.create_task(self.open_phone(self.resume, self.trusted))
+        self.addCleanup(retry.cancel)
+        await asyncio.sleep(0.02)
+        self.assertFalse(retry.done())
+        queue.put_nowait('{"type":"release_all"}')
+        await asyncio.sleep(0)
+        self.assertFalse(session.detached.is_set(), "releasing pressed keys must not log out")
+        queue.put_nowait('{"type":"mobile_disconnect"}')
+        queue.put_nowait('{"type":"text","text":"late input"}')
+        await asyncio.wait_for(stopping.wait(), 1)
+        new, close, current = await retry
+        self.assertTrue(session.detached.is_set())
+        self.assertFalse(old.done())
+        self.assertNotIn(self.addr[0], self.host._failed_auth)
+        self.host.input_ctrl.type_text.assert_not_called()
+        finish.set()
+        await old
+        self.assertTrue(self.grants.active(self.public, current.grant.response_hash))
+        close.put_nowait('{"type":"mobile_disconnect"}')
+        await new
+        self.assertTrue(self.grants.valid(self.public))
+
+    async def test_busy_phone_cannot_be_replaced_or_resumed_without_proof(self):
+        await self.enroll()
+        old, queue, session = await self.open_phone(self.resume, self.trusted)
+        hello = dict(self.resume, mobile_video=1)
+        with patch.object(transport.server, "_MOBILE_DRAIN_SECONDS", .01):
+            self.assertEqual(await self.ws_auth(hello, self.trusted), ["auth_fail"])
+            self.assertEqual(self.messages[0]["code"], "account_unavailable")
+        self.assertTrue(self.grants.active(self.public, session.grant.response_hash))
+        self.assertFalse(old.done())
+        retry = asyncio.create_task(self.ws_auth(hello, self.key))
+        await asyncio.sleep(.02)
+        queue.put_nowait('{"type":"mobile_disconnect"}')
+        await old
+        self.assertEqual(await retry, ["auth_challenge", "auth_fail"])
+        self.assertIn("auth_ok", await self.ws_auth(hello, self.trusted))
+
+    async def test_revoke_during_mobile_wait_cannot_revive_the_lease(self):
+        await self.enroll()
+        old, queue, _ = await self.open_phone(self.resume, self.trusted)
+        retry = asyncio.create_task(self.ws_auth(dict(self.resume, mobile_video=1), self.trusted))
+        await asyncio.sleep(.02)
+        self.assertTrue(self.grants.revoke_trusted(self.public))
+        queue.put_nowait('{"type":"mobile_disconnect"}')
+        await old
+        self.assertEqual(await retry, ["auth_fail"])
+        self.assertEqual(self.messages[0]["code"], "invalid_credentials")
 
     async def test_windows_controller_enrolls_after_udp_ack_then_reconnects_locally(self):
         login = self.b.graph_login

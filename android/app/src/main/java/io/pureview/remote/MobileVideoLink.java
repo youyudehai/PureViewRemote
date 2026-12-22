@@ -25,6 +25,7 @@ final class MobileVideoLink implements AutoCloseable {
         void ready();
         void video(byte[] packet, int generation);
         void requestKey();
+        default void repair(VideoDatagrams.Repair request, int generation) {}
         void failed();
     }
 
@@ -40,13 +41,26 @@ final class MobileVideoLink implements AutoCloseable {
     private DatagramSocket socket;
     private volatile boolean closed;
     private volatile Config requested;
+    private volatile SentFrame sentFrame;
     private volatile long lost, received, repaired;
 
     private static final class Config {
         final int generation, codec;
-        Config(int generation, int codec) {
+        final boolean repairs;
+        Config(int generation, int codec, boolean repairs) {
             this.generation = generation;
             this.codec = codec;
+            this.repairs = repairs;
+        }
+    }
+
+    private static final class SentFrame {
+        final Config stream;
+        final long id, probe;
+        SentFrame(Config stream, long id, long probe) {
+            this.stream = stream;
+            this.id = id;
+            this.probe = probe;
         }
     }
 
@@ -97,12 +111,22 @@ final class MobileVideoLink implements AutoCloseable {
         worker.start();
     }
 
-    synchronized void configure(int gen, int codecId) {
+    void configure(int gen, int codecId) { configure(gen, codecId, false); }
+
+    synchronized void configure(int gen, int codecId, boolean repairs) {
         if (closed || !started || gen < 0 || gen > 255 || codecId < 0 || codecId > 1) return;
         if (requested == null || gen != requested.generation || codecId != requested.codec) {
-            requested = new Config(gen, codecId);
+            requested = new Config(gen, codecId, repairs);
             notifyAll();
         }
+    }
+
+    // Only fresh, matched pongs on the pinned control socket can confirm that
+    // the host has not enqueued any new frames. UDP probes never extend life.
+    void hostSent(long id, long probe) {
+        Config stream = requested;
+        if (stream != null && id > 0 && id <= 0xffffffffL)
+            sentFrame = new SentFrame(stream, id, probe);
     }
 
     // UDP may overtake the WSS description for the very first keyframe.
@@ -224,6 +248,9 @@ final class MobileVideoLink implements AutoCloseable {
                     link.setSoTimeout(15);
                     deadline = now + 4000;
                 }
+                // An encoder change can end a long static period. Give its
+                // first new reference the usual deadline, once per output.
+                if (video.deliveredId() != 0) deadline = now + 4000;
                 video.configure(latest.generation, latest.codec);
                 active = latest;
                 nextKey = Math.max(nextKey, now + 300);
@@ -242,7 +269,20 @@ final class MobileVideoLink implements AutoCloseable {
                 deadline = now + 4000;
                 listener.video(frame, active.generation);
             }
-            if (!closed && active == requested && now >= nextKey && video.needsKeyframe()) {
+            if (closed || active != requested) continue;
+            SentFrame host = sentFrame;
+            boolean idle = host != null && host.stream == active && host.id == video.deliveredId()
+                    && now - host.probe < 2200;
+            if (idle) {
+                // The decoder already has the latest desktop. Use the time of
+                // the probe so a stale reply cannot indefinitely hide a cut.
+                deadline = Math.max(deadline, host.probe + 4000);
+            }
+            if (active.repairs) {
+                VideoDatagrams.Repair request = video.repair(now);
+                if (request != null) listener.repair(request, active.generation);
+            }
+            if (!idle && now >= nextKey && video.needsKeyframe() && !video.keyArriving(now)) {
                 nextKey = now + 500;
                 listener.requestKey();
             }

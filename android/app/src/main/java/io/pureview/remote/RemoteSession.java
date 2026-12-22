@@ -12,6 +12,8 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.Base64;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -26,6 +28,7 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import okio.ByteString;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -67,6 +70,9 @@ public final class RemoteSession implements AutoCloseable {
 
     private volatile Phase phase = Phase.NEW;
     private volatile WebSocket socket;
+    private final CompletableFuture<Void> drained = new CompletableFuture<>();
+    private WebSocket closingSocket;
+    private volatile boolean retryTrust;
     private AuthProof auth;
     private ScheduledFuture<?> deadline;
     private final RoundTrips probes = new RoundTrips();
@@ -308,10 +314,12 @@ public final class RemoteSession implements AutoCloseable {
         }
 
         @Override public void onClosed(WebSocket ws, int code, String reason) {
+            if (drainComplete(ws)) return;
             finish("连接已关闭。");
         }
 
         @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
+            if (drainComplete(ws)) return;
             boolean invalidPeer = MeshLink.certificateError(error);
             synchronized (RemoteSession.this) {
                 if (phase == Phase.CLOSED || socket != ws) return;
@@ -341,6 +349,7 @@ public final class RemoteSession implements AutoCloseable {
                 return;
             }
             if (proof != null && proof.isAccount() && "account_unavailable".equals(msg.opt("code"))) {
+                retryTrust = proof.canRetryTrust(msg);
                 finish("电脑暂时无法验证同账号连接，请稍后重试。");
                 return;
             }
@@ -417,6 +426,9 @@ public final class RemoteSession implements AutoCloseable {
                     // Cumulative host discards, not TCP packet loss. Ignore
                     // malformed or backwards counters and unsolicited pongs.
                     long dropped = msg.optLong("dropped", -1);
+                    MobileVideoLink link = mobile;
+                    if (link != null && msg.has("mobile_last_id"))
+                        link.hostSent(msg.optLong("mobile_last_id", 0), sent);
                     if (mobile == null && dropped > wssDropped && dropped <= Integer.MAX_VALUE)
                         wssDropped = dropped;
                     if (msg.has("runtime")) report(msg);
@@ -519,6 +531,17 @@ public final class RemoteSession implements AutoCloseable {
                 @Override public void requestKey() {
                     if (isUdpVideo()) requestKeyFrame();
                 }
+                @Override public void repair(VideoDatagrams.Repair request, int gen) {
+                    synchronized (RemoteSession.this) {
+                        if (phase != Phase.ACTIVE || mobile == null || generation != gen) return;
+                        try {
+                            sendJson(new JSONObject().put("type", "mobile_nack")
+                                    .put("id", request.id).put("parts", new JSONArray(request.parts)));
+                        } catch (JSONException ignored) {
+                            // The IDR and WSS recovery paths remain independent.
+                        }
+                    }
+                }
                 @Override public void failed() {
                     synchronized (RemoteSession.this) {
                         if (mobile != null) fallback();
@@ -545,7 +568,7 @@ public final class RemoteSession implements AutoCloseable {
         stream.put("stream_gen", gen);
         // Accept fragments while the decoder is being prepared. The video
         // callback takes this session lock, so it cannot overtake onStream.
-        mobile.configure(gen, codec);
+        mobile.configure(gen, codec, msg.optInt("mobile_nack") == 1);
         report(msg);
         listener.onStream(stream);
     }
@@ -604,6 +627,15 @@ public final class RemoteSession implements AutoCloseable {
         if (!socket.send("{\"type\":\"request_keyframe\"}")) finish("网络繁忙，连接已结束。");
     }
 
+    // OkHttp queues the close frame. Destroying EasyTier immediately would
+    // strand the host's active account lease until its dead-peer timeout.
+    private synchronized boolean drainComplete(WebSocket ws) {
+        if (ws != closingSocket) return false;
+        closingSocket = null;
+        drained.complete(null);
+        return true;
+    }
+
     private void finish(String message) {
         synchronized (this) {
             if (phase == Phase.CLOSED) return;
@@ -622,13 +654,23 @@ public final class RemoteSession implements AutoCloseable {
             WebSocket ws = socket;
             socket = null;
             if (ws != null) {
-                if (active) ws.send("{\"type\":\"release_all\"}");
+                if (active) {
+                    ws.send("{\"type\":\"release_all\"}");
+                    ws.send("{\"type\":\"mobile_disconnect\"}");
+                }
                 if (active && ws.close(1000, null)) {
-                    timers.schedule(ws::cancel, 1500, TimeUnit.MILLISECONDS);
+                    closingSocket = ws;
+                    timers.schedule(() -> {
+                        if (!drained.isDone()) {
+                            ws.cancel();
+                            drainComplete(ws);
+                        }
+                    }, 1500, TimeUnit.MILLISECONDS);
                 } else {
                     ws.cancel();
                 }
             }
+            if (closingSocket == null) drained.complete(null);
             timers.shutdown();
         }
         listener.onClosed(message);
@@ -637,4 +679,11 @@ public final class RemoteSession implements AutoCloseable {
     @Override public void close() {
         finish("已断开连接。");
     }
+
+    CompletionStage<Void> closeAndDrain() {
+        close();
+        return drained;
+    }
+
+    boolean canRetryTrust() { return retryTrust; }
 }

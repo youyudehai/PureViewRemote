@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.SystemClock;
 
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 import java.util.function.Predicate;
 
 /** At most one speculative route per visit to the foreground device list.
@@ -19,6 +20,7 @@ final class DevicePreconnect {
     private final ConnectivityManager networks;
     private Pending pending;
     private boolean attempted;
+    private int generation;
 
     DevicePreconnect(MainActivity ui, MicrosoftLogin login, Handler main) {
         this.ui = ui;
@@ -86,7 +88,20 @@ final class DevicePreconnect {
         attempted = false;
     }
 
+    // Returning from a verified desktop is a new visit. Do not start a
+    // second EasyTier process while the old socket is flushing, or let a
+    // late close rearm a cancelled visit, account switch or newer tap.
+    void afterDisconnect(CompletionStage<Void> released) {
+        int ticket = generation;
+        released.thenRun(() -> main.post(() -> {
+            if (ticket != generation || pending != null || !ui.deviceListVisible()) return;
+            attempted = false;
+            ui.updateDevices();
+        }));
+    }
+
     void stop() {
+        generation++;
         attempted = true;
         Pending current = pending;
         if (current == null) return;

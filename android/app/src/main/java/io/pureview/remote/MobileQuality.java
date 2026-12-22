@@ -31,7 +31,7 @@ final class MobileQuality {
 
         boolean persistable() { return this != RESYNC; }
         boolean needsPreset() { return persistable() && this != ORIGINAL; }
-        boolean adaptive() { return this == SMART || this == OFFICE; }
+        boolean adaptive() { return this == ORIGINAL || this == SMART || this == OFFICE; }
     }
 
     interface Hardware {

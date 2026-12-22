@@ -211,6 +211,91 @@ public final class VideoDatagramsTest {
         assertEquals(2, receiver.receivedFrames());
     }
 
+    @Test public void burstLossRequestsOnlyHolesAndRecoversBeforeFollowingDeltasExpire() throws Exception {
+        receiver.configure(1, 0);
+        byte[] first = sample(1, 1, CHUNK * 10);
+        List<byte[]> chunks = packets(key, 1, 1, 1, first);
+        for (int i = 0; i < chunks.size(); ++i) {
+            if (i != 1 && i != 2 && i != 3) accept(chunks.get(i), 5);
+        }
+        send(2, 0, 12);
+        assertNull(receiver.poll(12));
+        assertNull(receiver.repair(12));
+        VideoDatagrams.Repair request = receiver.repair(18);
+        assertEquals(1, request.id);
+        assertArrayEquals(new int[]{1, 2, 3}, request.parts);
+        assertNull(receiver.repair(60));
+        assertNull(receiver.poll(91));
+        assertEquals(0, receiver.lostFrames());
+        // Two retransmitted data packets plus the original parity recover all three.
+        accept(chunks.get(1), 95);
+        accept(chunks.get(2), 95);
+        assertArrayEquals(first, receiver.poll(95));
+        assertNotNull(receiver.poll(95));
+        assertEquals(2, receiver.deliveredId());
+        assertNull(receiver.repair(100));
+        assertFalse(receiver.needsKeyframe());
+    }
+
+    @Test public void wholeFrameNackRequiresAuthenticatedSuccessorAndIsBounded() throws Exception {
+        receiver.configure(1, 0);
+        send(1, 1, 0);
+        assertNotNull(receiver.poll(0));
+        byte[] forged = deltaPacket(key, 1, 3);
+        forged[23] ^= 1;
+        accept(forged, 10);
+        assertNull(receiver.repair(22));
+        send(3, 0, 25);
+        assertNull(receiver.poll(25));
+        VideoDatagrams.Repair request = receiver.repair(34);
+        assertEquals(2, request.id);
+        assertEquals(0, request.parts.length);
+        assertNull(receiver.repair(56));
+        send(2, 0, 62);
+        assertNotNull(receiver.poll(62));
+        assertNotNull(receiver.poll(62));
+        assertEquals(0, receiver.lostFrames());
+        send(5, 0, 88);
+        assertNull(receiver.poll(159));
+        assertNull(receiver.repair(159));
+        assertEquals(0, receiver.deliveredId());
+    }
+
+    @Test public void slowLargeInProgressIdrSurvivesOriginalThreeHundredMsTimeout() throws Exception {
+        receiver.configure(1, 0);
+        byte[] first = sample(1, 1, CHUNK * 4);
+        List<byte[]> chunks = packets(key, 1, 1, 1, first);
+        for (int i = 0; i < 4; ++i) {
+            accept(chunks.get(i), i * 100);
+            assertNull(receiver.poll(i * 100));
+            assertTrue(receiver.keyArriving(i * 100));
+        }
+        accept(chunks.get(4), 430);
+        assertArrayEquals(first, receiver.poll(430));
+        assertFalse(receiver.keyArriving(431));
+    }
+
+    @Test public void requestedDeltaMayArriveAfterSeventyMsButGraceIsBounded() throws Exception {
+        receiver.configure(1, 0);
+        send(1, 1, 1);
+        assertNotNull(receiver.poll(1));
+        send(3, 0, 2);
+        assertNull(receiver.poll(2));
+        assertEquals(2, receiver.repair(15).id);
+        assertNull(receiver.poll(86));
+        assertFalse(receiver.needsKeyframe());
+        send(2, 0, 103);
+        assertNotNull(receiver.poll(103));
+        assertNotNull(receiver.poll(103));
+        send(5, 0, 120);
+        assertNull(receiver.poll(120));
+        assertEquals(4, receiver.repair(135).id);
+        assertNull(receiver.poll(175));
+        assertNull(receiver.poll(261));
+        assertTrue(receiver.needsKeyframe());
+        assertEquals(2, receiver.lostFrames());
+    }
+
     @Test public void delayedFirstKeyAfterGenerationGapAndIdleRecovery() throws Exception {
         receiver.configure(1, 0);
         send(42, 0, 1);

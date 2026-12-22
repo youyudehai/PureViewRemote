@@ -27,6 +27,7 @@ import static io.pureview.remote.RemoteDeck.SKY;
 final class QuickPad extends FrameLayout {
     interface Actions {
         void keyboard();
+        void toggleMouse();
         void desktop();
         void overview();
         void hide();
@@ -45,7 +46,7 @@ final class QuickPad extends FrameLayout {
     private final Wheel wheel;
     private boolean right = true, mouse = true;
     private int leftInset, topInset, rightInset, bottomInset;
-    private int railX, railY, itemW, itemH, columns;
+    private int railX, railY, itemW, itemH, columns, rows;
 
     private final PadLayout saved = new PadLayout();
     private final View[] controls;
@@ -77,11 +78,13 @@ final class QuickPad extends FrameLayout {
         rail.setStroke(ui.dp(1), 0x738eabe0);
         shortcuts = new Key[]{
                 new Key("键盘", R.drawable.pad_keyboard, actions::keyboard),
+                new Key("鼠标", R.drawable.remote_mouse, actions::toggleMouse),
                 new Key("桌面", R.drawable.pad_desktop, actions::desktop),
                 new Key("任务视图", R.drawable.pad_overview, actions::overview),
                 new Key("收起", R.drawable.pad_hide, () -> { releaseButtons(); actions.hide(); })
         };
         for (Key key : shortcuts) addView(key);
+        shortcuts[1].setSelected(mouse);
         addView(primary = new MouseKey("左键", 0));
         addView(wheel = new Wheel());
         addView(secondary = new MouseKey("右键", 2));
@@ -92,6 +95,7 @@ final class QuickPad extends FrameLayout {
     void showMouse(boolean on) {
         if (mouse == on) return;
         mouse = on;
+        shortcuts[1].setSelected(on);
         if (!on) releaseButtons();
         updateMouseVisibility();
     }
@@ -105,7 +109,7 @@ final class QuickPad extends FrameLayout {
     void position(boolean right, int left, int top, int end, int bottom) {
         if (this.right == right && leftInset == left && topInset == top
                 && rightInset == end && bottomInset == bottom) return;
-        if (this.right != right) shortcuts[3].invalidate();
+        if (this.right != right) shortcuts[shortcuts.length - 1].invalidate();
         this.right = right;
         leftInset = left;
         topInset = top;
@@ -125,39 +129,22 @@ final class QuickPad extends FrameLayout {
         setMeasuredDimension(width, height);
         int w = Math.max(0, width - leftInset - rightInset);
         int h = Math.max(0, height - topInset - bottomInset - ui.dp(52));
-        int gap = Math.min(ui.dp(6), w / 12);
-        // Stack the two groups on phones in portrait. In a short landscape window
-        // move the mouse keys beside the rail, clear of the reserved settings handle.
-        boolean withMouse = mouse || editing();
-        boolean beside = withMouse && h < ui.dp(282) && w >= ui.dp(268);
-        boolean stacked = withMouse && !beside;
-        columns = h < ui.dp(stacked ? 248 : 192) ? 2 : 1;
-        if (h < ui.dp(96) && w >= ui.dp(withMouse ? 410 : 208)) columns = 4;
-        int rows = 4 / columns;
+        // Keep the mouse toggle reachable, even when only the pinned rail is visible.
+        columns = h >= ui.dp(220) ? 1 : w >= ui.dp(310) ? 3 : 2;
+        if (h < ui.dp(96) && w >= ui.dp(328)) columns = shortcuts.length;
+        rows = (shortcuts.length + columns - 1) / columns;
         itemW = Math.min(ui.dp(52), w / columns);
         int railW = itemW * columns;
-        int keysH = !withMouse ? 0 : Math.min(ui.dp(70), beside ? h : h / (rows + 1));
-        itemH = Math.max(0, Math.min(ui.dp(51), (stacked ? h - keysH - gap : h) / rows));
+        itemH = Math.min(ui.dp(50), h / rows);
         railX = right ? width - rightInset - railW : leftInset;
         railY = topInset + ui.dp(52);
         for (Key key : shortcuts) measureKey(key, itemW, itemH);
-        if (!withMouse) return;
+        if (!mouse && !editing()) return;
 
-        int available = beside ? w - railW - gap : w;
-        int keyW = Math.max(0, Math.min(ui.dp(188), available) - 2 * gap);
-        int wheelWidth = Math.min(ui.dp(48), keyW / 3);
-        int mouseWidth = (keyW - wheelWidth) / 2;
-        int recess = beside ? railW + gap : 0;
-        int rowW = 2 * (mouseWidth + gap) + wheelWidth;
-        int keysX = right ? width - rightInset - rowW - recess : leftInset + recess;
-        int keysY = height - bottomInset - keysH;
         this.width = w;
         this.height = Math.max(0, height - topInset - bottomInset);
         tray = new Box(railX - leftInset, 0, railW, ui.dp(52) + itemH * rows);
-        int x = keysX - leftInset, y = keysY - topInset;
-        defaults = new Box[]{new Box(x, y, mouseWidth, keysH),
-                new Box(x + mouseWidth + gap, y, wheelWidth, keysH),
-                new Box(x + mouseWidth + wheelWidth + 2 * gap, y, mouseWidth, keysH)};
+        defaults = PadLayout.defaults(w, this.height, tray, getResources().getDisplayMetrics().density);
         PadLayout profile = editing() ? draft : saved;
         placed = profile.place(w, this.height, tray, defaults, ui.dp(4), moving);
         for (int i = 0; i < controls.length; i++) {
@@ -172,9 +159,12 @@ final class QuickPad extends FrameLayout {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         if (changed) releaseButtons();
-        rail.setBounds(railX, railY, railX + columns * itemW, railY + itemH * (4 / columns));
+        rail.setBounds(railX, railY, railX + columns * itemW, railY + itemH * rows);
         for (int i = 0; i < shortcuts.length; i++) {
-            int x = railX + i % columns * itemW, y = railY + i / columns * itemH;
+            int row = i / columns;
+            int count = Math.min(columns, shortcuts.length - row * columns);
+            int x = railX + (columns - count) * itemW / 2 + i % columns * itemW;
+            int y = railY + row * itemH;
             shortcuts[i].layout(x, y, x + itemW, y + itemH);
         }
         if (!mouse && !editing()) return;
@@ -442,7 +432,7 @@ final class QuickPad extends FrameLayout {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(ui.dp(1));
                 paint.setColor(0x3f97b5e7);
-                float y = railY + itemH * 3;
+                float y = railY + itemH * (rows - 1);
                 c.drawLine(railX + itemW * .24f, y, railX + itemW * .76f, y, paint);
             }
             return;
@@ -504,7 +494,7 @@ final class QuickPad extends FrameLayout {
         @Override protected void onDraw(Canvas c) {
             if (unit <= 0) return;
             int w = getWidth(), h = getHeight();
-            boolean active = isPressed() || isFocused();
+            boolean active = isPressed() || isFocused() || isSelected();
             boolean button = icon == R.drawable.pad_mouse;
             if (button) {
                 capsule(c, 0, 0, w, h, active ? COBALT : 0xdf162c4e);

@@ -142,6 +142,31 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path._pacer.enqueue.call_count, 2)
         self.assertEqual(len(self.messages()), 2)
 
+    async def test_repair_and_idle_counter_require_current_wss_and_current_stream(self):
+        path = self.attach()
+        self.video.init_info = self.info
+        await self.host._on_video_init(self.info, {})
+        await self.confirm(path)
+        self.assertEqual(self.messages()[-1]["mobile_nack"], 1)
+        sample = MediaSample(True, 1000, b"\0\0\1\x65hello", b"", True)
+        await self.host._on_video_frame(sample, 10)
+        ping = '{"type":"ping","t":2}'
+        await self.host._handle_json_message(self.sess, ping, self.ws)
+        self.assertEqual(self.messages()[-1]["mobile_last_id"], 1)
+        nack = '{"type":"mobile_nack","id":1,"parts":[0]}'
+        await self.host._handle_json_message(self.sess, nack, MagicMock())
+        self.video.init_info = self.mp4
+        await self.host._handle_json_message(self.sess, nack, self.ws)
+        self.video.init_info = self.info
+        with patch.object(self.host, "_account_revoked", return_value=True):
+            await self.host._handle_json_message(self.sess, nack, self.ws)
+        path._pacer.enqueue_retransmit.assert_not_called()
+        await self.host._handle_json_message(self.sess, nack, self.ws)
+        path._pacer.enqueue_retransmit.assert_called_once_with(self.addr, path._pacer.enqueue.call_args.args[1])
+        self.host._close_mobile(self.sess)
+        await self.host._handle_json_message(self.sess, ping, self.ws)
+        self.assertNotIn("mobile_last_id", self.messages()[-1])
+
     async def test_desktop_and_mobile_convert_once_and_packetize_separately(self):
         path = self.attach()
         self.video.init_info = self.mp4
