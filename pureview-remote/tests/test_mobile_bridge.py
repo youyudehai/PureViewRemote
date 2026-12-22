@@ -15,7 +15,7 @@ with desktop_imports():
     import encoder
 
 
-class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
+class MobileBridgeFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.cfg = AppConfig(pin="OfflineOnly012345", require_approval=False, unattended_enabled=True,
                              token_secret="a" * 64, port=8443)
@@ -76,6 +76,24 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.udp.client_count, 0)
         await asyncio.sleep(0)
 
+    def prepare_phone_wss(self):
+        self.host.clients[self.ws] = self.sess
+        self.sess.mobile_annex_b = True
+        self.sess.last_init = self.video.init_info = self.info
+        self.sess.rtt_ms = 1
+        self.video.config.fps = 60
+        self.ws.transport.get_write_buffer_size.return_value = 0
+
+    async def phone_frame(self, seq, *, key=False):
+        frame = MediaSample(key, seq * 100, b"\0\0\1\x40\1" + bytes([seq]), b"", True)
+        await self.host._on_video_frame(frame, seq)
+        await asyncio.sleep(0)
+
+    def phone_ack(self, seq):
+        self.host._handle_binary_input(self.sess, bytes([server.IN_FRAME_ACK]) + seq.to_bytes(4, "big"))
+
+
+class MobileBridgeTests(MobileBridgeFixture):
     async def test_offer_requires_grant_tls_and_opt_in(self):
         self.host._ensure_pipelines_started = AsyncMock()
         self.host._maybe_stop_pipelines_if_idle = AsyncMock()
@@ -260,6 +278,141 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sess.sent_frames, 2)
         self.assertFalse(self.sess.needs_keyframe)
         self.video.restart.assert_not_awaited()
+
+    async def test_phone_wss_slow_idr_preserves_delta_order_without_waiting_on_capture(self):
+        self.prepare_phone_wss()
+        gate = asyncio.Event()
+
+        async def send(packet):
+            if packet[1]:
+                await gate.wait()
+
+        self.ws.send.side_effect = send
+        await self.phone_frame(1, key=True)
+        await self.phone_frame(2)
+        await self.phone_frame(3)
+        self.ws.send.assert_awaited_once()
+        self.assertEqual(self.sess.last_sent_seq, 1)
+        self.assertEqual(len(self.sess.wss_tail), 2)
+        gate.set()
+        for _ in range(4):
+            await asyncio.sleep(0)
+        frames = [entry.args[0] for entry in self.ws.send.await_args_list]
+        self.assertEqual([f[1] for f in frames], [1, 0, 0])
+        self.assertEqual([int.from_bytes(f[2:6], "big") for f in frames], [1, 2, 3])
+        self.assertEqual([f[-1] for f in frames], [1, 2, 3])
+        self.assertEqual(self.sess.dropped_frames, 0)
+        self.video.request_idr.assert_not_called()
+
+    async def test_phone_wss_extra_grace_only_during_the_key_write(self):
+        self.prepare_phone_wss()
+        self.sess.rtt_ms = 80
+        for key, duration, deltas, delivered in [(True, .090, 5, 6), (True, .105, 5, 1),
+                                                  (False, .090, 5, 1), (True, .099, 6, 1)]:
+            with self.subTest(key=key, duration=duration, deltas=deltas), patch.object(server, "time") as clock:
+                gate = asyncio.Event()
+
+                async def send(_, pending=gate):
+                    await pending.wait()
+
+                self.ws.send.side_effect = send
+                self.host._clear_wss_video(self.sess)
+                self.sess.needs_keyframe = key
+                before = self.sess.sent_frames
+                clock.monotonic.return_value = 1.0
+                await self.phone_frame(1, key=key)
+                for i in range(1, deltas + 1):
+                    clock.monotonic.return_value = 1.0 + i * .016
+                    await self.phone_frame(i + 1)
+                clock.monotonic.return_value = 1.0 + duration
+                gate.set()
+                for _ in range(7):
+                    await asyncio.sleep(0)
+                self.assertEqual(self.sess.sent_frames - before, delivered)
+                self.assertFalse(self.sess.wss_tail)
+                self.assertFalse(self.sess.wss_writing_key)
+
+    async def test_phone_wss_limits_first_round_trip_and_drains_only_on_valid_ack(self):
+        self.prepare_phone_wss()
+        for seq in range(1, 6):
+            await self.phone_frame(seq, key=seq == 1)
+        self.assertEqual(self.sess.sent_frames, 4)
+        self.assertEqual(len(self.sess.wss_tail), 1)
+        self.phone_ack(5)  # waiting in the tail, not sent
+        self.assertEqual(self.sess.last_acked_seq, 0)
+        self.phone_ack(2)
+        self.phone_ack(1)
+        await asyncio.sleep(0)
+        self.assertEqual(self.sess.last_acked_seq, 2)
+        self.assertEqual(self.sess.sent_frames, 5)
+        self.assertEqual(self.sess.dropped_frames, 0)
+
+    async def test_phone_wss_overflow_drops_whole_tail_and_waits_for_fresh_key(self):
+        self.prepare_phone_wss()
+        for seq in range(1, 10):
+            await self.phone_frame(seq, key=seq == 1)
+        self.assertFalse(self.sess.wss_tail)
+        self.assertTrue(self.sess.needs_keyframe)
+        self.assertEqual(self.sess.dropped_frames, 5)
+        self.video.request_idr.assert_not_called()
+        self.phone_ack(4)
+        self.video.request_idr.assert_called_once()
+        await self.phone_frame(10)
+        await self.phone_frame(11)
+        self.video.request_idr.assert_called_once()
+        await self.phone_frame(12, key=True)
+        self.assertEqual(self.sess.sent_frames, 5)
+        self.assertFalse(self.sess.needs_keyframe)
+        self.assertEqual(self.ws.send.await_args.args[0][-1], 12)
+
+    async def test_phone_wss_late_ack_discards_expired_tail(self):
+        self.prepare_phone_wss()
+        for seq in range(1, 6):
+            await self.phone_frame(seq, key=seq == 1)
+        self.sess.wss_tail[0].deadline -= .1
+        self.phone_ack(1)
+        await asyncio.sleep(0)
+        self.assertEqual(self.sess.sent_frames, 4)
+        self.assertTrue(self.sess.needs_keyframe)
+        self.assertEqual(self.sess.dropped_frames, 1)
+        self.video.request_idr.assert_called_once()
+
+    async def test_phone_wss_oversized_tail_is_not_retained(self):
+        self.prepare_phone_wss()
+        for seq in range(1, 6):
+            await self.phone_frame(seq, key=seq == 1)
+        large = MediaSample(False, 600, bytes(262_144), b"", True)
+        await self.host._on_video_frame(large, 6)
+        self.assertFalse(self.sess.wss_tail)
+        self.assertEqual(self.sess.dropped_frames, 2)
+        self.assertTrue(self.sess.needs_keyframe)
+
+    async def test_phone_wss_skips_scheduled_packet_after_handover(self):
+        self.prepare_phone_wss()
+        key = MediaSample(True, 100, b"key", b"", True)
+        await self.host._on_video_frame(key, 1)
+        self.assertTrue(self.sess.sending_video)
+        self.host._clear_wss_video(self.sess)
+        await asyncio.sleep(0)
+        self.assertFalse(self.sess.sending_video)
+        self.ws.send.assert_not_awaited()
+        await self.phone_frame(2, key=True)
+        self.assertEqual(self.sess.last_sent_seq, 2)
+        self.assertEqual(self.sess.sent_frames, 1)
+
+    async def test_phone_wss_handover_clears_tail_and_debt_but_keeps_sequences(self):
+        self.prepare_phone_wss()
+        for seq in range(1, 6):
+            await self.phone_frame(seq, key=seq == 1)
+        self.host._clear_wss_video(self.sess)
+        self.assertFalse(self.sess.wss_tail)
+        self.assertEqual(self.sess.last_acked_seq, 4)
+        self.assertTrue(self.sess.needs_keyframe)
+        self.phone_ack(3)
+        await self.phone_frame(6, key=True)
+        self.assertEqual(self.sess.last_sent_seq, 5)
+        self.assertEqual(self.sess.last_acked_seq, 4)
+        self.assertEqual(self.ws.send.await_args.args[0][-1], 6)
 
     async def test_native_wss_requires_negotiation_and_honors_viewer_count(self):
         self.host.clients[self.ws] = self.sess

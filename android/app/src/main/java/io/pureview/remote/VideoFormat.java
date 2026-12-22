@@ -149,12 +149,13 @@ final class VideoFormat {
         private static final int MAX_AGE_MS = 180;
         private final ArrayDeque<Frame> queue = new ArrayDeque<>();
         private int bytes, next, requests;
-        private long firstRequest;
+        private long firstRequest, drainUntil;
         private boolean needsKey = true;
 
         void discard() {
             queue.clear();
             bytes = 0;
+            drainUntil = 0;
             needsKey = true;
         }
 
@@ -164,8 +165,12 @@ final class VideoFormat {
         }
 
         private boolean full(long now) {
-            return queue.size() >= BURST_FRAMES || (queue.size() >= MAX_FRAMES
-                    && now - queue.getFirst().receivedMs >= BURST_MS);
+            if (queue.size() >= BURST_FRAMES) return true;
+            if (queue.size() < MAX_FRAMES || now < drainUntil) return false;
+            // MediaCodec configuration can take longer than six frames.
+            // Keep the pending IDR and its chain until the first dequeue.
+            Frame first = queue.getFirst();
+            return (first.packet[1] & 1) == 0 && now - first.receivedMs >= BURST_MS;
         }
 
         boolean offer(byte[] packet, long now) {
@@ -177,10 +182,17 @@ final class VideoFormat {
             if ((packet[1] & 1) != 0) {
                 queue.clear();
                 bytes = 0;
+                drainUntil = 0;
                 needsKey = false;
                 requests = 0;
-            } else if (needsKey || seq != next || full(now)
-                    || bytes + packet.length > MAX_PACKET || expired(now)) {
+            } else if (expired(now)) {
+                discard();
+                return false;
+            } else if (needsKey || seq != next) {
+                // A gap invalidates subsequent deltas, not the valid prefix.
+                needsKey = true;
+                return false;
+            } else if (full(now) || bytes + packet.length > MAX_PACKET) {
                 discard();
                 return false;
             }
@@ -193,7 +205,13 @@ final class VideoFormat {
         Frame poll(long now) {
             if (expired(now)) discard();
             Frame frame = queue.pollFirst();
-            if (frame != null) bytes -= frame.packet.length;
+            if (frame != null) {
+                bytes -= frame.packet.length;
+                // Incoming deltas can race the first few decoder callbacks.
+                // One fixed catch-up window, never extended by further polls.
+                if (queue.size() < MAX_FRAMES) drainUntil = 0;
+                else if (drainUntil == 0) drainUntil = now + BURST_MS;
+            }
             return frame;
         }
 

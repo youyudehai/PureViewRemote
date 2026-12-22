@@ -2,9 +2,14 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.3/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.3/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.8.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.4/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.4](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.4/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.8.4 · 手机自动恢复 UDP
+
+- **双端更新** 安卓连接 Windows 时，如果 UDP 视频中断，手机会通过原来的 WSS 连接继续接收画面，后台检查 UDP。连续探测稳定并收到完整的加密关键帧后，自动切回 UDP。去「画面 → 画面详情」查看进度。需要 H.264 或 HEVC、可用的 UDP 服务以及仍然连通的 WSS 控制通道。
+- **减轻卡顿** 手机保留解码器启动时的参考帧，修复连续丢包时的重复补发。电脑短暂缓存 WSS 大帧后紧跟的画面。跨网自动画质在满足动态调码条件时以较低码率起步，稳定后逐步恢复，保留所选分辨率和目标帧率。
 
 ## v2.8.3 · 手机重连、画面稳定与鼠标快捷键
 
@@ -138,7 +143,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑和安卓手机也更新到 v2.8.3，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
+2. 另一台电脑和安卓手机也更新到 v2.8.4，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 首次验证和重新验证时，软件通过微软返回的账号身份核对请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -177,7 +182,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.3 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.4 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -280,13 +285,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 在本页顶部更新版本说明和下载链接。发布流程会自动链接到对应标签下的说明，无需为每个版本修改工作流。
 
-更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.3`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.3`，再点击 **Run workflow**。留空只做构建检查。
+更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.4`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.4`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.8.3
-git push origin refs/tags/v2.8.3
+git tag v2.8.4
+git push origin refs/tags/v2.8.4
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立作业用 EXE 的 SHA-256 生成 GitHub 构建证明。证明成功后，发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

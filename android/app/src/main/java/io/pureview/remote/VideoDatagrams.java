@@ -28,7 +28,7 @@ final class VideoDatagrams {
     private boolean closed, stalled, waiting = true;
     private int generation = -1, codec, buffered;
     private long through, received, repaired, lost, lastOutput;
-    private long nextRepair, lastRepair;
+    private long nextRepair, lastRepair, aheadRepair;
     private int tries;
 
     VideoDatagrams(byte[] key) {
@@ -192,14 +192,14 @@ final class VideoDatagrams {
         // A requested repair on cellular can take longer than the normal
         // 70 ms reorder window. Only give the blocked chain this grace;
         // complete frames in order are always returned immediately above.
-        long pending = pendingKey > 0 ? pendingKey
-                : !waiting && lastRepair == through + 1 ? lastRepair : 0;
+        boolean requested = lastRepair == through + 1 || aheadRepair == through + 1;
+        long pending = pendingKey > 0 ? pendingKey : !waiting && requested ? through + 1 : 0;
         boolean hold = pending > 0 && pending < newest && newest - pending < MAX_FRAMES
                 && ready < MAX_FRAMES - 1 && nowMs - oldest < REPAIR_MS;
         if (hold) {
             for (int i = 0; i < frames.size(); i++) {
                 Assembly f = frames.get(i);
-                if (f.plain != null && f.id > pending) f.repairWindow = true;
+                if (f.id > pending && f.id - pending < MAX_FRAMES) f.repairWindow = true;
             }
         }
         if (!hold && (expired || ready >= WINDOW || (!waiting && newest - through > WINDOW))) {
@@ -238,15 +238,23 @@ final class VideoDatagrams {
         }
     }
 
-    /** Request only a blocked reference. Leave time for reordering and local XOR repair. */
+    private static boolean canOverlap(Assembly frame, long successor, long now) {
+        if (frame == null) return successor <= now - 8;
+        return frame.plain == null && !frame.isKey() && !frame.expired(now)
+                && now - frame.progress >= 8 && frame.count > 0 && frame.parts.length - frame.count <= 12
+                && (frame.parts[frame.parts.length - 1] != null || successor <= now - 8);
+    }
+
+    /** Leave time for reordering and local XOR repair. Keep at most two repairs in flight. */
     Repair repair(long now) {
         if (closed || frames.isEmpty() || now < nextRepair) return null;
         nextRepair = now + 5; // Bound scans even during a large keyframe.
-        Assembly blocked = null;
+        Assembly blocked = null, following = null;
         long id = through + 1;
         long successor = Long.MAX_VALUE;
         for (int i = 0; i < frames.size(); i++) {
             Assembly f = frames.get(i);
+            if (f.id == through + 2) following = f;
             if (f.plain != null) {
                 if (f.id > id) successor = Math.min(successor, f.created);
             } else if (f.id == id || (f.isKey() && f.id > id)) {
@@ -254,7 +262,22 @@ final class VideoDatagrams {
                 id = f.id;
             }
         }
+        if (id == aheadRepair) {
+            lastRepair = id;
+            aheadRepair = 0;
+            tries = 1;
+        }
         if (id == lastRepair && tries >= 2) return null;
+        // A mobile round trip may exceed the 50 ms retry interval. If both
+        // adjacent deltas have ended with holes, fix the next one in parallel
+        // rather than spending the second slot on an in-flight retransmit.
+        boolean overlap = !waiting && id == lastRepair && tries == 1 && aheadRepair == 0
+                && now - (blocked == null ? successor : blocked.created) < REORDER_MS
+                && canOverlap(blocked, successor, now) && canOverlap(following, successor, now);
+        if (overlap) {
+            blocked = following;
+            id++;
+        }
         int[] parts;
         if (blocked == null) {
             // A complete, authenticated successor demonstrates a gap even
@@ -268,12 +291,22 @@ final class VideoDatagrams {
             if (holes > 24 || holes <= 0) return null;
             blocked.repairWindow = true;
             parts = new int[Math.min(holes, 12)];
-            for (int i = 0, n = 0; i < blocked.parts.length && n < parts.length; i++) {
+            // The two 12-part requests must cover up to 24 holes even when
+            // the first response hasn't arrived yet.
+            for (int k = 0, n = 0; k < blocked.parts.length && n < parts.length; k++) {
+                int i = blocked.repairCursor + k;
+                if (i >= blocked.parts.length) i -= blocked.parts.length;
                 if (blocked.parts[i] == null) parts[n++] = i;
             }
+            blocked.repairCursor = parts[parts.length - 1] + 1;
         }
-        tries = id == lastRepair ? tries + 1 : 1;
-        lastRepair = id;
+        if (overlap) {
+            aheadRepair = id;
+        } else {
+            tries = id == lastRepair ? tries + 1 : 1;
+            if (id != lastRepair) aheadRepair = 0;
+            lastRepair = id;
+        }
         nextRepair = now + 50;
         return new Repair(id, parts);
     }
@@ -292,6 +325,7 @@ final class VideoDatagrams {
     private void clearWindow() {
         frames.clear();
         buffered = 0;
+        lastRepair = aheadRepair = 0;
         waiting = true;
     }
 
@@ -307,7 +341,7 @@ final class VideoDatagrams {
         final int[] sizes;
         byte[][] parts, parity;
         byte[] plain;
-        int count, bytes;
+        int count, bytes, repairCursor;
         long progress;
         boolean repaired, repairWindow;
 

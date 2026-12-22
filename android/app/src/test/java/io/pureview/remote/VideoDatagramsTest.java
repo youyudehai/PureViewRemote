@@ -296,6 +296,75 @@ public final class VideoDatagramsTest {
         assertEquals(2, receiver.lostFrames());
     }
 
+    @Test public void adjacentPartialLossUsesSecondSlotInsteadOfRepeatingInFlightRequest() throws Exception {
+        receiver.configure(1, 0);
+        send(1, 1, 0);
+        assertNotNull(receiver.poll(0));
+        List<byte[]> two = packets(key, 1, 0, 2, sample(2, 0, 1500));
+        List<byte[]> three = packets(key, 1, 0, 3, sample(3, 0, 1500));
+        accept(two.get(1), 1);
+        assertEquals(2, receiver.repair(10).id);
+        accept(three.get(1), 18);
+        for (int i = 4; i <= 5; i++) {
+            send(i, 0, 1 + (i - 2) * 17);
+            assertNull(receiver.poll(1 + (i - 2) * 17));
+        }
+        assertNull(receiver.repair(59));
+        VideoDatagrams.Repair next = receiver.repair(60);
+        assertEquals(3, next.id);
+        assertArrayEquals(new int[]{0}, next.parts);
+        send(6, 0, 69);
+        accept(two.get(0), 80);
+        assertArrayEquals(sample(2, 0, 1500), receiver.poll(80));
+        for (int i = 7; i <= 9; i++) {
+            send(i, 0, 1 + (i - 2) * 17);
+            assertNull(receiver.poll(1 + (i - 2) * 17));
+        }
+        assertFalse(receiver.needsKeyframe());
+        accept(three.get(0), 130);
+        assertArrayEquals(sample(3, 0, 1500), receiver.poll(130));
+        for (int i = 4; i <= 9; i++) assertArrayEquals(sample(i, 0, 12), receiver.poll(130));
+        assertNull(receiver.poll(130));
+        assertEquals(0, receiver.lostFrames());
+    }
+
+    @Test public void largerIdrRepairCoversNewHolesBeforeRepeatingFirstRound() throws Exception {
+        receiver.configure(1, 0);
+        byte[] keyFrame = sample(1, 1, CHUNK * 24);
+        List<byte[]> chunks = packets(key, 1, 1, 1, keyFrame);
+        accept(chunks.get(24), 1);
+        VideoDatagrams.Repair first = receiver.repair(10);
+        VideoDatagrams.Repair second = receiver.repair(60);
+        assertEquals(12, first.parts.length);
+        assertEquals(12, second.parts.length);
+        assertNull(receiver.repair(110));
+        for (int part : first.parts) accept(chunks.get(part), 120);
+        for (int part : second.parts) accept(chunks.get(part), 170);
+        assertArrayEquals(keyFrame, receiver.poll(170));
+    }
+
+    @Test public void twoWholeDeltaLossesShareSlotsButNotAttempts() throws Exception {
+        receiver.configure(1, 0);
+        send(1, 1, 0);
+        assertNotNull(receiver.poll(0));
+        send(4, 0, 1);
+        assertNull(receiver.poll(1));
+        VideoDatagrams.Repair first = receiver.repair(10);
+        assertEquals(2, first.id);
+        assertEquals(0, first.parts.length);
+        assertNull(receiver.poll(25));
+        VideoDatagrams.Repair second = receiver.repair(60);
+        assertEquals(3, second.id);
+        assertEquals(0, second.parts.length);
+        send(2, 0, 80);
+        assertNotNull(receiver.poll(80));
+        assertNull(receiver.poll(80));
+        assertEquals(3, receiver.repair(110).id);
+        assertNull(receiver.repair(160));
+        assertNull(receiver.poll(160));
+        assertTrue(receiver.needsKeyframe());
+    }
+
     @Test public void delayedFirstKeyAfterGenerationGapAndIdleRecovery() throws Exception {
         receiver.configure(1, 0);
         send(42, 0, 1);

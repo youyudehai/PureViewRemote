@@ -107,6 +107,14 @@ class AuthGrant:
     resume: bool = False
 
 
+@dataclass(slots=True)
+class _WssDelta:
+    payload: bytes
+    timestamp_us: int
+    capture_ms: int
+    deadline: float
+
+
 @dataclass
 class ClientSession:
     ws: ServerConnection
@@ -128,9 +136,17 @@ class ClientSession:
     window_drops: int = 0
     last_media_drop: float = 0.0
     sending_video: bool = False
+    wss_writing_key: bool = False
+    wss_tail: list[_WssDelta] = field(default_factory=list, repr=False)
+    wss_damaged: bool = False  # Waiting for a key after loss, not a new stream.
     mobile: MobileVideo | None = field(default=None, repr=False)
     # A negotiated WSS capability, independent of whether UDP is reachable.
     mobile_annex_b: bool = False
+    mobile_recovery: bool = False
+    trial: MobileVideo | None = field(default=None, repr=False)
+    trial_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    retry_after: float = 0.0
+    trial_bytes: int = 0
     detached: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     next_mobile_idr: float = 0.0
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
@@ -907,8 +923,64 @@ class PureViewServer:
                 and self.video.config.codec in ("hevc", "h264")
                 and sess.ws.transport.get_extra_info("ssl_object") is not None)
 
+    def _can_recover_mobile(self, sess: ClientSession) -> bool:
+        return (sess.mobile_recovery and sess.mobile_annex_b
+                and self.udp._codec_id in (CODEC_H264, CODEC_HEVC))
+
+    @staticmethod
+    def _end_trial(sess: ClientSession, path: MobileVideo | None) -> None:
+        if path is None or sess.trial is not path:
+            return
+        if sess.trial_timer:
+            sess.trial_timer.cancel()
+            sess.trial_timer = None
+        sess.trial = None
+        if sess.mobile is not path:
+            path.close()
+
+    async def _mobile_retry(self, sess: ClientSession, msg: dict) -> None:
+        # Only the already-authorized main WSS socket can create or transfer
+        # ownership of a UDP path. No address or port comes from this message.
+        if (self._stopping or self.clients.get(sess.ws) is not sess or not sess.mobile_recovery
+                or self._account_revoked(sess.grant)):
+            return
+        trial = sess.trial
+        kind = msg["type"]
+        ready = (sess.mobile is None and sess.last_init is not None
+                 and sess.last_init is self.video.init_info and self._can_recover_mobile(sess))
+        if kind == "mobile_retry":
+            now = time.monotonic()
+            if (not ready or trial or now < sess.retry_after or self.udp._raw_sock is None
+                    or self.udp.port != self.config.port + 1):
+                return
+            sess.retry_after = now + 4
+            trial = sess.trial = MobileVideo(_UdpPacer())
+            sess.trial_bytes = 0
+            sess.trial_timer = asyncio.get_running_loop().call_later(5, self._end_trial, sess, trial)
+            await self._send_json(sess.ws, dict(trial.offer, type="mobile_retry_offer",
+                                               generation=self.udp._stream_gen, codec_id=self.udp._codec_id))
+            return
+
+        ident = msg.get("id")
+        if not isinstance(ident, str) or len(ident) != 16:
+            return
+        if trial and ident == trial.id.hex():
+            if kind == "mobile_cancel":
+                self._end_trial(sess, trial)
+                return
+            if ready and trial.ready and trial.last_id:
+                sess.mobile = trial
+                self._end_trial(sess, trial)
+                self._clear_wss_video(sess)
+                return
+        if kind == "mobile_promote" and (not sess.mobile or ident != sess.mobile.id.hex()):
+            # A very late promotion raced expiry. The phone can resume the
+            # still-running WSS stream without restarting any other session.
+            await self._send_json(sess.ws, {"type": "mobile_abort", "id": ident})
+
     @staticmethod
     def _close_mobile(sess: ClientSession) -> None:
+        PureViewServer._end_trial(sess, sess.trial)
         if sess.mobile_timer:
             sess.mobile_timer.cancel()
             sess.mobile_timer = None
@@ -921,7 +993,7 @@ class PureViewServer:
         if self._stopping or self.clients.get(sess.ws) is not sess or sess.mobile is not path:
             return
         self._close_mobile(sess)
-        sess.needs_keyframe = True
+        self._clear_wss_video(sess)
         await self._send_json(sess.ws, {"type": "mobile_wss"})
         await self._ensure_pipelines_started()
         if self.video.init_info is not None:
@@ -938,8 +1010,8 @@ class PureViewServer:
         if self._stopping:
             return
         for sess in self.clients.values():
-            path = sess.mobile
-            if not path or path.id != data[3:11] or path.ready:
+            path = sess.mobile or sess.trial
+            if not path or path.id != data[3:11] or path.ready or self._account_revoked(sess.grant):
                 continue
             reply = path.handle(data, addr, time.monotonic())
             if reply:
@@ -951,9 +1023,14 @@ class PureViewServer:
                 try:
                     path.start(self.udp._raw_sock)
                 except Exception:
-                    asyncio.create_task(self._fallback_mobile(sess, path))
+                    if path is sess.trial:
+                        self._end_trial(sess, path)
+                    else:
+                        asyncio.create_task(self._fallback_mobile(sess, path))
                     return
-                if self.video.init_info is not None:
+                if path is sess.trial:
+                    self._recover_mobile(sess, time.monotonic())
+                elif self.video.init_info is not None:
                     asyncio.create_task(self._send_stream(sess, self.video.init_info))
             return
 
@@ -962,7 +1039,9 @@ class PureViewServer:
                 or self.video.init_info is not None and self.video.init_info is not info):
             return
         path = sess.mobile
-        if path is not None or (sess.mobile_annex_b and not info.init_segment):
+        self._end_trial(sess, sess.trial)
+        recovery = self._can_recover_mobile(sess)
+        if path is not None or (sess.mobile_annex_b and not info.init_segment) or recovery:
             if path is not None and not path.ready:
                 return
             codec = self.udp._codec_id
@@ -976,10 +1055,15 @@ class PureViewServer:
                 "width": info.width, "height": info.height, "annex_b": True, "description_b64": ""}}
             if path is not None:
                 msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec, mobile_nack=1)
+            elif recovery:
+                msg.update(mobile_recovery=1, generation=self.udp._stream_gen, codec_id=codec)
+                msg["stream"]["stream_gen"] = self.udp._stream_gen
         elif info.init_segment:
             msg = {"type": "video_init", "stream": info.to_meta_dict()}
         else:
             return
+        if sess.mobile_annex_b:
+            self._clear_wss_video(sess)
         sess.last_init = info
         sess.needs_keyframe = True
         runtime = {**self._last_runtime_meta, **self._viewer_status()}
@@ -1006,18 +1090,33 @@ class PureViewServer:
     async def _on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
         elem = await self.udp.on_video_frame(sample, capture_ts_ms) if self.udp.client_count else None
         for sess in self.clients.values():
-            path = sess.mobile
+            path = sess.mobile or sess.trial
             if not path or not path.ready or sess.last_init is None or sess.last_init is not self.video.init_info:
                 continue
             try:
                 if elem is None:
                     elem = self.udp.video_payload(sample)
-                path.send(elem, sample.is_keyframe, self.udp._codec_id, self.udp._stream_gen,
-                          capture_ts_ms, sample.timestamp_us, self.video.config.fps)
-                if not path.ready:
-                    asyncio.create_task(self._fallback_mobile(sess, path))
+                if path is sess.trial and (self._account_revoked(sess.grant)
+                        or sess.trial_bytes + len(elem) > 2 * 1024 * 1024 or path.last_id >= 32):
+                    self._end_trial(sess, path)
+                    continue
+                sent = path.send(elem, sample.is_keyframe, self.udp._codec_id, self.udp._stream_gen,
+                                 capture_ts_ms, sample.timestamp_us, self.video.config.fps)
+                if path is sess.trial and sent:
+                    # A single encoder feeds both paths only until the phone
+                    # validates the reference. Bound traffic even without ACK.
+                    if not sess.trial_bytes:
+                        sess.trial_timer.cancel()
+                        sess.trial_timer = asyncio.get_running_loop().call_later(
+                            0.75, self._end_trial, sess, path)
+                    sess.trial_bytes += len(elem)
+                if path.ready:
+                    continue
             except Exception:
                 path.close()
+            if path is sess.trial:
+                self._end_trial(sess, path)
+            else:
                 asyncio.create_task(self._fallback_mobile(sess, path))
         if not any(s.mobile is None and (sample.raw_fragment or s.mobile_annex_b)
                    for s in self.clients.values()):
@@ -1029,80 +1128,161 @@ class PureViewServer:
 
         # Several complete fragments can be ready in one read. Give the
         # previous send a single scheduler turn before treating it as stalled.
-        # Never await a socket or enqueue additional frames for slow clients.
+        # Never block capture on the network or another viewer.
         if any(session.sending_video for session in self.clients.values()):
             await asyncio.sleep(0)
-        for ws, sess in list(self.clients.items()):
+        for sess in list(self.clients.values()):
             if sess.mobile is not None:
                 continue
             if sess.mobile_annex_b:
                 # A new WSS decoder must see its description before the IDR.
                 if sess.last_init is None or sess.last_init is not self.video.init_info:
                     continue
-            elif not sample.raw_fragment:
+                payload = sample.sample_data
+                if not sess.last_init.init_segment or self._can_recover_mobile(sess):
+                    if elem is None:
+                        elem = self.udp.video_payload(sample)
+                    payload = elem
+                self._phone_wss_frame(sess, payload, sample, capture_ts_ms, now)
                 continue
-            # Check socket backpressure (tight 192KB ceiling prevents multi-second TCP bufferbloat!)
-            buf_size = 0
-            try:
-                if ws.transport is not None:
-                    buf_size = ws.transport.get_write_buffer_size()
-            except Exception:
-                pass
-
-            # End-to-end Frame-ACK sliding window (hard cap on in-flight unacknowledged frames)
-            in_flight = max(0, sess.last_sent_seq - sess.last_acked_seq)
+            if not sample.raw_fragment:
+                continue
+            in_flight = sess.last_sent_seq - sess.last_acked_seq
             max_in_flight = max(3, min(8, int(sess.rtt_ms / frame_ms) + 2))
-            if sess.mobile_annex_b:
-                # Allow a full measured round trip plus a small jitter margin.
-                # The write-buffer cap and single outstanding send still apply.
-                max_in_flight = max(4, min(12, int(sess.rtt_ms / frame_ms) + 3))
             window_full = (
                 sess.last_acked_seq > 0
                 and in_flight >= max_in_flight
                 and not (sample.is_keyframe and (now - sess.last_sent_time) > 0.35)
             )
 
-            if sess.sending_video or buf_size > 196_608 or window_full:
-                sess.dropped_frames += 1
-                sess.window_drops += 1
-                sess.last_media_drop = time.monotonic()
-                sess.needs_keyframe = True
+            if self._write_busy(sess) or window_full:
+                self._drop_wss(sess, now)
                 continue
-
             if sess.needs_keyframe and not sample.is_keyframe:
-                if sess.mobile_annex_b:
-                    self._recover_mobile(sess, now)
                 continue
+            payload = sample.raw_fragment if sess.mode == "mse" else sample.sample_data
+            self._start_wss_send(sess, payload, flags, capture_ts_ms, sample.timestamp_us, now)
 
-            if sample.is_keyframe:
-                sess.needs_keyframe = False
+    @staticmethod
+    def _write_busy(sess: ClientSession) -> bool:
+        if sess.sending_video:
+            return True
+        try:
+            transport = sess.ws.transport
+            return transport is not None and transport.get_write_buffer_size() > 196_608
+        except Exception:
+            return False
 
-            sess.last_sent_seq += 1
-            seq = sess.last_sent_seq
-            sess.last_sent_time = now
+    @staticmethod
+    def _clear_wss_video(sess: ClientSession) -> None:
+        # A new stream or transport never inherits a prior delta or stale ACK debt.
+        sess.wss_tail.clear()
+        sess.last_acked_seq = sess.last_sent_seq
+        sess.wss_damaged = False
+        sess.needs_keyframe = True
 
-            if sess.mode == "mse":
-                pkt = struct.pack(">BBII", PKT_VIDEO_MSE, flags, seq, capture_ts_ms) + sample.raw_fragment
+    @staticmethod
+    def _drop_wss(sess: ClientSession, now: float, count: int = 1) -> None:
+        count += len(sess.wss_tail)
+        sess.wss_tail.clear()
+        sess.dropped_frames += count
+        sess.window_drops += count
+        sess.last_media_drop = now
+        sess.wss_damaged = sess.mobile_annex_b
+        sess.needs_keyframe = True
+
+    def _phone_wss_busy(self, sess: ClientSession) -> bool:
+        # Android ACKs every WSS frame. Bound backlog even during the first
+        # round trip, when EasyTier can absorb many frames into its local socket.
+        frame_ms = max(8.0, 1000.0 / max(15, self.video.config.fps))
+        limit = max(4, min(12, int(sess.rtt_ms / frame_ms) + 3))
+        return sess.last_sent_seq - sess.last_acked_seq >= limit or self._write_busy(sess)
+
+    def _phone_wss_frame(self, sess: ClientSession, data: bytes, sample: MediaSample,
+                         capture_ms: int, now: float) -> None:
+        if sample.is_keyframe:
+            sess.wss_tail.clear()  # A new reference supersedes the waiting chain.
+        elif sess.wss_tail:
+            self._drain_wss(sess, now)
+        busy = self._phone_wss_busy(sess)
+        if not sample.is_keyframe and sess.needs_keyframe:
+            # Count the entire outage, not just the first lost frame. Otherwise
+            # the phone sees almost no congestion while waiting for repeated IDRs.
+            if sess.wss_damaged:
+                self._drop_wss(sess, now)
+            if not busy:
+                self._recover_mobile(sess, now)
+            return
+        if busy:
+            # A large IDR write or jittery ACK can overlap a couple of
+            # consecutive deltas. Keep only a small, contiguous tail. No
+            # buffering on a healthy connection and no second concurrent write.
+            # Give the larger key write a little more time without raising
+            # the byte limit or extending the grace period for later frames.
+            limit, grace = (5, 0.085) if sess.wss_writing_key else (3, 0.050)
+            if (not sample.is_keyframe and (sess.sending_video or sess.last_sent_seq > sess.last_acked_seq)
+                    and len(sess.wss_tail) < limit
+                    and sum(len(item.payload) for item in sess.wss_tail) + len(data) <= 262_144):
+                sess.wss_tail.append(_WssDelta(data, sample.timestamp_us, capture_ms, now + grace))
             else:
-                payload = sample.sample_data
-                if sess.mobile_annex_b and not sess.last_init.init_segment:
-                    if elem is None:
-                        elem = self.udp.video_payload(sample)
-                    payload = elem
-                pkt = struct.pack(">BBIIQ", PKT_VIDEO_WEBCODECS, flags, seq, capture_ts_ms, sample.timestamp_us) + payload
+                self._drop_wss(sess, now)
+            return
+        self._start_wss_send(sess, data, int(sample.is_keyframe), capture_ms, sample.timestamp_us, now)
 
-            sess.sending_video = True
-            asyncio.create_task(self._deliver_video(sess, pkt))
+    def _phone_wss_active(self, sess: ClientSession) -> bool:
+        return (not self._stopping and self.clients.get(sess.ws) is sess and sess.mobile is None
+                and sess.last_init is self.video.init_info and not self._account_revoked(sess.grant))
+
+    def _drain_wss(self, sess: ClientSession, now: float) -> None:
+        if not self._phone_wss_active(sess):
+            sess.wss_tail.clear()
+            return
+        if sess.wss_tail and now > sess.wss_tail[0].deadline:
+            self._drop_wss(sess, now, 0)
+        if sess.needs_keyframe:
+            sess.wss_tail.clear()
+            # A static desktop might not produce another frame after a stall.
+            # Ask for a clean reference as soon as the write or ACK completes.
+            if sess.wss_damaged and not self._phone_wss_busy(sess):
+                self._recover_mobile(sess, now)
+        elif sess.wss_tail and not self._phone_wss_busy(sess):
+            delta = sess.wss_tail.pop(0)
+            self._start_wss_send(sess, delta.payload, 0, delta.capture_ms, delta.timestamp_us, now)
+
+    def _start_wss_send(self, sess: ClientSession, data: bytes, flags: int,
+                        capture_ms: int, pts_us: int, now: float) -> None:
+        # Sequence numbers are assigned on dispatch, never on queueing.
+        sess.needs_keyframe = False
+        sess.wss_damaged = False
+        sess.last_sent_seq += 1
+        seq = sess.last_sent_seq
+        sess.last_sent_time = now
+        if sess.mode == "mse":
+            pkt = struct.pack(">BBII", PKT_VIDEO_MSE, flags, seq, capture_ms) + data
+        else:
+            pkt = struct.pack(">BBIIQ", PKT_VIDEO_WEBCODECS, flags, seq, capture_ms, pts_us) + data
+        sess.sending_video = True
+        sess.wss_writing_key = bool(flags)
+        asyncio.create_task(self._deliver_video(sess, pkt))
 
     async def _deliver_video(self, sess: ClientSession, pkt: bytes) -> None:
         try:
+            # A stream change or handover may have happened before this task
+            # first ran. _clear_wss_video retires the scheduled sequence.
+            if sess.mobile_annex_b and (not self._phone_wss_active(sess)
+                                        or sess.last_acked_seq >= sess.last_sent_seq):
+                return
             await sess.ws.send(pkt)
             sess.sent_frames += 1
             sess.window_sent += 1
         except Exception:
-            pass
+            self._drop_wss(sess, time.monotonic())
+            return
         finally:
             sess.sending_video = False
+            sess.wss_writing_key = False
+        if sess.wss_tail or sess.wss_damaged:
+            self._drain_wss(sess, time.monotonic())
 
     async def _on_audio_meta(self, meta: dict) -> None:
         await self._broadcast_json({"type": "audio_meta", "audio": meta})
@@ -1370,6 +1550,7 @@ class PureViewServer:
         wants_pointer = mobile_viewer and auth.get("mobile_cursor") == 1
         if self._can_offer_mobile(sess, auth):
             sess.mobile = MobileVideo(_UdpPacer())
+            sess.mobile_recovery = sess.mobile_annex_b and auth.get("mobile_recovery") == 1
         self.clients[ws] = sess
         self._sessions_by_id[sess.session_id] = sess
         log.info("Client connected from %s (%s, mode=%s, total=%d)", client_name, ip, mode, len(self.clients))
@@ -1459,8 +1640,10 @@ class PureViewServer:
             self.input_ctrl.mouse_wheel(dx, dy)
         elif cmd == IN_FRAME_ACK and len(data) >= 5:
             ack_seq = struct.unpack_from(">I", data, 1)[0]
-            if ack_seq > sess.last_acked_seq:
+            if sess.last_acked_seq < ack_seq <= sess.last_sent_seq:
                 sess.last_acked_seq = ack_seq
+                if sess.wss_tail or sess.wss_damaged:
+                    self._drain_wss(sess, time.monotonic())
 
     async def _apply_easytier_settings(self, msg: dict, *, local_dual_stack: bool | None = None,
                                        local_shanghai: bool | None = None) -> bool:
@@ -1531,6 +1714,8 @@ class PureViewServer:
                 "cur_mbps": self.video.config.bitrate_mbps,
                 "runtime": self._viewer_status(),
             })
+        elif mtype in ("mobile_retry", "mobile_cancel", "mobile_promote") and reply_ws is sess.ws:
+            await self._mobile_retry(sess, msg)
         elif mtype == "mobile_nack":
             if (reply_ws is sess.ws and not self._stopping and self.clients.get(sess.ws) is sess
                     and sess.mobile is not None and sess.last_init is not None

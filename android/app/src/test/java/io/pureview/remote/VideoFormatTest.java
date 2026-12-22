@@ -133,8 +133,10 @@ public class VideoFormatTest {
     @Test public void queueBoundsLatencyAndRecoversOnlyFromAKeyFrame() {
         VideoFormat.Frames frames = new VideoFormat.Frames();
         assertFalse(frames.offer(packet(0, false, 1), 0));
-        // Even at 120 Hz a paced queue still has its six-frame limit.
-        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, i == 1, 65), i * 8));
+        // With the decoder running even a 120 Hz paced queue keeps its six-frame limit.
+        assertTrue(frames.offer(packet(0, true, 65), 0));
+        assertNotNull(frames.poll(0));
+        for (int i = 1; i <= 6; i++) assertTrue(frames.offer(packet(i, false, 65), i * 8));
         assertFalse(frames.offer(packet(7, false, 65), 56));
         assertNull(frames.poll(56));
         assertTrue(frames.takeRecovery(56));
@@ -150,6 +152,43 @@ public class VideoFormatTest {
         assertFalse(frames.offer(packet(10,false,65), 60));
         assertTrue(frames.offer(packet(-1,true,101), 61));
         assertTrue(frames.offer(packet(0,false,65), 62));
+    }
+
+    @Test public void startingCodecKeepsFirstKeyAndDrainsWhileMoreDeltasArrive() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        for (int i = 0; i < 10; i++) assertTrue(frames.offer(packet(i, i == 0, 65), i * 17));
+        assertEquals(0, frames.poll(165).receivedMs);
+        assertTrue(frames.offer(packet(10, false, 65), 170));
+        for (int i = 1; i <= 10; i++) assertEquals(i * 17, frames.poll(170 + i * 3).receivedMs);
+        assertFalse(frames.takeRecovery(201));
+        assertTrue(frames.offer(packet(11, false, 65), 202));
+    }
+
+    @Test public void startupGraceDoesNotPermanentlyRaiseSteadyStateQueueLimit() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        for (int i = 0; i < 9; i++) assertTrue(frames.offer(packet(i, i == 0, 65), i * 17));
+        assertNotNull(frames.poll(140));
+        for (int i = 9; i <= 11; i++) {
+            assertTrue(frames.offer(packet(i, false, 65), i * 17));
+            assertNotNull(frames.poll(i * 17));
+        }
+        assertFalse(frames.offer(packet(12, false, 65), 204));
+        assertTrue(frames.takeRecovery(204));
+    }
+
+    @Test public void gapAfterKeyStillShowsContiguousPrefixAndRejectsOrphans() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        assertTrue(frames.offer(packet(1, true, 65), 1));
+        assertTrue(frames.offer(packet(2, false, 65), 17));
+        assertFalse(frames.offer(packet(4, false, 65), 50));
+        assertFalse(frames.offer(packet(5, false, 65), 67));
+        assertEquals(1, frames.poll(70).receivedMs);
+        assertEquals(17, frames.poll(71).receivedMs);
+        assertNull(frames.poll(72));
+        assertTrue(frames.takeRecovery(72));
+        assertFalse(frames.offer(packet(6, false, 65), 83));
+        assertTrue(frames.offer(packet(7, true, 65), 100));
+        assertFalse(frames.takeRecovery(110));
     }
 
     @Test public void repairedWindowDrainsInOrderWithoutRequestingAnotherIdr() {

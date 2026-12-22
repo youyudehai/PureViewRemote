@@ -313,6 +313,29 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         assertEquals(0, closures);
     }
 
+    @Test public void trialNeedsAdvertisedMatchingSupportAndOutstandingRequest() throws Exception {
+        begin("pin", "123456");
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("mobile_recovery"));
+        ws.receive.onMessage(ws, OK);
+        JSONObject init = new JSONObject(STREAM).put("mobile_recovery", 1)
+                .put("generation", 7).put("codec_id", 1);
+        JSONObject stream = init.getJSONObject("stream").put("annex_b", true).put("codec", "hvc1");
+        ws.receive.onMessage(ws, init.toString());
+        assertTrue(session.recoveryStatus().isEmpty());
+        stream.put("stream_gen", 7);
+        ws.receive.onMessage(ws, init.toString());
+        assertTrue(session.recoveryStatus().contains("重试 UDP"));
+        JSONObject trial = new JSONObject().put("type", "mobile_retry_offer")
+                .put("generation", 7).put("codec_id", 1);
+        ws.receive.onMessage(ws, trial.toString());
+        ws.receive.onMessage(ws, FRAME);
+        assertEquals(1, session.receivedFrames());
+        assertTrue(session.isNativeWss());
+        assertEquals(1, ws.text.size());
+        ws.receive.onMessage(ws, STREAM);
+        assertTrue(session.recoveryStatus().isEmpty());
+    }
+
     @Test public void streamAndChangesExposeOnlyVideoState() throws Exception {
         begin("pin", "123456");
         ws.receive.onMessage(ws, OK);

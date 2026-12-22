@@ -82,6 +82,9 @@ public final class RemoteSession implements AutoCloseable {
     private volatile long wssReceived, wssDropped;
     private volatile String fallbackReason = "";
     private boolean offerSeen;
+    private final MobileRecovery recovery = new MobileRecovery();
+    private VideoPath candidate;
+    private String restoredId;
     private long lastKeyRequest = Long.MIN_VALUE;
 
     public RemoteSession(Pairing target, Listener listener) {
@@ -302,9 +305,12 @@ public final class RemoteSession implements AutoCloseable {
             if (data.size() > 16 * 1024 * 1024) { finish("视频帧过大，请降低画质后重试。"); return; }
             // ACK the network-order frame number before submitting to the decoder.
             send(new byte[]{0x14, data.getByte(2), data.getByte(3), data.getByte(4), data.getByte(5)});
-            if (phase == Phase.ACTIVE) {
+            byte[] packet = data.toByteArray();
+            synchronized (RemoteSession.this) {
+                if (phase != Phase.ACTIVE || mobile != null) return;
                 wssReceived++;
-                listener.onVideo(data.toByteArray());
+                recovery.wss(packet);
+                listener.onVideo(packet);
             }
         }
 
@@ -406,6 +412,10 @@ public final class RemoteSession implements AutoCloseable {
                 }
             } else if ("mobile_offer".equals(type)) {
                 openVideo(msg);
+            } else if ("mobile_retry_offer".equals(type)) {
+                trialOffer(msg);
+            } else if ("mobile_abort".equals(type)) {
+                abortPromotion(msg.optString("id"));
             } else if ("mobile_init".equals(type)) {
                 configureVideo(msg);
             } else if ("mobile_wss".equals(type)) {
@@ -413,11 +423,7 @@ public final class RemoteSession implements AutoCloseable {
                 stopVideo();
                 listener.onStatus(fallbackReason + "，正在切换到 WSS…");
             } else if ("video_init".equals(type)) {
-                stopVideo();
-                JSONObject stream = msg.getJSONObject("stream");
-                nativeWss = stream.optBoolean("annex_b");
-                report(msg);
-                listener.onStream(stream);
+                configureWss(msg);
             } else if ("config_updated".equals(type)) {
                 report(msg);
             } else if ("pong".equals(type)) {
@@ -431,7 +437,7 @@ public final class RemoteSession implements AutoCloseable {
                         link.hostSent(msg.optLong("mobile_last_id", 0), sent);
                     if (mobile == null && dropped > wssDropped && dropped <= Integer.MAX_VALUE)
                         wssDropped = dropped;
-                    if (msg.has("runtime")) report(msg);
+                    if (msg.has("runtime") || msg.has("cur_mbps")) report(msg);
                 }
             }
         }
@@ -458,6 +464,13 @@ public final class RemoteSession implements AutoCloseable {
     public boolean isUdpVideo() { return generation >= 0; }
     boolean isNativeWss() { return nativeWss && mobile == null; }
     String fallbackReason() { return fallbackReason; }
+
+    synchronized String recoveryStatus() {
+        String state = recovery.status(millis(), candidate != null);
+        if (state.isEmpty() && !fallbackReason.isEmpty()) state = "已切换到 WSS";
+        if (state.isEmpty()) return "";
+        return "\n" + (fallbackReason.isEmpty() ? "" : fallbackReason + " · ") + state;
+    }
     public long rttMs() { return probes.read(millis()); }
     long adaptiveRttMs() { return probes.take(millis()); }
 
@@ -506,51 +519,143 @@ public final class RemoteSession implements AutoCloseable {
 
     private void report(JSONObject msg) throws JSONException {
         JSONObject config = msg.optJSONObject("video_config");
+        if (config == null && "pong".equals(msg.optString("type")) && msg.opt("cur_mbps") instanceof Number) {
+            double current = msg.optDouble("cur_mbps");
+            if (current >= 2 && current <= 120 && current == (int) current)
+                config = new JSONObject().put("bitrate_mbps", (int) current);
+        }
         JSONObject runtime = msg.optJSONObject("runtime");
         if (runtime == null) runtime = new JSONObject();
         if (msg.has("hot_bitrate")) runtime.put("hot_bitrate", msg.optBoolean("hot_bitrate"));
         listener.onVideoState(config == null ? new JSONObject() : config, runtime);
     }
 
-    // Exactly one offer per authenticated WebSocket. Only the paired PC or
-    // our own forwarder may receive probes, even if an offer contains a URL.
+    private synchronized void configureWss(JSONObject msg) throws JSONException {
+        if (phase != Phase.ACTIVE) return;
+        stopVideo();
+        JSONObject stream = msg.getJSONObject("stream");
+        nativeWss = stream.optBoolean("annex_b");
+        int gen = msg.optInt("generation", -1), codec = msg.optInt("codec_id", -1);
+        if (nativeWss && msg.optInt("mobile_recovery") == 1 && stream.optInt("stream_gen", -1) == gen
+                && (codec == 0 ? "avc1" : "hvc1").equals(stream.optString("codec"))) {
+            recovery.arm(gen, codec, millis());
+        }
+        report(msg);
+        listener.onStream(stream);
+    }
+
+    // One initial offer. Subsequent offers require a pending request on this
+    // same pinned socket, with matching WSS codec and stream generation.
     private synchronized void openVideo(JSONObject offer) {
-        if (phase != Phase.ACTIVE || offerSeen) return;
+        if (phase != Phase.ACTIVE || offerSeen || nativeWss) return;
         offerSeen = true;
         try {
-            if (target.port >= 65535) throw new JSONException("视频端口不可用");
-            mobile = new MobileVideoLink(target.mesh ? "127.0.0.1" : target.host,
-                    target.mesh ? loopbackPort : target.port + 1, offer, new MobileVideoLink.Listener() {
-                @Override public void ready() { /* Wait for the host's WSS confirmation. */ }
-                @Override public void video(byte[] frame, int gen) {
-                    synchronized (RemoteSession.this) {
-                        if (phase == Phase.ACTIVE && mobile != null && gen == generation)
-                            listener.onVideo(frame);
-                    }
-                }
-                @Override public void requestKey() {
-                    if (isUdpVideo()) requestKeyFrame();
-                }
-                @Override public void repair(VideoDatagrams.Repair request, int gen) {
-                    synchronized (RemoteSession.this) {
-                        if (phase != Phase.ACTIVE || mobile == null || generation != gen) return;
-                        try {
-                            sendJson(new JSONObject().put("type", "mobile_nack")
-                                    .put("id", request.id).put("parts", new JSONArray(request.parts)));
-                        } catch (JSONException ignored) {
-                            // The IDR and WSS recovery paths remain independent.
-                        }
-                    }
-                }
-                @Override public void failed() {
-                    synchronized (RemoteSession.this) {
-                        if (mobile != null) fallback();
-                    }
-                }
-            });
+            VideoPath initial = new VideoPath(offer);
+            mobile = initial.link;
             mobile.start();
         } catch (JSONException | RuntimeException invalid) {
             fallback();
+        }
+    }
+
+    private synchronized void retryVideo(long now) throws JSONException {
+        if (phase == Phase.ACTIVE && mobile == null && candidate == null && recovery.request(now))
+            sendJson(new JSONObject().put("type", "mobile_retry"));
+    }
+
+    private synchronized void trialOffer(JSONObject offer) {
+        if (phase != Phase.ACTIVE || mobile != null || candidate != null
+                || !recovery.accept(offer.optInt("generation", -1), offer.optInt("codec_id", -1), millis()))
+            return;
+        try {
+            candidate = new VideoPath(offer);
+            candidate.link.start();
+        } catch (JSONException | RuntimeException invalid) {
+            if (candidate != null) candidate.link.close();
+            candidate = null;
+        }
+    }
+
+    private synchronized void abortPromotion(String id) {
+        if (phase != Phase.ACTIVE || !id.equals(restoredId)) return;
+        recovery.aborted(millis());
+        restoredId = null;
+        generation = -1;
+        mobile.close();
+        mobile = null;
+        requestKeyFrame();
+    }
+
+    private final class VideoPath implements MobileVideoLink.Listener {
+        final MobileVideoLink link;
+        final String id;
+        final int gen, codec;
+
+        VideoPath(JSONObject offer) throws JSONException {
+            if (target.port >= 65535) throw new JSONException("视频端口不可用");
+            id = offer.getString("id");
+            gen = offer.optInt("generation", -1);
+            codec = offer.optInt("codec_id", -1);
+            // Always use the verified peer or the app's local forwarder.
+            link = new MobileVideoLink(target.mesh ? "127.0.0.1" : target.host,
+                    target.mesh ? loopbackPort : target.port + 1, offer, this);
+        }
+
+        @Override public void ready() {
+            synchronized (RemoteSession.this) {
+                if (candidate == this) link.configure(gen, codec, true);
+                // The initial path waits for mobile_init on WSS.
+            }
+        }
+
+        private boolean signal(String type) {
+            try { return sendJson(new JSONObject().put("type", type).put("id", id)); }
+            catch (JSONException invalid) { return false; }
+        }
+
+        @Override public void video(byte[] frame, int streamGen) {
+            synchronized (RemoteSession.this) {
+                if (phase != Phase.ACTIVE) return;
+                if (candidate == this) {
+                    if (!recovery.promote(frame, streamGen, millis()) || !signal("mobile_promote")) return;
+                    candidate = null;
+                    mobile = link;
+                    generation = streamGen;
+                    restoredId = id;
+                    fallbackReason = "";
+                }
+                if (link == mobile && streamGen == generation && recovery.deliver(frame))
+                    listener.onVideo(frame);
+            }
+        }
+
+        @Override public void requestKey() {
+            synchronized (RemoteSession.this) {
+                if (mobile == link && isUdpVideo()) requestKeyFrame();
+            }
+        }
+
+        @Override public void repair(VideoDatagrams.Repair request, int streamGen) {
+            synchronized (RemoteSession.this) {
+                if (phase != Phase.ACTIVE || mobile != link || generation != streamGen) return;
+                try {
+                    sendJson(new JSONObject().put("type", "mobile_nack")
+                            .put("id", request.id).put("parts", new JSONArray(request.parts)));
+                } catch (JSONException ignored) {
+                    // The IDR and WSS recovery paths remain independent.
+                }
+            }
+        }
+
+        @Override public void failed() {
+            synchronized (RemoteSession.this) {
+                if (candidate == this) {
+                    candidate = null;
+                    signal("mobile_cancel");
+                } else if (mobile == link) {
+                    fallback();
+                }
+            }
         }
     }
 
@@ -574,6 +679,10 @@ public final class RemoteSession implements AutoCloseable {
     }
 
     private synchronized void stopVideo() {
+        recovery.disable();
+        restoredId = null;
+        if (candidate != null) candidate.link.close();
+        candidate = null;
         generation = -1;
         MobileVideoLink link = mobile;
         mobile = null;
@@ -602,6 +711,7 @@ public final class RemoteSession implements AutoCloseable {
             JSONObject ping = new JSONObject().put("type", "ping").put("t", pingAt);
             if (rtt > 0) ping.put("rtt", rtt);
             sendJson(ping);
+            retryVideo(pingAt);
         } catch (JSONException invalid) {
             finish("连接状态检查失败。");
         }

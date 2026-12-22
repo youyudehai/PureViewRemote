@@ -60,9 +60,13 @@ public final class MobileVideoLinkTest {
         SocketAddress client;
 
         Peer() throws Exception {
+            this(offer());
+        }
+
+        Peer(JSONObject session) throws Exception {
             server = new DatagramSocket(0, InetAddress.getByName(LOCAL));
             server.setSoTimeout(1700);
-            link = new MobileVideoLink(LOCAL, server.getLocalPort(), offer(), this);
+            link = new MobileVideoLink(LOCAL, server.getLocalPort(), session, this);
         }
 
         @Override public void close() { link.close(); server.close(); }
@@ -116,6 +120,67 @@ public final class MobileVideoLinkTest {
 
         void expect(int id) throws Exception {
             assertEquals(Integer.valueOf(id), frames.poll(1, TimeUnit.SECONDS));
+        }
+    }
+
+    private static Peer trial() throws Exception {
+        return new Peer(offer().put("type", "mobile_retry_offer"));
+    }
+
+    @Test public void recoveryRequiresFourDistinctFreshRepliesThenDeliversVideo() throws Exception {
+        try (Peer peer = trial()) {
+            peer.link.start();
+            byte[] previous = null;
+            for (int i = 0; i < 4; i++) {
+                byte[] reply = challenge(peer.read(0x30));
+                assertEquals(0, peer.starts.get());
+                if (previous != null) {
+                    assertFalse(Arrays.equals(previous, reply));
+                    peer.send(previous);
+                }
+                peer.send(reply);
+                peer.send(reply);
+                previous = reply;
+            }
+            previous[2] = 0x31;
+            assertArrayEquals(sign(previous), peer.read(0x31));
+            assertTrue(peer.ready.await(1, TimeUnit.SECONDS));
+            peer.link.configure(7, 0);
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 7, 1));
+            peer.expect(1);
+            assertEquals(1, peer.starts.get());
+            assertEquals(0, peer.failures.get());
+            assertFalse(peer.locked);
+        }
+    }
+
+    @Test public void recoveryRejectsStaleForgedAndUnevenTrialsWithinOneDeadline() throws Exception {
+        try (Peer stale = trial(); Peer forged = trial(); Peer uneven = trial()) {
+            Peer[] peers = {stale, forged, uneven};
+            for (Peer peer : peers) peer.link.start();
+            byte[] late = null;
+            for (int i = 0; i < 5; i++) {
+                byte[] first = challenge(stale.read(0x30));
+                byte[] second = challenge(forged.read(0x30));
+                byte[] third = challenge(uneven.read(0x30));
+                if (i == 2) {
+                    // The missing third sample splits each sequence of five.
+                    late = first;
+                    second[74] ^= 1;
+                } else {
+                    if (i == 3) stale.send(late);
+                    stale.send(first);
+                }
+                forged.send(second);
+                if (i == 2) Thread.sleep(200);
+                uneven.send(third);
+            }
+            for (Peer peer : peers) {
+                assertTrue(peer.failed.await(1500, TimeUnit.MILLISECONDS));
+                assertEquals(0, peer.starts.get());
+                assertEquals(1, peer.failures.get());
+                assertTrue(peer.frames.isEmpty());
+            }
         }
     }
 

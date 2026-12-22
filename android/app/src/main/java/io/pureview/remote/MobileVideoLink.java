@@ -34,7 +34,7 @@ final class MobileVideoLink implements AutoCloseable {
     private static final byte[] C_HELLO = {'P', 'V', 0x05};
     private static final int MAX_PACKET = 1200;
     private final InetSocketAddress destination;
-    private final boolean mesh;
+    private final boolean mesh, recovering;
     private final byte[] id, key, proof;
     private final Listener listener;
     private boolean started;
@@ -85,6 +85,7 @@ final class MobileVideoLink implements AutoCloseable {
             throw new JSONException("视频地址无效");
         }
         id = field(offer, "id", 8);
+        recovering = "mobile_retry_offer".equals(offer.optString("type"));
         key = field(offer, "key", 32);
         proof = field(offer, "proof", 32);
         this.listener = listener;
@@ -188,6 +189,8 @@ final class MobileVideoLink implements AutoCloseable {
         byte[] hello = ByteBuffer.allocate(59).put((byte)'P').put((byte)'V').put((byte)0x30).put(id).array();
         link.setSoTimeout(50);
         long retry = millis(), deadline = retry + 2000;
+        int streak = 0, previous = 0;
+        long low = Long.MAX_VALUE, high = 0;
         while (!closed && millis() < deadline) {
             try {
                 if (millis() >= retry) {
@@ -208,6 +211,23 @@ final class MobileVideoLink implements AutoCloseable {
                 if (!known) continue;
                 mac.update(challenge, 0, 43);
                 if (!MessageDigest.isEqual(mac.doFinal(), Arrays.copyOfRange(challenge, 43, 75))) continue;
+                if (recovering) {
+                    // During a retry WSS stays live. Require consecutive fresh
+                    // round trips, never counting old or duplicate challenges.
+                    int index = probes.size();
+                    long rtt = millis() - (retry - RETRY_MS);
+                    if (previous == index || rtt > 300 || !Arrays.equals(probes.get(index - 1), echo))
+                        continue;
+                    if (index != previous + 1 || Math.max(high, rtt) - Math.min(low, rtt) > 120) {
+                        streak = 0;
+                        low = Long.MAX_VALUE;
+                        high = 0;
+                    }
+                    previous = index;
+                    low = Math.min(low, rtt);
+                    high = Math.max(high, rtt);
+                    if (++streak < 4) continue;
+                }
                 byte[] confirm = Arrays.copyOf(challenge, 75);
                 confirm[2] = 0x31;
                 mac.update(confirm, 0, 43);
@@ -231,7 +251,7 @@ final class MobileVideoLink implements AutoCloseable {
         listener.ready();
         while (!closed && millis() < deadline) {
             long now = millis();
-            if (requested == null && now >= retry && now - sent < 2000) {
+            if ((requested == null || recovering && received == 0) && now >= retry && now - sent < 2000) {
                 send(link, confirm);
                 retry = now + RETRY_MS;
             }
@@ -277,6 +297,12 @@ final class MobileVideoLink implements AutoCloseable {
                 // The decoder already has the latest desktop. Use the time of
                 // the probe so a stale reply cannot indefinitely hide a cut.
                 deadline = Math.max(deadline, host.probe + 4000);
+            } else if (host != null && host.stream == active && video.deliveredId() > 0
+                    && host.id > video.deliveredId() && now - host.probe < 2200
+                    && deadline - now < 2400 && !video.keyArriving(now)) {
+                // The PC confirms newer frames on the control channel. Give
+                // repairs and IDR requests 1.6 s, not a full idle timeout.
+                return;
             }
             if (active.repairs) {
                 VideoDatagrams.Repair request = video.repair(now);

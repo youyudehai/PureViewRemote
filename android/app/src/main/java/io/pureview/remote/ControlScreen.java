@@ -49,6 +49,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private Mode selected = Mode.ORIGINAL;
     private int qualityTicket, firstWidth, firstHeight;
     private long receivedAtTick, lostAtTick;
+    private boolean statsUdp;
     private String metrics = "等待画面统计";
     private boolean zoomMode;
     private Surface surface;
@@ -459,7 +460,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         }
     }
 
-    @Override public void onStatus(String text) { active(() -> message(text)); }
+    @Override public void onStatus(String text) {
+        // A seamless handover has no second first-frame event to dismiss
+        // the blocking startup banner. Keep live transport status in Details.
+        active(() -> { if (!playing) message(text); });
+    }
 
     @Override public void onInitialVideo(JSONObject config) {
         initialVideo = config;
@@ -473,6 +478,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     @Override public void onVideoState(JSONObject config, JSONObject runtime) {
         active(() -> {
             video.update(config, runtime);
+            startAdaptiveRate();
             input.setEmbedded(video.config.optBoolean("draw_mouse"));
             JSONObject monitor = video.runtime.optJSONObject("monitor");
             if (monitor != null) input.setDesktopSize(monitor.optInt("width"), monitor.optInt("height"));
@@ -526,7 +532,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             if (current == null) return;
             current.configure(stream);
         }
-        active(this::applyPreset);
+        active(() -> {
+            applyPreset();
+            // Loss before the first decoded frame matters too.
+            startStats(true);
+        });
     }
 
     // Decide once per connection. Stream reconfiguration, rotation, reconnect
@@ -536,6 +546,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         presetConsidered = true;
         Mode preferred = defaults.qualityFor(ui, pc.deviceId);
         if (!preferred.needsPreset()) {
+            adaptive.reset(elapsedRealtime(), video.config.optInt("bitrate_mbps"), pc.mesh);
+            startAdaptiveRate();
             if (restoreHdr()) {
                 try { socket.sendJson(startupPatch(MobileQuality.settings())); }
                 catch (JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -597,6 +609,19 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 video.runtime.optBoolean("hot_bitrate"), video.runtime.optInt("viewer_count"));
     }
 
+    private void startAdaptiveRate() {
+        if (selected.adaptive()) {
+            sendAutomaticRate(adaptive.initialRate(elapsedRealtime(),
+                    video.config.optInt("bitrate_mbps"), smartAllowed()));
+        }
+    }
+
+    private void sendAutomaticRate(int rate) {
+        if (rate <= 0 || socket == null) return;
+        try { socket.sendJson(MobileQuality.automaticRate(rate)); }
+        catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
+
     private String bitrateState() {
         String name = selected.label;
         if (!selected.adaptive()) return name;
@@ -608,7 +633,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (socket == null || player == null || !authenticated) return;
         String codec = video.config.optString("codec", "—").toUpperCase(Locale.ROOT);
         String info = sourceTitle() + " · " + (pc.mesh ? "跨网" : "局域网") + " · " + codec
-                + (socket.fallbackReason().isEmpty() ? "" : "\n" + socket.fallbackReason() + "，已切换到 WSS")
+                + socket.recoveryStatus()
                 + "\n" + metrics + "\n" + player.decoderLabel()
                 + (firstFrameMs < 0 ? "" : "\n" + (trust != null && trust.resuming() ? "信任快连 · " : "")
                         + "连接到首帧 " + firstFrameMs + " ms")
@@ -622,6 +647,23 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 .setPositiveButton("关闭", null).create());
     }
 
+    private void startStats(boolean newStream) {
+        if (socket == null || player == null || restoreAfterPicker) return;
+        stage.removeCallbacks(statsTick);
+        boolean udp = socket.isUdpVideo();
+        if (newStream || statsUdp != udp) {
+            metrics = "等待画面统计";
+            if (videoWidth > 0) title.setText(sourceTitle());
+            adaptive.newTransport();
+        }
+        updates = 0;
+        statsStartMs = elapsedRealtime();
+        statsUdp = udp;
+        receivedAtTick = socket.receivedFrames();
+        lostAtTick = socket.lostFrames();
+        stage.postDelayed(statsTick, 1_000);
+    }
+
     // Count texture updates actually consumed by the UI, not network ACKs or codec submissions.
     private void showStats() {
         VideoPlayer current = player;
@@ -630,6 +672,12 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         long elapsed = Math.max(1, now - statsStartMs);
         long fps = Math.round(updates * 1000.0 / elapsed);
         long received = socket.receivedFrames(), lost = socket.lostFrames();
+        // A live WSS/UDP switch need not reconfigure the decoder. Never
+        // subtract the two transports' independent cumulative counters.
+        if (statsUdp != socket.isUdpVideo()) {
+            startStats(true);
+            return;
+        }
         long count = Math.max(0, received - receivedAtTick), gaps = Math.max(0, lost - lostAtTick);
         receivedAtTick = received;
         lostAtTick = lost;
@@ -648,10 +696,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (selected.adaptive()) {
             int rate = adaptive.sample(now, elapsed, count, gaps, updates, socket.adaptiveRttMs(), delay,
                     video.config.optInt("bitrate_mbps"), smartAllowed(), socket.repairedFrames());
-            if (rate > 0) {
-                try { socket.sendJson(MobileQuality.automaticRate(rate)); }
-                catch (JSONException impossible) { throw new IllegalStateException(impossible); }
-            }
+            sendAutomaticRate(rate);
         }
         statsStartMs = now;
         updates = 0;
@@ -682,12 +727,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     @Override public void onFirstFrame() {
         active(() -> {
             stage.removeCallbacks(videoDeadline);
-            stage.removeCallbacks(statsTick);
-            updates = 0;
-            statsStartMs = elapsedRealtime();
-            receivedAtTick = socket.receivedFrames();
-            lostAtTick = socket.lostFrames();
-            stage.postDelayed(statsTick, 1_000);
+            startStats(false);
             status.setVisibility(View.GONE);
             enableInput(true);
             if (pc != null) input.restoreViewport(SessionPreferences.viewport(ui, pc.deviceId, landscape));
@@ -856,7 +896,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 if (preset) startupPatch(patch);
                 if (!socket.sendJson(patch)) return;
                 selected = mode;
-                adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"));
+                adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"),
+                        preset && mode.adaptive() && pc.mesh);
                 if (!preset && authenticated) SessionPreferences.rememberQuality(ui, pc.deviceId, mode);
             }
             // A normal request makes the PC hold deltas until the next keyframe.
