@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -141,6 +142,72 @@ public final class MeshLinkTest {
         link = new MeshLink(target, FAKE, null, unexpected);
         link.close();
         assertThrows(InterruptedException.class, () -> link.start("pin", "123456"));
+    }
+
+    private static final String GRANT = "ab".repeat(32) + "cd".repeat(12);
+
+    @Test public void trustedForwarderCanFinishBeforeSurfaceAndDoesNotOpenTls() throws Exception {
+        try (ServerSocket server = new ServerSocket()) {
+            CountDownLatch launched = new CountDownLatch(1);
+            link = new MeshLink(target, FAKE, null, builder -> {
+                server.bind(new InetSocketAddress("127.0.0.1", localPort(builder, target)));
+                assertEquals(GRANT.substring(64), builder.environment().get("ET_NETWORK_SECRET"));
+                assertFalse(builder.environment().toString().contains(GRANT.substring(0, 64)));
+                launched.countDown();
+                return child;
+            });
+            AccountTrust trust = AccountTrust.resume(target.deviceId, "test", "sealed");
+            MeshLink.Opening opening = link.prepareTrusted(trust, GRANT);
+            assertTrue(launched.await(4, TimeUnit.SECONDS));
+            server.setSoTimeout(150);
+            assertThrows(java.net.SocketTimeoutException.class, server::accept);
+            CompletableFuture<Integer> port = new CompletableFuture<>();
+            opening.whenReady(port::complete);
+            assertSame(link, opening.link());
+            assertEquals(server.getLocalPort(), (int) port.get(3, TimeUnit.SECONDS));
+            assertTrue(link.forwarding(target, server.getLocalPort()));
+            opening.link().close();
+            assertTrue(child.stopped);
+            assertFalse(link.forwarding(target, server.getLocalPort()));
+        }
+    }
+
+    @Test public void surfaceCanBecomeReadyWhileTrustedLaunchIsBlockedAndCancelIt() throws Exception {
+        CountDownLatch starting = new CountDownLatch(1), resume = new CountDownLatch(1);
+        link = new MeshLink(target, FAKE, null, builder -> {
+            starting.countDown();
+            try { assertTrue(resume.await(4, TimeUnit.SECONDS)); }
+            catch (InterruptedException e) { throw new IOException(e); }
+            return child;
+        });
+        AccountTrust trust = AccountTrust.resume(target.deviceId, "test", "sealed");
+        MeshLink.Opening opening = link.prepareTrusted(trust, GRANT);
+        assertTrue(starting.await(3, TimeUnit.SECONDS));
+        CompletableFuture<Integer> port = new CompletableFuture<>();
+        opening.whenReady(port::complete);
+        assertFalse(port.isDone());
+        link.close();
+        resume.countDown();
+        assertEquals(0, (int) port.get(3, TimeUnit.SECONDS));
+        assertTrue(child.stopped);
+    }
+
+    @Test public void earlyLaunchRequiresMatchingVerifiedAccountInput() {
+        link = new MeshLink(target, FAKE, null, builder -> { throw new AssertionError("must not launch"); });
+        AccountTrust here = AccountTrust.resume(target.deviceId, "test", "sealed");
+        AccountTrust elsewhere = AccountTrust.resume("87654321", "test", "sealed");
+        assertThrows(IllegalArgumentException.class, () -> link.prepareTrusted(null, GRANT));
+        assertThrows(IllegalArgumentException.class, () -> link.prepareTrusted(elsewhere, GRANT));
+        assertThrows(IllegalArgumentException.class, () -> link.prepareTrusted(here, "123456"));
+    }
+
+    @Test public void failedEarlyLaunchCannotSupplyAUsablePort() throws Exception {
+        link = new MeshLink(target, FAKE, null, builder -> { throw new IOException("synthetic"); });
+        AccountTrust trust = AccountTrust.resume(target.deviceId, "test", "sealed");
+        CompletableFuture<Integer> port = new CompletableFuture<>();
+        link.prepareTrusted(trust, GRANT).whenReady(port::complete);
+        assertEquals(0, (int) port.get(3, TimeUnit.SECONDS));
+        assertFalse(link.forwarding(target, 0));
     }
 
     @Test public void cancelsDuringProcessStartup() throws Exception {

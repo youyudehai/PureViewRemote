@@ -413,9 +413,18 @@ class PureViewGUI:
         # Auto-start host & detect hardware asynchronously
         threading.Thread(target=self._probe_hardware_bg, daemon=True).start()
         self.host.start()
+        # The default host already prepares the bundled mesh. A paused or
+        # client-only launch can warm the same local cache off the UI thread.
+        self.root.after(1000, self._prepare_controller)
         self.root.after(4500, self._poll_host_easytier_status)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _prepare_controller(self) -> None:
+        if self._exiting or self.client_tunnel is not None or not self.config.easytier.dual_stack:
+            return
+        from easytier_mgr import prepare_mesh_runtime
+        threading.Thread(target=prepare_mesh_runtime, name="Prepare-Mesh", daemon=True).start()
 
     def _poll_host_easytier_status(self) -> None:
         if self.host.running and self.host.server is not None:
@@ -2355,7 +2364,7 @@ def _run_self_test() -> int:
             import tempfile
             from pathlib import Path
             from access_keys import load_controller_key, sign_challenge, verify_signature
-            from client_tunnel import _launch_viewer
+            from client_tunnel import _launch_viewer, _prepare_viewer
 
             with tempfile.TemporaryDirectory() as folder:
                 shared = KeyFolderStore(folder)
@@ -2376,7 +2385,22 @@ def _run_self_test() -> int:
             if is_frozen():
                 child = _launch_viewer([sys.executable, "--check-auth-pipe"], "test", True, "12345678")
                 assert child.wait(timeout=20) == 0, "Viewer could not read inherited pipe"
-            checks.append("auth_signing_ok=True")
+            readiness = ""
+            if is_frozen():
+                # Measure a real child of an open one-file launcher. No
+                # transport, account or remote device is needed to import it.
+                began = time.perf_counter()
+                proc, control = _prepare_viewer([sys.executable, "--viewer"])
+                try:
+                    with control:
+                        assert control.poll(20) and control.recv_bytes(1) == b"R"
+                        ready_ms = round((time.perf_counter() - began) * 1000)
+                        control.send_bytes(b"X")
+                        assert proc.wait(timeout=8) == 0
+                finally:
+                    EasyTierClientTunnel._terminate(proc)
+                readiness = f", viewer import from open launcher {ready_ms} ms"
+            checks.append("auth_signing_ok=True" + readiness)
 
         # Exercise the frozen Tk/Pillow dashboard without loading any real
         # profile, starting services, writing preferences or showing a window.

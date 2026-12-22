@@ -882,6 +882,8 @@ class PureViewUdpServer:
                 })
         elif mtype == "set_client_audio":
             client.audio_enabled = bool(msg.get("enabled", True))
+            if client.audio_enabled:
+                self.parent._schedule_audio()
         elif mtype == "combo":
             codes = [str(c) for c in (msg.get("codes") or []) if isinstance(c, str)]
             if codes:

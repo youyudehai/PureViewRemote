@@ -29,11 +29,15 @@ final class DecoderSupport implements MobileQuality.Hardware {
         return find("hevc".equals(codec) ? "video/hevc" : "video/avc", width, height, fps) != null;
     }
 
+    void prepare() {
+        if (decoders != null) return;
+        try { decoders = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos(); }
+        catch (RuntimeException unavailable) { /* find() retries when metadata arrives. */ }
+    }
+
     String find(String mime, int width, int height, int fps) {
-        if (decoders == null) {
-            try { decoders = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos(); }
-            catch (RuntimeException unavailable) { return null; }
-        }
+        prepare();
+        if (decoders == null) return null;
         for (MediaCodecInfo info : decoders) {
             try {
                 if (info.isEncoder() || !hardware(info)) continue;

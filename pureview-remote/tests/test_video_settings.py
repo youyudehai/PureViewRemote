@@ -357,6 +357,56 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.video.native_only)
         self.video.restart.assert_not_awaited()
 
+    async def test_muted_phone_and_native_do_not_open_audio_until_requested(self):
+        self.cfg.audio.enabled = True
+        self.host.audio.is_running = False
+        self.host.audio.start = AsyncMock()
+        self.client.audio_enabled = False
+        ws = AsyncMock()
+        sess = self.host.clients[ws] = server.ClientSession(ws, "127.0.0.1", audio_enabled=False)
+        await self.host._ensure_pipelines_started()
+        self.assertIsNone(self.host._audio_start)
+        self.host.audio.start.assert_not_awaited()
+        enable = '{"type":"set_client_audio","enabled":true}'
+        await self.host._handle_json_message(sess, enable)
+        await self.udp._handle_ctrl_json(self.client, enable.encode())
+        await self.host._audio_start
+        self.host.audio.start.assert_awaited_once()
+        self.video.restart.assert_not_awaited()
+
+    async def test_audio_pending_start_cannot_outlive_last_viewer(self):
+        self.cfg.audio.enabled = True
+        self.host.audio.is_running = False
+        self.host.audio.start = AsyncMock()
+        await self.host._ensure_pipelines_started()
+        work = self.host._audio_start
+        self.udp.clients.clear()
+        await self.host._maybe_stop_pipelines_if_idle()
+        await work
+        self.host.audio.start.assert_not_awaited()
+        self.assertIsNone(self.host._audio_start)
+
+    async def test_disconnect_serializes_with_inflight_audio_start(self):
+        self.cfg.audio.enabled = True
+        self.host.audio.is_running = False
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def startup():
+            entered.set()
+            await release.wait()
+        self.host.audio.start = AsyncMock(side_effect=startup)
+        await self.host._ensure_pipelines_started()
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.udp.clients.clear()
+            close = asyncio.create_task(self.host._maybe_stop_pipelines_if_idle())
+            await asyncio.sleep(0)
+            self.host.audio.stop.assert_not_awaited()
+        finally:
+            release.set()
+        await asyncio.wait_for(close, 2)
+        self.host.audio.stop.assert_awaited_once()
+        self.assertIsNone(self.host._audio_start)
+
     async def test_reenable_audio_without_restarting_unchanged_stream(self):
         with patch.object(audio, "get_ffmpeg_exe", return_value="unused"):
             capture = audio.AudioStreamer(self.cfg.audio, AsyncMock(), AsyncMock())

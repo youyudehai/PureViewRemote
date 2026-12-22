@@ -78,6 +78,10 @@ public final class VideoPlayer implements AutoCloseable {
         worker = new Handler(thread.getLooper());
     }
 
+    // Enumerate once on the existing decoder worker while EasyTier and
+    // TLS are opening. Actual codec allocation still needs authenticated metadata.
+    void prepareDecoders() { worker.post(capabilities::prepare); }
+
     private final Runnable restart = this::start;
     private final Runnable watchdog = this::checkPlayback;
     // Some device codecs accept a high chroma profile, then produce neither output nor an error.

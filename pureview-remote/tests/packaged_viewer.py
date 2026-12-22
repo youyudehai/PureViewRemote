@@ -22,7 +22,7 @@ import time
 from unittest.mock import patch
 
 import access_keys
-from client_tunnel import _launch_viewer
+from client_tunnel import _activate_viewer, _launch_viewer, _prepare_viewer
 from udp_proto import (
     C_AUTH, C_CTRL, C_DISCONNECT, C_PING, CODEC_H264, MAGIC, S_AUTH_OK, S_AUTH_PENDING,
     S_CTRL_ACK, S_PONG, pack_video_chunks,
@@ -276,7 +276,7 @@ def _exercise(sock, proc, control, password, marker="", *, frame=None, started=N
                     elapsed = int.from_bytes(signal[1:], "big") - started
                     if elapsed < 0 or elapsed > round(time.perf_counter() * 1000) - started + 1:
                         raise RuntimeError("Out of range presentation time")
-                    print(f"Viewer process launch to synthetic first frame on loopback: {elapsed} ms", flush=True)
+                    print(f"Prepared viewer activation to synthetic first frame on loopback: {elapsed} ms", flush=True)
                     break
         else:
             raise RuntimeError("No first frame from the authenticated account viewer")
@@ -308,21 +308,28 @@ def _run(source, marker, frame=None):
     with TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((LOCAL, 0))
         sock.settimeout(0.25)
-        cmd.extend(["--host", LOCAL, "--port", str(sock.getsockname()[1]), "--name", "smoke"])
+        options = ["--host", LOCAL, "--port", str(sock.getsockname()[1]), "--name", "smoke"]
         env = _environment(work)
         if marker:
-            cmd.extend(["--label", marker])
+            options.extend(["--label", marker])
             env["SDL_VIDEODRIVER"] = "windows"
-        parent, child = Pipe()
+        with chdir(work), patch.dict(os.environ, env, clear=True):
+            started = round(time.perf_counter() * 1000)
+            if frame:
+                proc, parent = _prepare_viewer(cmd)
+            else:
+                parent, child = Pipe()
+                with child:
+                    proc = _launch_viewer(cmd + options, password, True, DEVICE, child.fileno())
         with parent:
-            with child, chdir(work), patch.dict(os.environ, env, clear=True):
-                started = round(time.perf_counter() * 1000)
-                if frame:
-                    proc = _launch_viewer(cmd, "", False, DEVICE, child.fileno(),
-                                          account_seed=password, account_resume=True)
-                else:
-                    proc = _launch_viewer(cmd, password, True, DEVICE, child.fileno())
             try:
+                if frame:
+                    if not parent.poll(45) or parent.recv_bytes(1) != b"R":
+                        raise RuntimeError("Viewer standby failed")
+                    activated = round(time.perf_counter() * 1000)
+                    print(f"Standalone viewer import time: {activated - started} ms", flush=True)
+                    started = activated
+                    _activate_viewer(parent, options, DEVICE, password)
                 _exercise(sock, proc, parent, password, marker, frame=frame, started=started)
             finally:
                 if proc.poll() is None:

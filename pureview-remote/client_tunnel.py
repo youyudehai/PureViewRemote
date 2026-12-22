@@ -79,18 +79,44 @@ def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_i
         if os.name == "nt":
             import msvcrt
             handle = msvcrt.get_osfhandle(reader.fileno())
-            info = subprocess.STARTUPINFO()
-            info.lpAttributeList = {"handle_list": [handle, *handles]}
-            for item in info.lpAttributeList["handle_list"]:
-                os.set_handle_inheritable(item, True)
-            kwargs = {"startupinfo": info}
         else:
             handle = reader.fileno()
-            kwargs = {"pass_fds": (handle, *handles)}
-        return subprocess.Popen(
-            [*cmd, "--auth-pipe", str(handle)], close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs,
-        )
+        return _spawn_viewer([*cmd, "--auth-pipe", str(handle)], [handle, *handles])
+
+
+def _spawn_viewer(cmd, handles):
+    if os.name == "nt":
+        info = subprocess.STARTUPINFO()
+        info.lpAttributeList = {"handle_list": handles}
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        kwargs = {"startupinfo": info}
+    else:
+        kwargs = {"pass_fds": tuple(handles)}
+    return subprocess.Popen(cmd, close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            **kwargs)
+
+
+def _prepare_viewer(cmd):
+    """Load the viewer while the mesh starts. No destination or credential is sent yet."""
+    parent, child = Pipe()
+    try:
+        with child:
+            handle = child.fileno()
+            return _spawn_viewer([*cmd, "--standby", str(handle)], [handle]), parent
+    except Exception:
+        parent.close()
+        raise
+
+
+def _activate_viewer(pipe, args, device_id, seed):
+    # Only the trusted flow may use the standby process. Transfer the actual
+    # loopback endpoint after HELLO (a TCP fallback changes the local port).
+    payload = json.dumps(dict(args=args, device_id=device_id, account_seed=seed, account_resume=True),
+                         ensure_ascii=False, separators=(",", ":")).encode()
+    if len(payload) > 4096:
+        raise ValueError("启动参数过长")
+    pipe.send_bytes(payload)
 
 
 def _find_free_port(start: int, count: int = 80, udp: bool = False, *, listener: bool = False) -> int:
@@ -202,6 +228,7 @@ class EasyTierClientTunnel:
         self._account_resume = account_resume
         self._account_started = account_started if self._account_mode else None
         self._first_frame_label = ""
+        self._prepared = None
         self._on_account_trusted = on_account_trusted if account_trust is not None else None
         self.password_mode = password_mode
         self.dual_stack = dual_stack
@@ -289,6 +316,7 @@ class EasyTierClientTunnel:
         finally:
             self.cancel()
             with self._viewer_lock:
+                self._discard_prepared()
                 self._account_seed = self._account_mesh = self._account_trust = None
                 self._on_account_trusted = None
                 viewer, self._viewer_proc = self._viewer_proc, None
@@ -311,6 +339,22 @@ class EasyTierClientTunnel:
             if self._channel is not None:
                 self._channel.close()
                 self._channel = None
+
+    def _discard_prepared(self):
+        if self._prepared is not None:
+            proc, pipe = self._prepared
+            self._prepared = None
+            pipe.close()
+            self._terminate(proc)
+
+    def _prepare_resume(self):
+        if not self._account_resume or self._stop_evt.is_set() or not is_frozen():
+            return
+        try:
+            self._prepared = _prepare_viewer([sys.executable, "--viewer"])
+        except (OSError, ValueError):
+            # Optional overlap. The regular launch path is still available.
+            pass
 
     def open_window(self) -> bool:
         """One viewer per connection. An exited viewer ends this session."""
@@ -360,6 +404,20 @@ class EasyTierClientTunnel:
             cmd = [sys.executable, str(RESOURCE_DIR / "native_viewer.py")] + base_args
 
         expected_id = "" if _parse_direct_address(self.raw_target, self.remote_port) else self.device_id
+        if self._prepared is not None:
+            viewer, parent = self._prepared
+            if viewer.poll() is None and self._account_resume and not self._stop_evt.is_set():
+                try:
+                    _activate_viewer(parent, base_args, expected_id, self._account_seed)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    self._account_seed = self._prepared = None
+                    self._session_pipe, self._viewer_proc = parent, viewer
+                    return
+            self._discard_prepared()
+            if self._stop_evt.is_set():
+                return
         parent, child = Pipe()
         try:
             with child:
@@ -676,6 +734,8 @@ class EasyTierClientTunnel:
             except OSError:
                 self._emit("error", "EasyTier 无法启动，请检查内置组件和本机可用端口。")
                 return
+            if not index and auto_open:
+                self._prepare_resume()
             # Don't block HELLO on diagnostic CLI subprocesses in the first
             # two seconds of a resume. UDP readiness still gates every launch.
             next_inspect = time.monotonic() + 2.0 if self._account_resume else 0.0
@@ -739,7 +799,7 @@ class EasyTierClientTunnel:
             return
         now = time.monotonic()
         _, found, direct, summary = self._inspect_easytier_progress(
-            min(deadline, now + INITIAL_ROUTE_TIMEOUT), check_connector=False)
+            min(deadline, now + (0.15 if self._account_resume else INITIAL_ROUTE_TIMEOUT)), check_connector=False)
         if self._stop_evt.is_set():
             return
         mode = self._route_mode(direct, summary) if found else ""

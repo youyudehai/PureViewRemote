@@ -59,6 +59,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private int videoWidth, videoHeight;
     private boolean trackpad, quick;
     private Runnable begin;
+    private final Runnable openingDeadline = this::openingLate;
     private final Runnable videoDeadline = this::videoLate;
     private final Runnable statsTick = this::showStats;
     private long statsStartMs, previousTexture = Long.MIN_VALUE;
@@ -143,11 +144,23 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         deck.button(more, "操作说明", this::help);
     }
 
-    void open(FrameLayout root, String method, String secret) {
+    void open(FrameLayout root, String method, String secret, MeshLink.Opening opening) {
         stage.setKeepScreenOn(defaults.awake);
         stage.setMotionEventSplittingEnabled(false);
         stage.setBackgroundColor(0xff03050a);
-        begin = () -> connect(method, secret);
+        if (opening == null) {
+            begin = () -> connect(method, secret);
+        } else {
+            // Take ownership before attaching the Surface. A cancelled launch
+            // must also stop a process that finished before the first layout.
+            link = opening.link();
+            begin = () -> opening.whenReady(port -> stage.post(() -> {
+                if (!ui.active(this)) return;
+                stage.removeCallbacks(openingDeadline);
+                if (link.forwarding(pc, port)) authenticate(method, secret, port);
+                else ui.connectionFailed(this, "跨网连接失败。请检查电脑端的被控服务和组网节点。");
+            }));
+        }
         screen.setSurfaceTextureListener(this);
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> fitVideo());
         stage.addView(screen, new FrameLayout.LayoutParams(FILL, FILL, Gravity.CENTER));
@@ -156,6 +169,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         stage.addView(deck, FILL, FILL);
         root.addView(new LandscapeFrame(stage, deck), FILL, FILL);
+        if (opening != null) stage.postDelayed(openingDeadline, 12_000);
         message(pc == null ? "正在查找设备 " + firstContact.id + "…"
                 : resuming() ? "信任设备快连中…" : pc.mesh ? "正在建立跨网连接…" : "正在连接局域网电脑…");
     }
@@ -261,6 +275,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (!ui.active(this) || begin == null) return;
         surface = new Surface(texture);
         player = new VideoPlayer(surface, this);
+        if (resuming()) player.prepareDecoders();
         Runnable first = begin;
         begin = null;
         first.run();
@@ -354,6 +369,12 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 Toast.makeText(ui, "已检测到 HDR，可在侧边菜单转为 SDR。", Toast.LENGTH_LONG).show();
             }
         });
+    }
+
+    private void openingLate() {
+        // Don't leave a foreground forwarder running if Android never
+        // supplies a Surface or process creation stalls.
+        if (ui.active(this) && socket == null) ui.connectionFailed(this, "画面窗口或组网启动超时，请重试。");
     }
 
     private void videoLate() {
@@ -722,6 +743,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     void close() {
+        stage.removeCallbacks(openingDeadline);
         stage.removeCallbacks(statsTick);
         stage.removeCallbacks(videoDeadline);
         begin = null;

@@ -2358,7 +2358,10 @@ def _read_viewer_auth(handle: int, *, account_options: dict | None = None
         data = reader.read(2049)
     if len(data) > 2048:
         raise ValueError("连接凭据过长")
-    auth = json.loads(data)
+    return _decode_auth(json.loads(data), account_options)
+
+
+def _decode_auth(auth, account_options):
     if isinstance(auth, dict) and "account_seed" in auth:
         options = {k: auth[k] for k in ("account_trust", "account_resume") if k in auth}
         if (set(auth) - options.keys() != {"account_seed", "device_id"}
@@ -2384,7 +2387,7 @@ def _read_viewer_auth(handle: int, *, account_options: dict | None = None
 
 
 def _open_session_pipe(handle: int):
-    # Only one-byte lifecycle messages. Never use Connection.recv() / pickle.
+    # Only bounded byte messages. Never use Connection.recv() / pickle.
     if os.name == "nt":
         from multiprocessing.connection import PipeConnection
         os.set_handle_inheritable(handle, False)
@@ -2400,10 +2403,40 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[logging.FileHandler(DATA_DIR / "viewer.log", encoding="utf-8")],
     )
-    parser = argparse.ArgumentParser(description="PureView Native Direct3D11 Remote Viewer")
+    if argv is None:
+        import sys
+        argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "--standby":
+        try:
+            with _open_session_pipe(int(argv[1])) as pipe:
+                # Imports are complete. No SDL window, decoder, UDP socket or
+                # account key exists until the launcher has a live route.
+                pipe.send_bytes(b"R")
+                if not pipe.poll(24):
+                    return 0
+                data = pipe.recv_bytes(4096)
+                if data == b"X":
+                    return 0
+                message = json.loads(data)
+                del data
+                if (not isinstance(message, dict)
+                        or set(message) != {"args", "device_id", "account_seed", "account_resume"}
+                        or message["account_resume"] is not True):
+                    return 2
+                args = message.pop("args")
+                if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                    return 2
+                return _run_viewer(args, pipe, message)
+        except (OSError, EOFError, ValueError, OverflowError, RecursionError):
+            return 2
+    return _run_viewer(argv)
+
+
+def _run_viewer(argv, prepared=None, resume=None):
+    parser = argparse.ArgumentParser(description="PureView Native Direct3D11 Remote Viewer", allow_abbrev=False)
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
-    credentials = parser.add_mutually_exclusive_group(required=True)
+    credentials = parser.add_mutually_exclusive_group(required=prepared is None)
     credentials.add_argument("--pin")
     credentials.add_argument("--auth-pipe", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--name", default="")
@@ -2418,15 +2451,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     code, password_mode, device_id = args.pin, False, ""
     account_options = {}
-    if args.auth_pipe is not None:
+    if prepared is not None:
+        if (args.auth_pipe is not None or args.pin is not None or args.session_pipe is not None
+                or args.host != "127.0.0.1" or not 1 <= args.port <= 65535):
+            return 2
+        code, password_mode, device_id = _decode_auth(resume, account_options)
+        resume.clear()
+    elif args.auth_pipe is not None:
         try:
             code, password_mode, device_id = _read_viewer_auth(args.auth_pipe, account_options=account_options)
         except (ValueError, OSError, OverflowError, RecursionError):
             log.error("无法读取连接凭据。")
             return 2
     account_key = None
+    has_session = args.session_pipe is not None or prepared is not None
     if isinstance(code, access_keys.Ed25519PrivateKey):
-        if args.host != "127.0.0.1" or args.session_pipe is None:
+        if args.host != "127.0.0.1" or not has_session:
             log.error("同账号连接需要通过内置组网。")
             return 2
         account_key, code = code, ""
@@ -2449,10 +2489,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.route_channel:
         from route_channel import open_reader
         viewer._read_route = open_reader(args.route_channel)
-        if args.host == "127.0.0.1" and args.session_pipe is not None:
+        if args.host == "127.0.0.1" and has_session:
             viewer._relay_options = tuple(args.relay_option[:32])
             viewer._no_alternate = args.no_alternate
-    if args.session_pipe is not None:
+    if prepared is not None:
+        viewer._session_pipe = prepared
+    elif args.session_pipe is not None:
         with _open_session_pipe(args.session_pipe) as pipe:
             viewer._session_pipe = pipe
             return viewer.run()

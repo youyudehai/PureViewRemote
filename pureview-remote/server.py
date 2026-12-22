@@ -166,6 +166,7 @@ class PureViewServer:
         self._failed_auth: dict[str, list[float]] = {}
         self._issued_challenges: dict[str, list[float]] = {}
         self._pipeline_lock = asyncio.Lock()
+        self._audio_start: asyncio.Task | None = None
         self._queued_rate: _QueuedRate | None = None
         self._direct_timer: asyncio.TimerHandle | None = None
         self._easytier_lock = asyncio.Lock()
@@ -498,6 +499,31 @@ class PureViewServer:
                     _DIRECT_LEASE_SECONDS, lambda: asyncio.create_task(self._expire_direct_rate(timer)))
                 self._direct_timer = timer
 
+    def _needs_audio_start(self) -> bool:
+        return (not self._stopping and self.config.audio.enabled and not self.audio.is_running
+                and (any(s.audio_enabled for s in self.clients.values())
+                     or any(c.audio_enabled for c in self.udp.clients.values())))
+
+    def _schedule_audio(self) -> None:
+        # Native clients ignore all video before AUTH_OK. Waiting on WASAPI
+        # and the Opus process here can cost them the encoder's first IDR.
+        if self._audio_start is None and self._needs_audio_start():
+            self._audio_start = asyncio.create_task(self._start_audio(), name="viewer-audio")
+
+    async def _start_audio(self) -> None:
+        try:
+            # Serialize device initialization with audio edits and shutdown.
+            # A quick disconnect or mute can make this work unnecessary.
+            async with self._pipeline_lock:
+                if self._needs_audio_start():
+                    try:
+                        await self.audio.start()
+                    except Exception:
+                        log.exception("Audio unavailable; continuing video")
+                        await self.audio.stop()
+        finally:
+            self._audio_start = None
+
     async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
             if not self._stopping and self._has_any_client():
@@ -520,8 +546,12 @@ class PureViewServer:
                     self.video.native_only = False
                     if self.video.init_info is None or not self.video.init_info.init_segment:
                         await self.video.restart(self.video.config)
-                if self.config.audio.enabled and not self.audio.is_running:
-                    await self.audio.start()
+                if needs_mp4:
+                    # Browsers consume the negotiated format immediately.
+                    if self._needs_audio_start():
+                        await self.audio.start()
+                else:
+                    self._schedule_audio()
                 if needs_mp4 and (self._abr_task is None or self._abr_task.done()):
                     self._abr_clean_ticks = 0
                     self._abr_task = asyncio.create_task(self._abr_loop(), name="auto-abr")
@@ -1362,6 +1392,8 @@ class PureViewServer:
             sess.needs_keyframe = True
         elif mtype == "set_client_audio":
             sess.audio_enabled = bool(msg.get("enabled", True))
+            if sess.audio_enabled:
+                self._schedule_audio()
         elif mtype == "set_video":
             try:
                 if msg.get("mobile_auto") is True:

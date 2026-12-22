@@ -1,7 +1,8 @@
 """Fresh Graph exchange followed by account-bound, local challenge reconnects."""
 
+import asyncio
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -70,6 +71,25 @@ class HostTrustTests(harness.GraphFixture, unittest.IsolatedAsyncioTestCase):
             answer = transport.signed(local, await self.challenge(local), key)
             self.assertEqual(await self.udp_auth(answer), S_AUTH_OK)
             self.assertIs(self.last_payload["account_trust"], True)
+
+    async def test_trusted_udp_ack_precedes_slow_audio_startup(self):
+        await self.enroll()
+        # Restore the actual startup path but do not open a capture device.
+        del self.host._ensure_pipelines_started
+        self.host.video.start = AsyncMock()
+        self.host.audio.is_running = False
+        self.cfg.audio.enabled = True
+        release = asyncio.Event()
+        self.host.audio.start = AsyncMock(side_effect=release.wait)
+        response = transport.signed(self.resume, await self.challenge(self.resume), self.trusted)
+        try:
+            self.assertEqual(await asyncio.wait_for(self.udp_auth(response), 2), S_AUTH_OK)
+            self.assertIs(self.last_payload["account_trust"], True)
+            self.host.video.start.assert_awaited_once()
+        finally:
+            release.set()
+        await self.host._audio_start
+        self.host.audio.start.assert_awaited_once()
 
     async def test_cloud_once_then_both_transports_without_graph_or_password(self):
         await self.enroll()

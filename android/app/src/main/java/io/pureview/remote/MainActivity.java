@@ -780,6 +780,22 @@ public final class MainActivity extends Activity {
     }
 
     private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value, AccountTrust trust, long startedAt) {
+        // Only fromAccount can reach this path after a foreground tap,
+        // local unlock, directory-version check and target pin comparison.
+        MeshLink.Opening opening = null;
+        if (trust != null && trust.resuming() && "account".equals(authMode)) {
+            opening = new MeshLink(getApplicationContext(), pc).prepareTrusted(trust, value);
+        }
+        try {
+            mountControl(pc, firstContact, authMode, value, trust, startedAt, opening);
+        } catch (RuntimeException | Error failure) {
+            if (opening != null) opening.link().close();
+            throw failure;
+        }
+    }
+
+    private void mountControl(Pairing pc, DeviceCode firstContact, String authMode, String value,
+                              AccountTrust trust, long startedAt, MeshLink.Opening opening) {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
         control = new ControlScreen(this, pc, firstContact, trust, startedAt);
         clearForm();
@@ -794,7 +810,7 @@ public final class MainActivity extends Activity {
         root.setPadding(0, 0, 0, 0);
         beginLandscape();
         immersive = new ImmersiveMode(getWindow());
-        control.open(root, authMode, value);
+        control.open(root, authMode, value, opening);
         root.requestApplyInsets();
     }
 

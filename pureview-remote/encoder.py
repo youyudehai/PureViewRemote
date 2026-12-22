@@ -167,9 +167,8 @@ class VideoEncoderPipeline:
 
     def _select_encoder(self) -> tuple[str, str]:
         """Return (ffmpeg_encoder_name, label) with automatic CPU fallback if no NVENC."""
-        gpu = detect_gpu_info()
-        nvenc = gpu.get("nvenc", {})
         want = self.config.codec
+        nvenc = detect_gpu_info(want).get("nvenc", {})
         if want == "av1" and nvenc.get("av1"):
             return "av1_nvenc", "AV1 NVENC (RTX 硬编)"
         if want == "hevc" and nvenc.get("hevc"):

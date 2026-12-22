@@ -59,32 +59,28 @@ def is_virtual_or_proxy_ip(ip: str) -> bool:
 
 def get_physical_lan_ip() -> str:
     """Return the primary physical Ethernet/Wi-Fi IPv4, bypassing Clash/Mihomo TUN (198.18.x.x) & WSL/Tailscale."""
-    candidates: list[str] = []
     # 1. Probe China DNS (223.5.5.5) first — usually bypasses Clash GeoIP-CN rules even when 8.8.8.8 goes to Meta TUN!
     for probe in ("223.5.5.5", "119.29.29.29"):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((probe, 53))
                 ip = s.getsockname()[0]
-                if ip and not is_virtual_or_proxy_ip(ip) and ip not in candidates:
-                    candidates.append(ip)
+                if not is_virtual_or_proxy_ip(ip):
+                    return ip
         except OSError:
             pass
 
     # 2. Scan all local host IPv4 addresses, preferring 192.168.x.x and non-EasyTier 10.x.x.x over 172.16-31 (WSL/Docker)
     try:
         all_local = [info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
-        for prefix in ("192.168.", "10."):
+        for prefix in ("192.168.", "10.", ""):
             for ip in all_local:
-                if ip.startswith(prefix) and not is_virtual_or_proxy_ip(ip) and ip not in candidates:
-                    candidates.append(ip)
-        for ip in all_local:
-            if not is_virtual_or_proxy_ip(ip) and ip not in candidates:
-                candidates.append(ip)
+                if ip.startswith(prefix) and not is_virtual_or_proxy_ip(ip):
+                    return ip
     except OSError:
         pass
 
-    return candidates[0] if candidates else ""
+    return ""
 
 
 def has_proxy_tun_adapter() -> bool:
@@ -98,7 +94,8 @@ def has_proxy_tun_adapter() -> bool:
     return False
 
 
-def resolve_ipv4_direct_alidns(domain: str, bind_ip: str = "", timeout: float = 1.8) -> str:
+def resolve_ipv4_direct_alidns(domain: str, bind_ip: str = "", timeout: float = 1.8,
+                               *, system_checked: bool = False) -> str:
     """Resolve A record directly via China public DNS (223.5.5.5 / 119.29.29.29) to bypass Clash FakeIP (198.18.x.x)."""
     import struct as _struct
 
@@ -113,12 +110,13 @@ def resolve_ipv4_direct_alidns(domain: str, bind_ip: str = "", timeout: float = 
         pass
 
     # Fast path: system DNS if it does NOT return a Clash FakeIP (198.18.0.0/15)
-    try:
-        sys_ip = socket.gethostbyname(domain)
-        if sys_ip and not sys_ip.startswith(("198.18.", "198.19.")):
-            return sys_ip
-    except OSError:
-        pass
+    if not system_checked:
+        try:
+            sys_ip = socket.gethostbyname(domain)
+            if sys_ip and not sys_ip.startswith(("198.18.", "198.19.")):
+                return sys_ip
+        except OSError:
+            pass
 
     # Bypass Clash FakeIP via direct UDP query to AliDNS / DNSPod bound to physical NIC
     q = bytearray(b"\x2a\x4f\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -169,6 +167,9 @@ def resolve_ipv4_direct_alidns(domain: str, bind_ip: str = "", timeout: float = 
 def rewrite_peer_urls_bypass_fakeip(peers: list[str], phys_ip: str = "") -> list[str]:
     """Replace any Clash FakeIP-hijacked EasyTier peer domain with its real China IPv4 so GeoIP-CN goes DIRECT."""
     out: list[str] = []
+    # UDP and TCP often use the same host. Never reuse a DNS decision
+    # across connection attempts, adapter changes or proxy configurations.
+    replacements: dict[str, str] = {}
     for raw in peers:
         u = (raw or "").strip()
         if "://" not in u:
@@ -182,15 +183,17 @@ def rewrite_peer_urls_bypass_fakeip(peers: list[str], phys_ip: str = "") -> list
         host, port_s = rest.rsplit(":", 1)
         # Only rewrite tcp/udp peers whose system DNS gets hijacked to Clash FakeIP 198.18.x.x
         if scheme.lower() in ("tcp", "udp") and not host.replace(".", "").isdigit():
-            try:
-                sys_ip = socket.gethostbyname(host)
-            except OSError:
-                sys_ip = ""
-            if not sys_ip or sys_ip.startswith(("198.18.", "198.19.")):
-                real_ip = resolve_ipv4_direct_alidns(host, bind_ip=phys_ip)
-                if real_ip:
-                    out.append(f"{scheme}://{real_ip}:{port_s}")
-                    continue
+            if host not in replacements:
+                try:
+                    sys_ip = socket.gethostbyname(host)
+                except OSError:
+                    sys_ip = ""
+                replacements[host] = ""
+                if not sys_ip or sys_ip.startswith(("198.18.", "198.19.")):
+                    replacements[host] = resolve_ipv4_direct_alidns(host, bind_ip=phys_ip, system_checked=True)
+            if replacements[host]:
+                out.append(f"{scheme}://{replacements[host]}:{port_s}")
+                continue
         out.append(u)
     return out
 

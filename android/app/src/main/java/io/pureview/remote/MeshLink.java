@@ -15,8 +15,10 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
 import okhttp3.OkHttpClient;
@@ -151,6 +153,38 @@ public final class MeshLink implements AutoCloseable {
             throws IOException, GeneralSecurityException, InterruptedException {
         if (target == null) throw new IllegalStateException("首次配对需要核对电脑身份。");
         return launch(mode, secret, false).localPort;
+    }
+
+    /**
+     * A single foreground fast reconnect. Launch the forwarder while Android
+     * builds the controls and creates the video surface. Never send a login
+     * until the surface owner accepts the result and verifies the pinned PC.
+     */
+    final class Opening {
+        private final CompletableFuture<Integer> port = new CompletableFuture<>();
+        private Opening(String grant) {
+            new Thread(() -> {
+                try {
+                    port.complete(openForwarder("account", grant));
+                } catch (Exception failure) {
+                    port.complete(0);
+                }
+            }, "PureView-Link").start();
+        }
+
+        MeshLink link() { return MeshLink.this; }
+
+        void whenReady(IntConsumer consumer) {
+            port.thenAccept(consumer::accept);
+        }
+    }
+
+    Opening prepareTrusted(AccountTrust trust, String grant) {
+        if (trust == null || !trust.resuming() || !deviceId.equals(trust.deviceId)
+                || !AuthProof.validAccount(target, grant)) {
+            throw new IllegalArgumentException("请重新验证同账号。");
+        }
+        return new Opening(grant);
     }
 
     synchronized boolean forwarding(Pairing pc, int port) {

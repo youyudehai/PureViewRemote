@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import subprocess
+import threading
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 
@@ -159,9 +160,43 @@ def list_monitors() -> list[MonitorInfo]:
     return raw
 
 
-@lru_cache(maxsize=1)
-def detect_gpu_info() -> dict:
-    """Detect NVIDIA GPU model and supported NVENC hardware codecs."""
+# The launcher requests a complete summary in a worker. If a viewer arrives
+# before that finishes, share the probe for its codec without waiting on the
+# other formats or nvidia-smi. A bare lru_cache can run the same miss twice.
+_NVENC_LOCKS = {name: threading.Lock() for name in ("h264", "hevc", "av1")}
+
+
+@lru_cache(maxsize=3)
+def _probe_nvenc(exe: str, codec: str) -> bool:
+    try:
+        result = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30",
+             "-frames:v", "1", "-c:v", codec + "_nvenc", "-f", "null", "-"],
+            capture_output=True,
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=4)
+def detect_gpu_info(codec: str | None = None) -> dict:
+    """Return full launcher info, or just a stream's codec and needed fallback."""
+    exe = get_ffmpeg_exe()
+
+    def supported(name: str) -> bool:
+        with _NVENC_LOCKS[name]:
+            return _probe_nvenc(exe, name)
+
+    if codec is not None:
+        nvenc = {codec: supported(codec)} if codec in _NVENC_LOCKS else {}
+        if codec != "h264" and not nvenc.get(codec):
+            nvenc["h264"] = supported("h264")
+        return {"nvenc": nvenc}
+
     gpu_name = "Generic / CPU"
     try:
         r = subprocess.run(
@@ -176,26 +211,8 @@ def detect_gpu_info() -> dict:
     except Exception:
         pass
 
-    exe = get_ffmpeg_exe()
-    nvenc = {"h264": False, "hevc": False, "av1": False}
-    for codec, enc in (("h264", "h264_nvenc"), ("hevc", "hevc_nvenc"), ("av1", "av1_nvenc")):
-        try:
-            r = subprocess.run(
-                [
-                    exe, "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30",
-                    "-frames:v", "1", "-c:v", enc, "-f", "null", "-",
-                ],
-                capture_output=True,
-                timeout=4,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            nvenc[codec] = r.returncode == 0
-        except Exception:
-            nvenc[codec] = False
-
     return {
         "gpu_name": gpu_name,
         "ffmpeg_path": exe,
-        "nvenc": nvenc,
+        "nvenc": {name: supported(name) for name in _NVENC_LOCKS},
     }

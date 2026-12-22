@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -80,8 +81,47 @@ def mesh_process_options(exe: Path) -> dict:
     return {"cwd": str(EASYTIER_DIR), "env": env}
 
 
+_flags_lock = threading.Lock()
+_cached_flags = None
+
+
+def _core_identity(core: Path) -> tuple:
+    info = core.stat()
+    return core, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _inspect_core_flags(core_exe: Path) -> set[str]:
-    """Detect supported CLI flags from `easytier-core --help` so version differences never fail."""
+    """Share one successful capability probe between the host and the viewer."""
+    global _cached_flags
+    if not is_frozen() or not core_exe.is_absolute():
+        return _probe_core_flags(core_exe)
+    # A launch and the first connection can overlap. Verify the selected
+    # binary is still the same before using or publishing a positive result.
+    with _flags_lock:
+        try:
+            identity = _core_identity(core_exe)
+            if _cached_flags and _cached_flags[0] == identity:
+                return set(_cached_flags[1])
+            _cached_flags = None
+            flags = _probe_core_flags(core_exe)
+            if flags and _core_identity(core_exe) == identity:
+                _cached_flags = identity, frozenset(flags)
+                return flags
+        except OSError:
+            _cached_flags = None
+    return set()
+
+
+def prepare_mesh_runtime() -> None:
+    """For a frozen client without a running host, prepare local tools off Tk."""
+    if is_frozen():
+        core, _ = find_easytier_binaries()
+        if core is not None:
+            _inspect_core_flags(core)
+
+
+def _probe_core_flags(core_exe: Path) -> set[str]:
+    """Detect supported CLI flags from `easytier-core --help`."""
     try:
         r = subprocess.run(
             [str(core_exe), "--help"],
@@ -93,6 +133,8 @@ def _inspect_core_flags(core_exe: Path) -> set[str]:
             timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if r.returncode:
+            return set()
         text = (r.stdout or "") + "\n" + (r.stderr or "")
         flags: set[str] = set()
         for candidate in (
