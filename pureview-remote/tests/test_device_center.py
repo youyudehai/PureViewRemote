@@ -379,6 +379,8 @@ class DeviceCenterTests(unittest.TestCase):
         g = self.gui
         g._fit_hardware(("Long hardware label" * 15, "1920×1080"))
         self.assertEqual(g.lbl_hw["text"], "1920×1080")
+        self.assertIs(g.btn_files.master, g.btn_host_toggle.master)
+        self.assertGreaterEqual(g.btn_files.winfo_width(), g.btn_files.winfo_reqwidth())
         g.tray.available = False
         with patch("device_center.webbrowser.open") as external, patch.object(g, "_quit") as quit_app:
             self.center.about()
