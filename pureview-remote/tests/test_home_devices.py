@@ -216,6 +216,7 @@ class HomeDeviceTests(unittest.TestCase):
         self.assertEqual(g.btn_connect._text, "断开连接")
         self.assertEqual(g.var_target_pin.get(), "")
         self.assertFalse(g.entry_target_pin.winfo_ismapped())
+        self.assertFalse(g.chk_remember.winfo_ismapped())
         self.assertTrue(g.lbl_client_status.winfo_ismapped())
         self.assertEqual(g.lbl_client_status["text"], "已连接")
         for mode in ("light", "dark"):
@@ -230,6 +231,7 @@ class HomeDeviceTests(unittest.TestCase):
         g._client_status_from_thread("stopped", "已断开", client)
         g.root.update()
         self.assertTrue(g.entry_target_pin.winfo_ismapped())
+        self.assertTrue(g.chk_remember.winfo_ismapped())
         self.assertEqual(g.entry_target_id["state"], "normal")
         self.assertEqual(g.var_method.get(), "password")
         self.assertTrue(g._paste_button._enabled)
@@ -300,6 +302,29 @@ class HomeDeviceTests(unittest.TestCase):
         g.var_target_id.set("")
         self.assertFalse(row.selected)
         g.config.recall_device.assert_not_called()
+
+    def test_method_selector_labels_the_credential_entry_without_crowding_remember(self):
+        g = self.gui
+        for width, method, target in ((1090, "password", FIRST), (880, "code", FIRST),
+                                      (880, "password", "192.0.2.1"), (764, "code", FIRST),
+                                      (1090, "password", FIRST)):
+            g.root.geometry(f"{width}x710")
+            g.var_target_id.set(target)
+            g._methods[method].invoke()
+            g.root.update()
+            entry = g.entry_target_pin.master
+            remember = g.chk_remember
+            self.assertTrue(remember.winfo_ismapped())
+            self.assertGreaterEqual(remember.winfo_width(), remember.winfo_reqwidth())
+            for button in g._methods.values():
+                self.assertGreaterEqual(button.winfo_rooty(), g.entry_target_id.winfo_rooty()
+                                        + g.entry_target_id.winfo_height())
+                self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), entry.winfo_rooty())
+                self.assertGreaterEqual(button.winfo_rootx(), entry.winfo_rootx())
+                right = button.winfo_rootx() + button.winfo_width()
+                self.assertLessEqual(right, entry.winfo_rootx() + entry.winfo_width())
+                self.assertTrue(right <= remember.winfo_rootx() or
+                                remember.winfo_rooty() >= entry.winfo_rooty() + entry.winfo_height())
 
     def test_sidebar_stays_left_and_controls_remain_mapped_when_resized(self):
         g = self.gui

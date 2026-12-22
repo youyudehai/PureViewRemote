@@ -763,6 +763,9 @@ class DeviceCenterTests(unittest.TestCase):
         with patch("account_host.connect", return_value=grant), patch.object(self.module, "EasyTierClientTunnel") as start:
             dc._connect(OTHER)
             cancel = dc.connecting[1]
+            g.root.update_idletasks()
+            self.assertTrue(g._methods["code"].winfo_ismapped())
+            self.assertFalse(g.chk_remember.winfo_ismapped())
             g._methods["code"].invoke()
             self.assertTrue(cancel.is_set())
             g.var_target_pin.set("123456")

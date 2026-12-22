@@ -856,25 +856,12 @@ class PureViewGUI:
         p = self._px
         pad = tk.Frame(parent, bg=CARD)
         pad.pack(fill="both", expand=True, padx=p(20), pady=(p(16), p(12)))
-        heading = tk.Frame(pad, bg=CARD)
-        heading.pack(fill="x")
-        title = tk.Frame(heading, bg=CARD)
-        title.pack(side="left")
+        title = tk.Frame(pad, bg=CARD)
+        title.pack(fill="x")
         icon(title, "link", size=21).pack(side="left", padx=(0, p(9)))
         self._client_title = self._caption(title, "手动连接", size=13, bold=True, fg=TEXT)
         self._client_title.pack(side="left")
-        methods = Surface(heading, fill=INPUT_BG, radius=9, edge=None)
-        methods.pack(side="right")
 
-        def fit_methods(event):
-            if event.width < p(390):
-                title.pack_configure(side="top")
-                methods.pack_configure(side="top", fill="x", pady=(p(8), 0))
-            else:
-                title.pack_configure(side="left")
-                methods.pack_configure(side="right", fill="none", pady=0)
-
-        heading.bind("<Configure>", fit_methods)
         target, launch = self._columns(pad)
         row = tk.Frame(target, bg=CARD, height=p(26))
         row.pack(fill="x", pady=(0, p(6)))
@@ -887,29 +874,28 @@ class PureViewGUI:
         self.entry_target_id = self._entry(target, self.var_target_id, symbol="screen")
         self.entry_target_id.bind("<KeyRelease>", self._on_target_input_change)
         self.var_target_id.trace_add("write", self._target_changed)
+
+        credentials = tk.Frame(target, bg=CARD)
+        credentials.pack(fill="x", pady=(p(11), 0))
+        credentials.columnconfigure(0, weight=1)
+        # Keep the selector visible when account progress replaces the entry.
+        self._method_bar = methods = Surface(credentials, fill=INPUT_BG, radius=9, edge=None)
+        methods.grid(row=0, column=0, sticky="w")
         methods.columnconfigure((0, 1), weight=1, uniform="method")
         self.var_method = tk.StringVar(value="code")
         self._methods = {}
         for i, (key, label) in enumerate((("password", "连接密码"), ("code", "授权码"))):
-            btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=14, bold=True)
+            btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=28, padx=10, bold=True)
             btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._methods[key] = btn
-        credentials = tk.Frame(target, bg=CARD)
-        credentials.pack(fill="x", pady=(p(11), 0))
-        credentials.columnconfigure(0, weight=1)
         self._manual_fields = tk.Frame(credentials, bg=CARD)
-        self._manual_fields.grid(row=0, column=0, sticky="ew")
-        manual_head = tk.Frame(self._manual_fields, bg=CARD, height=p(26))
-        manual_head.pack(fill="x", pady=(0, p(6)))
-        manual_head.pack_propagate(False)
-        self._credential_name = self._caption(manual_head, "授权码", size=10, bold=True, fg=TEXT)
-        self._credential_name.pack(side="left")
+        self._manual_fields.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(p(6), 0))
         self.var_target_pin = tk.StringVar()
         self.entry_target_pin = self._entry(self._manual_fields, self.var_target_pin, secret=True, symbol="lock")
         self.entry_target_pin.bind("<Return>", lambda _e: self._on_connect_click())
         self.var_remember = tk.BooleanVar(value=False)
         self.chk_remember = Switch(
-            manual_head,
+            credentials,
             variable=self.var_remember,
             bg=CARD,
             fg=MUTED,
@@ -921,7 +907,7 @@ class PureViewGUI:
             bd=0,
             cursor="hand2",
         )
-        self.chk_remember.pack(side="right")
+        credentials.bind("<Configure>", self._fit_remember)
         self._progress_field = tk.Frame(credentials, bg=CARD)
         self._caption(self._progress_field, "连接状态", size=10, bold=True, fg=TEXT).pack(anchor="w", pady=(p(3), 0))
         self._change_login_method()
@@ -971,6 +957,15 @@ class PureViewGUI:
 
         self.lbl_client_status.bind("<Configure>", fit_status)
 
+    def _fit_remember(self, event=None):
+        if not self._manual_fields.winfo_manager():
+            return
+        width = self.chk_remember.master.winfo_width()
+        if width < self._method_bar.winfo_reqwidth() + self.chk_remember.winfo_reqwidth() + self._px(8):
+            self.chk_remember.grid(row=2, column=0, columnspan=2, sticky="w", pady=(self._px(5), 0))
+        else:
+            self.chk_remember.grid(row=0, column=1, columnspan=1, sticky="e", pady=0)
+
     def _select_resolution(self, mode, *, notify=True):
         # A fresh click, even on the same option, is for the next launch.
         self._resolution_submitted = False
@@ -1013,11 +1008,13 @@ class PureViewGUI:
             if self.root.focus_get() is self.entry_target_pin:
                 self.root.focus_set()
             self._manual_fields.grid_remove()
-            self._progress_field.grid(row=0, column=0, sticky="ew")
+            self.chk_remember.grid_remove()
+            self._progress_field.grid(row=1, column=0, columnspan=2, sticky="ew")
             self.lbl_client_status.pack(in_=self._progress_field, fill="x", expand=True, pady=self._px(8))
         else:
             self._progress_field.grid_remove()
             self._manual_fields.grid()
+            self._fit_remember()
             self.lbl_client_status.pack(fill="x", pady=(self._px(7), 0))
         for mode, button in self._methods.items():
             selected = not account and mode == self.var_method.get()
@@ -1472,7 +1469,6 @@ class PureViewGUI:
         self._saved_selection = None
         self.var_target_pin.set("")
         self.var_remember.set(False)
-        self._credential_name.configure(text="连接密码" if self.var_method.get() == "password" else "授权码")
         for key, btn in self._methods.items():
             selected = key == self.var_method.get()
             btn.style(fill="#2a3e65" if selected else INPUT_BG, fg=ACCENT if selected else MUTED)
@@ -1496,6 +1492,7 @@ class PureViewGUI:
             self.chk_remember.configure(state="disabled", text="IP 连接无法保存")
         else:
             self.chk_remember.configure(state="normal", text="记住（仅私人电脑）")
+        self._fit_remember()
 
     def _try_parse_token_into_fields(self, raw: str) -> bool:
         parsed = parse_connect_token(raw)
