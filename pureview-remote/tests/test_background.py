@@ -1,7 +1,6 @@
 """Desktop lifecycle and local access changes without touching the network."""
 import asyncio
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,9 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from config import AppConfig
 from pairing import parse_connect_token
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import gui_app
 
 
@@ -85,7 +84,7 @@ class WindowTests(unittest.TestCase):
         gui.root.clipboard_append.assert_called_once_with(gui.config.connect_token())
         self.assertNotIn(gui.config.pin, gui._log_from_thread.call_args.args[0])
 
-    @unittest.skipUnless(os.name == "nt", "Windows Tk")
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
     def test_windows_main_window_closes_to_tray_and_restores_without_network(self):
         with (patch("device_center.DeviceCenter.start"), patch.object(gui_app.AppConfig, "load", return_value=self.gui.config),
               patch.object(gui_app, "_HostEngine"),

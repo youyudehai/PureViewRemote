@@ -2,13 +2,12 @@
 
 import gc
 import os
-import sys
 import unittest
 from unittest.mock import Mock, patch
 
 from cloud_sync import Snapshot
 from config import AppConfig
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
 LOCAL, FIRST, SECOND, THIRD = "12345678", "11112222", "33334444", "55556666"
 
@@ -17,9 +16,8 @@ LOCAL, FIRST, SECOND, THIRD = "12345678", "11112222", "33334444", "55556666"
 class HomeDeviceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.name != "nt":
-            cls.enterClassContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app
+        with desktop_imports():
+            import gui_app
         cls.module = gui_app
 
     def setUp(self):

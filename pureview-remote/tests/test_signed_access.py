@@ -2,8 +2,6 @@
 
 import asyncio
 import json
-import os
-import sys
 import unittest
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -13,8 +11,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from access_keys import password_key, password_pin, public_key_hex, sign_challenge
 from config import AppConfig
 from udp_proto import C_DISCONNECT, MAGIC, S_AUTH_FAIL, S_AUTH_OK, S_AUTH_PENDING
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
     import udp_server
 

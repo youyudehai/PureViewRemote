@@ -3,7 +3,6 @@ import base64
 import gc
 import os
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -17,7 +16,7 @@ from config import AppConfig
 from device_center import DeviceCenter
 from mobile_pairing import MobileRecord, pairing_links
 from onedrive_graph import GraphStore
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 from tests.test_onedrive_graph import ACCOUNT, TOKEN, page, record, response, root
 
 
@@ -170,9 +169,8 @@ class MobileGraphTests(unittest.TestCase):
 class AccountEntryTests(unittest.TestCase):
     def setUp(self):
         gc.collect()
-        if os.name != "nt":
-            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app
+        with desktop_imports():
+            import gui_app
         g = gui_app.PureViewGUI.__new__(gui_app.PureViewGUI)
         g.root = gui_app.tk.Tk()
         self.addCleanup(destroy_tk_root, g.root)

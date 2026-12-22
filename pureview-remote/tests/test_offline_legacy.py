@@ -1,10 +1,8 @@
 """Run the portable checks in the original Windows suite without starting services."""
-import os
-import sys
 import unittest
-from unittest.mock import Mock, patch
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     from tests import windows_integration
 
 

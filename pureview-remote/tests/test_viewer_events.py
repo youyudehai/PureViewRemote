@@ -496,7 +496,7 @@ class RelayAndSettingsTests(unittest.TestCase):
                     v._run_settings_tk()
                     self.assertFalse(v._settings_open)
 
-    @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
     def test_apply_and_reopen_tk_dialog(self):
         tk = viewer.tk
         original_mainloop = tk.Tk.mainloop
@@ -519,6 +519,9 @@ class RelayAndSettingsTests(unittest.TestCase):
                     hdr.invoke()
                 next(w for w in controls if isinstance(w, tk.Button) and w["text"] == "应用设置").invoke()
 
+            # Tk's global mainloop can outlive this panel if an earlier GUI
+            # test failed during setup and left another root on this thread.
+            win.bind("<Destroy>", lambda e: win.quit() if e.widget is win else None, add="+")
             win.after(100, submit)
             watchdog = win.after(3000, win.destroy)
             result = original_mainloop(win)

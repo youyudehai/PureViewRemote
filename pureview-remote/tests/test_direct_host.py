@@ -1,9 +1,7 @@
 """Direct viewer feedback through the real host path and a simulated NVENC pipe."""
 import asyncio
 import json
-import os
 import struct
-import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,8 +12,9 @@ from mp4_parser import StreamInitInfo
 from tests.test_native_encode import process
 from udp_proto import C_PING, MAGIC, S_PONG
 from udp_server import UdpClient
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
 
 

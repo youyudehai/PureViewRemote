@@ -3,15 +3,15 @@
 import os
 from pathlib import Path
 import socket
-import sys
 import unittest
 from unittest.mock import Mock, patch
 
 import client_tunnel as tunnel
 from config import AppConfig
 from route_channel import RouteChannel, open_reader
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import gui_app
 
 

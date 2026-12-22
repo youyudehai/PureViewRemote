@@ -2,8 +2,6 @@
 
 import asyncio
 import json
-import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from config import AppConfig
 from udp_proto import S_AUTH_FAIL, S_AUTH_OK, S_AUTH_PENDING
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
     import start
 

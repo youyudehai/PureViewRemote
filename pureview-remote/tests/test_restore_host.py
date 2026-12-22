@@ -2,8 +2,6 @@
 import asyncio
 from dataclasses import replace
 import json
-import os
-import sys
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -12,8 +10,9 @@ from config import AppConfig, VideoConfig
 from mp4_parser import StreamInitInfo
 from udp_proto import S_AUTH_OK, S_VIDEO_CONFIG
 from udp_server import UdpClient
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
 
 

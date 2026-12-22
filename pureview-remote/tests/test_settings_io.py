@@ -1,17 +1,15 @@
 """Regression tests for desktop settings I/O and safe replacement of config.json."""
 import asyncio
-import os
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from config import AppConfig
+from tests import desktop_imports
 
-# Tk callbacks are replaced with simple mocks and no Windows input is needed.
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import gui_app
 
 

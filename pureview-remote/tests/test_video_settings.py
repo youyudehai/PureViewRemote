@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import struct
 import sys
 import tempfile
@@ -20,9 +19,9 @@ from mp4_parser import MediaSample, StreamInitInfo
 from network_info import NetworkInfo
 from udp_proto import C_CTRL, MAGIC, S_AUTH_OK, S_CTRL_ACK, S_VIDEO_CONFIG
 from udp_server import UdpClient
+from tests import desktop_imports
 
-# The input driver binds Windows DLLs at import time. No session needs real input.
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import encoder
     import server
 

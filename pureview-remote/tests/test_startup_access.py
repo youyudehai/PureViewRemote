@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import easytier_mgr as mesh
 import startup_access as access
 from config import AppConfig
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
 
 class StartupAccessTests(unittest.TestCase):
@@ -84,7 +84,7 @@ class StartupAccessTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Windows Tk or Xvfb")
     def test_node_settings_offer_permission_check_without_restarting_or_changing_host(self):
-        with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+        with desktop_imports():
             import gui_app as gui
         app = gui.PureViewGUI.__new__(gui.PureViewGUI)
         app.root = gui.tk.Tk()

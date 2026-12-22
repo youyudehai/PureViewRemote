@@ -2,16 +2,15 @@
 import asyncio
 import hmac
 import json
-import os
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from config import AppConfig
 from mobile_video import MobileVideo
 from mp4_parser import StreamInitInfo, MediaSample
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
     import encoder
 

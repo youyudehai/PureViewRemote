@@ -3,7 +3,6 @@ import gc
 import os
 from pathlib import Path
 import queue
-import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -12,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from cloud_sync import LocalProfile, Snapshot, SyncService
 from config import AppConfig
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 from version_info import MICROSOFT_CLIENT_ID
 
 FIRST, OTHER = "12345678", "87654321"
@@ -22,9 +21,8 @@ FIRST, OTHER = "12345678", "87654321"
 class DeviceCenterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.name != "nt":
-            cls.enterClassContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app
+        with desktop_imports():
+            import gui_app
         cls.module = gui_app
 
     def setUp(self):

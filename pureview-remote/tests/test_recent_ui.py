@@ -1,7 +1,6 @@
 """Exercise the launcher's real Tk controls with no host, viewer, or network."""
 
 import os
-import sys
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -10,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import device_history
 from config import AppConfig
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
 DEVICE = "12345678"
 OTHER = "87654321"
@@ -22,11 +21,8 @@ CODE = "TestCode-42"
 class RecentDeviceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Keep the same Tk and Pillow plugin registry for the full lifetime
-        # of the GUI, including the lazy ICO decoder import during _build_ui.
-        if os.name != "nt":
-            cls.enterClassContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app
+        with desktop_imports():
+            import gui_app
         cls.module = gui_app
 
     def setUp(self):

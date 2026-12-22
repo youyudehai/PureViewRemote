@@ -2,7 +2,6 @@
 
 import base64
 import os
-import sys
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -10,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from config import AppConfig, DEFAULT_EASYTIER_PEERS
 from mobile_pairing import pairing_links, pairing_security_code, qr_image
 from network_info import generate_qr_matrix
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
 
 def fixture():
@@ -113,9 +112,8 @@ class MobilePairingTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
 class MobileDialogTests(unittest.TestCase):
     def setUp(self):
-        if os.name != "nt":
-            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app
+        with desktop_imports():
+            import gui_app
         self.module = gui_app
         g = self.gui = gui_app.PureViewGUI.__new__(gui_app.PureViewGUI)
         g.root = gui_app.tk.Tk()

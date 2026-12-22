@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,9 +13,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from access_keys import (load_controller_key, password_key, password_pin, public_key_hex,
                          sign_challenge, valid_public_key, verify_signature)
 from config import AppConfig
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import gui_app
 
 
@@ -25,7 +24,7 @@ DEVICE = "12345678"
 
 
 class KeyTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "nt", "Windows Tk")
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "Tk display required")
     def test_local_password_and_long_term_approval_buttons(self):
         cfg = AppConfig()
         cfg.ensure_secrets()

@@ -3,7 +3,6 @@
 import base64
 import json
 import os
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -15,8 +14,9 @@ import device_history
 from config import AppConfig
 from easytier_mgr import EasyTierStatus
 from network_info import NetworkInfo
+from tests import desktop_imports
 
-with patch.dict(sys.modules, {"input_win": Mock()} if os.name != "nt" else {}):
+with desktop_imports():
     import server
 
 

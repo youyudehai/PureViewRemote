@@ -1,6 +1,5 @@
 """Synthetic EasyTier snapshots. No public nodes, credentials or desktop capture."""
 import os
-import sys
 import threading
 import time
 import unittest
@@ -11,7 +10,7 @@ from config import AppConfig, DEFAULT_EASYTIER_PEERS, SHANGHAI_RELAY
 from easytier_mgr import EasyTierManager
 import node_diagnostics as diagnostics
 from node_metrics import NodeMetric, connector, measurements, relay_caption
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 from tests.test_relay_choice import TARGET, connection, snapshot
 
 UDP, TCP = DEFAULT_EASYTIER_PEERS
@@ -124,9 +123,8 @@ class MetricsTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
 class DiagnosticsWindowTests(unittest.TestCase):
     def test_compact_node_editor_distinguishes_unsaved_probe_and_restores_defaults(self):
-        if os.name != "nt":
-            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app as gui
+        with desktop_imports():
+            import gui_app as gui
         app = gui.PureViewGUI.__new__(gui.PureViewGUI)
         app.root = gui.tk.Tk()
         self.addCleanup(destroy_tk_root, app.root)
@@ -163,9 +161,8 @@ class DiagnosticsWindowTests(unittest.TestCase):
         app.root.report_callback_exception.assert_not_called()
 
     def test_unsaved_nodes_retest_theme_and_cancel_without_reconfiguring(self):
-        if os.name != "nt":
-            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app as gui
+        with desktop_imports():
+            import gui_app as gui
         app = gui.PureViewGUI.__new__(gui.PureViewGUI)
         app.root = gui.tk.Tk()
         self.addCleanup(destroy_tk_root, app.root)

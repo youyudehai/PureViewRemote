@@ -4,13 +4,12 @@ import asyncio
 from concurrent.futures import Future
 import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import appearance
-from tests import destroy_tk_root
+from tests import desktop_imports, destroy_tk_root
 
 
 class AppearanceTests(unittest.TestCase):
@@ -32,9 +31,8 @@ class AppearanceTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
     def test_switch_both_ways_keeps_form_session_and_open_node_dialog(self):
-        if os.name != "nt":
-            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
-        import gui_app as m
+        with desktop_imports():
+            import gui_app as m
         from config import AppConfig
         import tkinter as tk
 
