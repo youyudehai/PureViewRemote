@@ -117,14 +117,16 @@ class Transfers(unittest.IsolatedAsyncioTestCase):
         self.port = self.net.sockets[0].getsockname()[1]
         self.url = f"wss://127.0.0.1:{self.port}/ws"
 
-    async def desktop(self):
+    async def desktop(self, modern=False):
         req = dict(self.fx.password_request, files_v=1)
+        if modern:
+            req["files_resume"] = True
         challenge = await self.fx.challenge(req)
         self.assertEqual(challenge["files_pin"], self.pin)
         answer = access.signed(req, challenge, self.fx.password)
         self.assertEqual(await self.fx.udp_auth(answer), S_AUTH_OK)
         self.assertNotIn("files_token", self.fx.last_payload)
-        self.assertEqual(self.fx.last_payload["files_v"], 1)
+        self.assertEqual(self.fx.last_payload["files_v"], 2 if modern else 1)
         nonce = challenge["nonce"]
         proof = self.fx.password.sign(file_channel.proof_bytes(nonce, self.pin)).hex()
         self.assertNotEqual(answer["signature"], proof)
@@ -230,3 +232,158 @@ class Transfers(unittest.IsolatedAsyncioTestCase):
         self.net.close()
         await self.net.wait_closed()
         self.assertEqual(list(disk.folder(disk.INBOX).iterdir()), [])
+
+    async def test_v2_partial_get_and_put_resume_after_non_window_boundary(self):
+        cfg = dict(await self.desktop(True), v=2, device=self.fx.cfg.device_id)
+        from file_client import _sender
+        source = self.base / "断点.bin"
+        content = os.urandom(14 * disk.CHUNK + 13)
+        source.write_bytes(content)
+        length = len(content)
+        n = 3 * disk.CHUNK
+        for direction, scope in (("put", "put|" + _sender()), ("get", f"get|{self.pin}|{cfg['device']}")):
+            with disk.receive(source.name, length, scope=scope) as f:
+                for start in range(0, n, disk.CHUNK):
+                    f.write(content[start:start + disk.CHUNK])
+            sent = []
+            item = source if direction == "put" else (source.name, length)
+            result = await asyncio.to_thread(Operation(cfg, lambda p, _: sent.append(p)).run, direction, item)
+            self.assertEqual(sent[0], n)
+            received = disk.folder(disk.INBOX) / result
+            self.assertEqual(received.read_bytes(), content)
+            self.assertFalse(list(disk.folder(disk.PARTIAL).glob("*.part")))
+            if direction == "put":
+                received.rename(disk.folder(disk.OUTBOX) / source.name)
+
+    async def test_v2_prefix_mismatch_both_directions_restores_whole_file(self):
+        cfg = dict(await self.desktop(True), v=2, device=self.fx.cfg.device_id)
+        from file_client import _sender
+        content = os.urandom(disk.CHUNK + 13)
+        original = self.base / "new"
+        original.write_bytes(content)
+        for op, scope in (("put", "put|" + _sender()), ("get", f"get|{self.pin}|{cfg['device']}")):
+            with disk.receive(original.name, len(content), scope=scope) as f:
+                f.write(b"0" * disk.CHUNK)
+            sent = []
+            item = original if op == "put" else (original.name, len(content))
+            result = await asyncio.to_thread(Operation(cfg, lambda p, _: sent.append(p)).run, op, item)
+            self.assertEqual(sent[0], 0)
+            received = disk.folder(disk.INBOX) / result
+            self.assertEqual(received.read_bytes(), content)
+            if op == "put":
+                received.rename(disk.folder(disk.OUTBOX) / original.name)
+
+    async def test_v2_mobile_bad_offset_sender_and_completion(self):
+        _, token = await self.mobile()
+        cfg = dict(token=token, v=2, name="item", size=2)
+        (disk.folder(disk.OUTBOX) / "item").write_bytes(b"hi")
+        for bad in [dict(op="get", offset=1, prefix="b" * 64), dict(op="put", sender="../dir")]:
+            ws = await self.wire(**cfg, **bad)
+            self.assertEqual(json.loads(await ws.recv())["type"], "error")
+        for _ in range(2):
+            ws = await self.wire(**cfg, op="put", sender="a" * 32)
+            self.assertEqual(json.loads(await ws.recv())["offset"], 0)
+            await ws.send(json.dumps(dict(type="start", offset=0)))
+            await ws.send(b"hi")
+            await ws.send(json.dumps(dict(type="finish", sha256="e" * 64)))
+            self.assertEqual(json.loads(await ws.recv())["type"], "error")
+        self.assertFalse(list(disk.folder(disk.PARTIAL).glob("*.part")))
+
+    async def test_file_only_password_has_no_media_access_and_expires(self):
+        from file_client import file_session
+        cfg = dict(host="127.0.0.1", port=self.port, device=self.fx.cfg.device_id, lan=True, files_only=True)
+        confirm = Mock(return_value=True)
+
+        def session():
+            with file_session(cfg, dict(secret="test-only-password", password=True), confirm, Mock()) as (_, state):
+                self.assertTrue(self.host._has_any_client())
+                self.assertFalse(self.host._has_media_client())
+                self.assertFalse(self.host._sessions_by_id)
+                self.assertEqual(Operation(state, Mock()).run("list"), ([], False))
+                return state
+        state = await asyncio.to_thread(session)
+        confirm.assert_called_once_with(self.pin)
+        self.host._ensure_pipelines_started.assert_not_awaited()
+        self.host.approval_callback.assert_not_awaited()
+        with self.assertRaises(disk.FileIssue):
+            await self.run_job(state)
+
+    async def test_file_only_pin_requires_files_prompt_and_uses_separate_signatures(self):
+        from file_client import file_session
+        cfg = dict(host="127.0.0.1", port=self.port, device=self.fx.cfg.device_id, lan=False, files_only=True)
+        def session():
+            with file_session(cfg, dict(secret=self.fx.cfg.pin, password=False), Mock(), Mock()) as (_, state):
+                return Operation(state, Mock()).run("list")
+        with patch("access_keys.load_controller_key", return_value=self.fx.key):
+            with self.assertRaises(disk.FileIssue):
+                await asyncio.to_thread(session)
+            self.assertEqual(self.host.approval_callback.call_args.kwargs, dict(files_only=True))
+            self.host.approval_callback.return_value = True
+            self.assertEqual(await asyncio.to_thread(session), ([], False))
+        ws = await self.enterAsyncContext(connect(self.url + "/file-session", ssl=self.client_tls, proxy=None))
+        req = dict(self.fx.password_request, type="auth")
+        await ws.send(json.dumps(req))
+        challenge = json.loads(await ws.recv())
+        await ws.send(json.dumps(access.signed(req, challenge, self.fx.password)))
+        self.assertEqual(json.loads(await ws.recv())["type"], "auth_fail")
+        self.host._ensure_pipelines_started.assert_not_awaited()
+
+
+class ResumeAndRate(unittest.TestCase):
+    def test_partial_lock_invalid_restart_and_discard(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(disk, "_ROOT", base / "root"))
+        with disk.receive("x", disk.CHUNK + 1, scope="a") as f:
+            with self.assertRaises(disk.FileIssue):
+                disk.Incoming("x", disk.CHUNK + 1, "a")
+            f.write(b"a" * disk.CHUNK)
+            with self.assertRaises(disk.FileIssue):
+                f.start(True)
+        with disk.receive("x", disk.CHUNK + 1, scope="a", restart=True) as f:
+            self.assertEqual(f.count, 0)
+        self.assertFalse(list(disk.folder(disk.PARTIAL).iterdir()))
+
+    def test_only_retry_open_before_auth_or_operation(self):
+        from file_client import _connect
+        cfg = dict(host="127.0.0.1", port=8443)
+        sock = object()
+        with patch("file_client.connect", side_effect=[TimeoutError(), sock]) as opening:
+            self.assertIs(_connect(cfg, "files"), sock)
+            self.assertEqual(opening.call_count, 2)
+        with patch("file_client.connect", side_effect=TimeoutError()) as opening:
+            with self.assertRaises(disk.FileIssue):
+                _connect(cfg, "files")
+            self.assertEqual(opening.call_count, 2)
+        with patch("file_client.connect", side_effect=OSError()) as opening:
+            with self.assertRaises(OSError):
+                _connect(cfg, "files")
+            self.assertEqual(opening.call_count, 1)
+
+    def test_pressure_reduces_rate_and_steady_progress_recovers(self):
+        from file_rate import Rate, MIB, ViewerHealth
+        viewer = ViewerHealth()
+        viewer.update(dict(rtt_ms=24, base_rtt_ms=20, stall_ms=1200, server_fps=1))
+        self.assertEqual(viewer.read(), "good")
+        viewer.update(dict(rtt_ms=90, base_rtt_ms=20))
+        self.assertEqual(viewer.read(), "bad")
+        clock = 0
+        rate = Rate()
+        def window(quality, latency=.02):
+            nonlocal clock
+            for _ in range(disk.WINDOW):
+                clock += rate.wait(clock, disk.CHUNK)
+            clock += latency
+            rate.ack(clock, latency, quality)
+            return rate.rate
+        for _ in range(6):
+            window("good")
+        high = rate.rate
+        self.assertGreater(high, 3 * MIB)
+        self.assertLess(window("good", .14), high)
+        for _ in range(6):
+            window("bad")
+        self.assertLess(rate.rate, MIB)
+        slow = rate.rate
+        for _ in range(5):
+            window("good")
+        self.assertGreater(rate.rate, slow)

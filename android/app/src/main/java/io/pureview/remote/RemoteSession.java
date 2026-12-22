@@ -54,6 +54,8 @@ public final class RemoteSession implements AutoCloseable {
     private OkHttpClient meshClient;
     private WebSocket.Factory filesFactory;
     private String filesToken;
+    private boolean filesV2;
+    final FilePacing.Media fileMedia = new FilePacing.Media();
     private FileTransfer transfer;
     private boolean peerVerified;
     private int openingFailures;
@@ -241,6 +243,9 @@ public final class RemoteSession implements AutoCloseable {
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(12, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
+                // Hosts normally disable deflate. Also avoid OkHttp's concurrent
+                // deflater shutdown during an interrupted upload to an older peer.
+                .minWebSocketMessageToCompress(Long.MAX_VALUE)
                 .pingInterval(10, TimeUnit.SECONDS)
                 .build();
     }
@@ -363,6 +368,7 @@ public final class RemoteSession implements AutoCloseable {
                 enrolled = auth.trustResult(msg);
                 Object token = msg.opt("files_token");
                 if (token instanceof String value && value.matches("[0-9a-f]{64}")) filesToken = value;
+                filesV2 = Integer.valueOf(2).equals(msg.opt("files_v"));
                 auth.close();
                 auth = null;
                 phase = Phase.ACTIVE;
@@ -410,10 +416,16 @@ public final class RemoteSession implements AutoCloseable {
                 && (forwarder == null || forwarder.forwarding(target, loopbackPort));
     }
 
-    synchronized FileTransfer newTransfer() throws IOException {
+    String fileScope() { return target.pin + "\0" + target.deviceId; }
+
+    synchronized boolean filesResumable() { return filesEnabled() && filesV2; }
+
+    FileTransfer newTransfer() throws IOException { return newTransfer(null); }
+
+    synchronized FileTransfer newTransfer(String sender) throws IOException {
         if (!filesEnabled() || (transfer != null && !transfer.closed())) throw new IOException();
         Request request = new Request.Builder().url("wss://" + target.host + ":" + target.port + "/ws/files").build();
-        transfer = new FileTransfer(filesFactory, request, filesToken);
+        transfer = new FileTransfer(filesFactory, request, filesToken, filesV2, fileMedia, sender);
         return transfer;
     }
 
@@ -575,6 +587,7 @@ public final class RemoteSession implements AutoCloseable {
             boolean active = phase == Phase.ACTIVE;
             phase = Phase.CLOSED;
             filesToken = null;
+            filesV2 = false;
             filesFactory = null;
             if (transfer != null) transfer.close();
             transfer = null;

@@ -204,6 +204,7 @@ class EasyTierClientTunnel:
         dual_stack: bool = True,
         resolution_mode: str = "remote",
         *,
+        files_only: bool = False,
         resolution_override: bool = False,
         account_seed: str | None = None,
         account_mesh: str | None = None,
@@ -212,6 +213,9 @@ class EasyTierClientTunnel:
         on_account_trusted: Callable[[], None] | None = None,
         account_started: float | None = None,
     ) -> None:
+        self.files_only = files_only
+        if files_only and (account_seed is not None or account_mesh is not None or not auth_code):
+            raise ValueError("请使用连接密码或授权码进行文件传输")
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
         self._account_mode = account_seed is not None or account_mesh is not None
@@ -372,6 +376,16 @@ class EasyTierClientTunnel:
             return False
 
     def _start_viewer(self) -> None:
+        if self.files_only:
+            from settings_bridge import _launch, send
+            parent, child = Pipe()
+            self._session_pipe = parent
+            with child:
+                self._viewer_proc = _launch(child.fileno(), "--viewer-files")
+            send(parent, dict(host=self.connect_host, port=self.local_tcp_port, lan=self.is_direct_lan,
+                              device="" if _parse_direct_address(self.raw_target) else self.device_id,
+                              files_only=True, login=dict(secret=self.auth_code, password=self.password_mode)))
+            return
         if self._account_mode and (not self._account_seed or self.is_direct_lan or self.connect_host != "127.0.0.1"):
             raise ValueError("同账号连接需要通过内置组网。")
         base_label = format_device_id(self.device_id) if self.device_id else self.connect_host
@@ -488,9 +502,10 @@ class EasyTierClientTunnel:
                 # line, device identity or contents of the session pipe.
                 code = f"0x{exit_code & 0xFFFFFFFF:08X}"
                 log.warning("Remote viewer exited unexpectedly (%s)", code)
-                self._emit("error", f"远控窗口异常退出，连接已断开。请反馈错误码 {code}。")
+                window = "文件传输" if self.files_only else "远控"
+                self._emit("error", f"{window}窗口异常退出，连接已断开。请反馈错误码 {code}。")
             else:
-                self._emit("stopped", "远控窗口已关闭，连接已断开。")
+                self._emit("stopped", "文件传输已断开。" if self.files_only else "远控窗口已关闭，连接已断开。")
             self.cancel()
             return False
         return not self._stop_evt.is_set()
@@ -503,7 +518,7 @@ class EasyTierClientTunnel:
 
     def open_browser_window(self) -> bool:
         """Optional fallback: open the web client in default browser."""
-        if self.password_mode or self._account_mode or not self.local_tcp_port:
+        if self.files_only or self.password_mode or self._account_mode or not self.local_tcp_port:
             return False
         scheme = "https" if self.use_tls else "http"
         host_fmt = f"[{self.connect_host}]" if ":" in self.connect_host else self.connect_host
@@ -800,6 +815,14 @@ class EasyTierClientTunnel:
         return "direct" if direct else "relay"
 
     def _mesh_ready(self, auto_open: bool, deadline: float) -> None:
+        if self.files_only:
+            if self._relays:
+                self._relays.close()
+                self._relays = None
+            self.connected, self.link_summary = True, "文件传输"
+            self._emit("connected", "文件通道就绪，正在验证…")
+            self._hold_direct(auto_open)
+            return
         # UDP HELLO succeeded. Take one bounded snapshot for the initial video
         # profile, then let the viewer start while EasyTier keeps trying P2P.
         if self._stop_evt.is_set():

@@ -6,6 +6,7 @@ import static io.pureview.remote.MobileQuality.Mode;
 
 import android.app.AlertDialog;
 import android.graphics.SurfaceTexture;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
@@ -89,7 +90,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         String id = pc == null ? firstContact.id : pc.deviceId;
         deck = new RemoteDeck(ui, () -> {
             if (authenticated) releaseInput();
-        }, () -> ui.disconnect(this, "已断开连接。"));
+        }, () -> ui.disconnect(this, "已断开连接。"), this::openFiles);
         deck.installPad(new QuickPad.Actions() {
             public void hide() { hidePad(); }
             public void keyboard() { releaseInput(); typeText(); }
@@ -129,7 +130,6 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         hdr = deck.tool(video, "HDR", R.drawable.remote_hdr, this::hdrSettings);
         zoom = deck.tool(video, "缩放", R.drawable.remote_zoom, () -> zoom(!zoomMode));
         deck.tool(video, "复位", R.drawable.remote_reset, this::resetZoom);
-        deck.tool(video, "文件", R.drawable.remote_files, this::openFiles);
 
         deck.label("键盘与鼠标");
         LinearLayout shortcuts = deck.row();
@@ -147,6 +147,20 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     void open(FrameLayout root, String method, String secret, MeshLink.Opening opening) {
+        TextView dropCue = ui.label("松开发送到电脑", 16, WHITE, true);
+        dropCue.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(12));
+        dropCue.setBackground(ui.shape(RemoteDeck.COBALT, 16));
+        dropCue.setVisibility(View.GONE);
+        stage.setOnDragListener((v, event) -> {
+            int action = event.getAction();
+            if (action == DragEvent.ACTION_DRAG_ENDED || action == DragEvent.ACTION_DRAG_EXITED
+                    || action == DragEvent.ACTION_DROP) dropCue.setVisibility(View.GONE);
+            if (!authenticated || socket == null || !socket.filesEnabled()) return false;
+            if (action == DragEvent.ACTION_DROP && files == null) files = new FilePanel(ui, this, socket);
+            boolean accepted = files == null ? event.getClipDescription() != null : files.drag(event);
+            if (accepted && action == DragEvent.ACTION_DRAG_ENTERED) dropCue.setVisibility(View.VISIBLE);
+            return accepted;
+        });
         stage.setKeepScreenOn(defaults.awake);
         stage.setMotionEventSplittingEnabled(false);
         stage.setBackgroundColor(0xff03050a);
@@ -170,6 +184,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         input.setCursorSize(SessionPreferences.cursorSize(ui));
         stage.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         stage.addView(deck, FILL, FILL);
+        stage.addView(dropCue, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         root.addView(new LandscapeFrame(stage, deck), FILL, FILL);
         if (opening != null) stage.postDelayed(openingDeadline, 12_000);
         message(pc == null ? "正在查找设备 " + firstContact.id + "…"
@@ -555,6 +570,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         String loss = socket.isUdpVideo() && count + gaps > 0
                 ? String.format(Locale.ROOT, "%.1f%%", gaps * 100.0 / (count + gaps)) : "—";
         int delay = updates == 0 ? -1 : current.receiveToDecodeMs();
+        socket.fileMedia.sample(System.nanoTime() / 1_000_000L, rtt, count, gaps, updates, delay);
         String decoding = delay < 0 ? "—" : delay + " ms";
         metrics = fps + " FPS · RTT " + latency + "\n丢帧 " + loss + " · 收帧到解码 " + decoding;
         if (defaults.stats) {
@@ -797,6 +813,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         begin = null;
         releaseInput();
         enableInput(false);
+        stage.setOnDragListener(null);
         screen.setOnTouchListener(null);
         screen.setSurfaceTextureListener(null);
         if (files != null) files.close();

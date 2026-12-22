@@ -93,6 +93,69 @@ class RecentDeviceTests(unittest.TestCase):
         self.tunnel.call_args.kwargs["on_status"](state, "offline test")
         self.gui.root.update()
 
+    def test_file_only_uses_recalled_password_without_consuming_desktop_resolution(self):
+        g = self.gui
+        g._on_recent_select(self.seed())
+        g._resolution_buttons["controller"].invoke()
+        g.btn_transfer.invoke()
+        params = self.tunnel.call_args.kwargs
+        self.assertTrue(params["files_only"])
+        self.assertEqual((params["device_id"], params["password_mode"], params["auth_code"]),
+                         (DEVICE, True, PASSWORD))
+        self.assertFalse(params["resolution_override"])
+        self.assertNotIn("account_seed", params)
+        self.assertEqual(g.entry_target_pin.get(), "")
+        self.assertEqual(g._client_title["text"], "文件传输")
+        self.assertEqual(g.btn_transfer._text, "取消连接")
+        client = g.client_tunnel
+        client.start.assert_called_once_with(auto_open_window=True)
+        g.btn_connect.invoke()
+        g._resolution_buttons["remote"].invoke()
+        client.cancel.assert_not_called()
+        self.status("connected")
+        g.host.update_history.assert_not_called()
+        self.status("authenticated")
+        self.assertEqual(g.btn_transfer._text, "断开连接")
+        g.host.update_history.assert_called_once_with(DEVICE, "password", PASSWORD, remove=False)
+        g.btn_transfer.invoke()
+        client.cancel.assert_called_once()
+        self.assertIsNone(g.client_tunnel)
+        self.assertEqual(g.btn_transfer._text, "文件传输")
+        self.row_action()
+        desktop = self.tunnel.call_args.kwargs
+        self.assertFalse(desktop.get("files_only", False))
+        self.assertTrue(desktop["resolution_override"])
+        self.assertEqual(desktop["resolution_mode"], "controller")
+        params["on_status"]("stopped", "旧文件窗口已关闭")
+        g.root.update()
+        g.btn_transfer.invoke()
+        self.assertIsNotNone(g.client_tunnel)
+        g.client_tunnel.cancel.assert_not_called()
+        self.assertEqual(self.tunnel.call_count, 2)
+
+    def test_file_only_validates_target_and_never_falls_back_to_remote_desktop(self):
+        g = self.gui
+        g.var_target_id.set(g.config.device_id)
+        g.var_target_pin.set(CODE)
+        g.btn_transfer.invoke()
+        g._on_recent_select(self.seed())
+        g.var_target_id.set(OTHER)
+        g.btn_transfer.invoke()
+        self.tunnel.assert_not_called()
+        g.var_target_id.set(f"PV-{OTHER}-654321")
+        g.btn_transfer.invoke()
+        params = self.tunnel.call_args.kwargs
+        self.assertTrue(params["files_only"])
+        self.assertEqual((params["device_id"], params["password_mode"], params["auth_code"]),
+                         (OTHER, False, "654321"))
+        self.status("error")
+        self.tunnel.assert_called_once()
+        g.host.update_history.assert_not_called()
+        self.assertEqual(g.btn_connect._text, "连接电脑")
+        self.assertEqual(g.btn_transfer._text, "文件传输")
+        self.assertEqual(g.entry_target_id["state"], "normal")
+        self.assertIsNone(g.client_tunnel)
+
     def test_stream_size_selection_applies_to_next_connection_and_saved_device(self):
         g = self.gui
         self.seed()

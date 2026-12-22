@@ -2,7 +2,9 @@ package io.pureview.remote;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
@@ -13,6 +15,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
+import android.view.DragAndDropPermissions;
+import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
@@ -21,13 +25,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
-import java.nio.channels.Channels;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -53,7 +55,8 @@ final class FilePanel implements AutoCloseable {
     private long expires;
     private final Runnable expired = this::pickerExpired;
     private Job job;
-    private Pending pending;
+    private FilePartial pending;
+    private boolean listed;
 
     FilePanel(MainActivity ui, ControlScreen owner, RemoteSession session) {
         this.ui = ui;
@@ -84,12 +87,50 @@ final class FilePanel implements AutoCloseable {
         ui.add(panel, rows, 0);
         scroll = new ScrollView(ui);
         scroll.addView(panel, FILL, WRAP);
+        scroll.setOnDragListener((v, event) -> drag(event));
         dialog = new AlertDialog.Builder(ui).setTitle("文件传输").setView(scroll)
-                .setNegativeButton("收起", null).create();
-        refresh();
+                .setNeutralButton("清理接收缓存", null).setNegativeButton("收起", null).create();
+        io.execute(() -> {
+            try { FilePartial.clean(ui.getCacheDir(), false); } catch (IOException ignored) {}
+        });
     }
 
-    void show() { ui.present(dialog); }
+    void show() {
+        if (!dialog.isShowing()) {
+            ui.present(dialog);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> clearCache());
+            toggleCleaning();
+        }
+        if (!listed && job == null && pending == null) refresh();
+    }
+
+    private void clearCache() {
+        if (job != null || picker != 0 || pending != null) return;
+        start("正在清理接收缓存…", task -> {
+            task.failure = "清理失败，请稍后重试。";
+            FilePartial.clean(ui.getCacheDir(), true);
+            task.done(() -> success("已清理手机上未完成的接收缓存。"));
+        });
+    }
+
+    boolean drag(DragEvent event) {
+        if (job != null || picker != 0 || pending != null || !session.filesEnabled()) return false;
+        if (event.getAction() != DragEvent.ACTION_DROP) return event.getClipDescription() != null;
+        ClipData data = event.getClipData();
+        Uri uri = data == null || data.getItemCount() != 1 ? null : data.getItemAt(0).getUri();
+        DragAndDropPermissions grant = null;
+        if (uri != null && "content".equals(uri.getScheme())) {
+            try { grant = ui.requestDragAndDropPermissions(event); }
+            catch (SecurityException ignored) {}
+        }
+        if (grant == null) {
+            Toast.makeText(ui, "请拖入单个可读取文件，或点「发送到电脑」。", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        send(uri, grant);
+        show();
+        return true;
+    }
 
     private static String size(long bytes) {
         if (bytes < 1024) return bytes + " B";
@@ -110,10 +151,17 @@ final class FilePanel implements AutoCloseable {
         cancel.setText(waiting ? "放弃保存" : "取消");
         meter.setVisibility(job == null ? View.GONE : View.VISIBLE);
         rows.setAlpha(waiting || active ? .5f : 1f);
+        toggleCleaning();
+    }
+
+    private void toggleCleaning() {
+        if (dialog.isShowing()) dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+                .setVisibility(job == null && pending == null && picker == 0 ? View.VISIBLE : View.GONE);
     }
 
     private void refresh() {
         if (job != null || pending != null || picker != 0) return;
+        listed = true;
         rows.removeAllViews();
         start("正在读取电脑文件…", task -> {
             FileTransfer.Listing listing;
@@ -131,7 +179,9 @@ final class FilePanel implements AutoCloseable {
                 }
                 if (listing.more) ui.add(rows, ui.label(
                         "仅显示前 200 个文件，请在电脑上移走不再需要发送的文件后刷新。", 13, WARN, false), 8);
-                status(listing.items.isEmpty() ? "电脑发送文件夹为空。" : "点选电脑文件即可接收。", FADED);
+                String hint = listing.items.isEmpty() ? "电脑发送文件夹为空。" : "点选电脑文件即可接收。";
+                if (session.filesResumable()) hint += "中断后重选同一文件可续传。";
+                status(hint, FADED);
             });
         });
     }
@@ -170,31 +220,9 @@ final class FilePanel implements AutoCloseable {
         } else if (uri == null || !"content".equals(uri.getScheme())) {
             status("无法使用所选文件或位置，请重新选择。", WARN);
         } else if (request == SEND) {
-            start("正在准备文件…", task -> {
-                ContentResolver storage = ui.getContentResolver();
-                String saved;
-                task.failure = "无法读取所选文件，请先下载到手机并确认可访问。";
-                String[] columns = {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
-                String name;
-                long size;
-                try (Cursor info = storage.query(uri, columns, null, null, null, task.signal)) {
-                    if (info == null || !info.moveToFirst()) throw new IOException();
-                    int index = info.getColumnIndex(OpenableColumns.SIZE);
-                    name = info.getString(info.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
-                    size = index < 0 || info.isNull(index) ? -1 : info.getLong(index);
-                }
-                try (AssetFileDescriptor file = storage.openAssetFileDescriptor(uri, "r", task.signal)) {
-                    if (file == null) throw new IOException();
-                    FileTransfer.Item item = new FileTransfer.Item(name, size < 0 ? file.getLength() : size);
-                    try (InputStream input = file.createInputStream(); FileTransfer files = task.begin()) {
-                        task.failure = "发送失败，请检查网络或重新选择文件。";
-                        saved = files.put(item, input, task);
-                    }
-                }
-                task.done(() -> success("已发送到电脑 · 接收 / " + saved));
-            });
+            send(uri, null);
         } else if (pending != null) {
-            Pending verified = pending;
+            FilePartial verified = pending;
             start("正在保存…", task -> {
                 task.failure = "保存失败，请检查剩余空间并重新选择位置。目标位置可能有未完成的文件。";
                 try (OutputStream out = ui.getContentResolver().openOutputStream(uri, "wt")) {
@@ -220,13 +248,54 @@ final class FilePanel implements AutoCloseable {
         return true;
     }
 
+    // Non-secret installation ID isolates partial uploads on a shared PC.
+    private String senderId() throws IOException {
+        SharedPreferences prefs = ui.getSharedPreferences("pv-file-transfer", Activity.MODE_PRIVATE);
+        String sender = prefs.getString("sender", "");
+        if (sender != null && sender.matches("[0-9a-f]{32}")) return sender;
+        sender = UUID.randomUUID().toString().replace("-", "");
+        if (!prefs.edit().putString("sender", sender).commit()) throw new IOException();
+        return sender;
+    }
+
+    private void send(Uri uri, DragAndDropPermissions grant) {
+        start("正在准备文件…", task -> {
+            ContentResolver storage = ui.getContentResolver();
+            String saved;
+            task.failure = "无法读取所选文件，请先下载到手机并确认可访问。";
+            String[] columns = {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+            String name;
+            long size;
+            try (Cursor info = storage.query(uri, columns, null, null, null, task.signal)) {
+                if (info == null || !info.moveToFirst()) throw new IOException();
+                int index = info.getColumnIndex(OpenableColumns.SIZE);
+                name = info.getString(info.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
+                size = index < 0 || info.isNull(index) ? -1 : info.getLong(index);
+            }
+            try (AssetFileDescriptor file = storage.openAssetFileDescriptor(uri, "r", task.signal)) {
+                if (file == null) throw new IOException();
+                FileTransfer.Item item = new FileTransfer.Item(name, size < 0 ? file.getLength() : size);
+                String sender = session.filesResumable() ? senderId() : null;
+                try (InputStream input = file.createInputStream(); FileTransfer files = task.begin(sender)) {
+                    task.failure = files.resumable ? "发送中断，请重选同一文件续传。" : "发送失败，请检查网络或重新选择文件。";
+                    saved = files.put(item, input, task, () -> storage.openInputStream(uri));
+                }
+            }
+            task.done(() -> success("已发送到电脑 · 接收 / " + saved));
+        });
+        job.grant = grant;
+    }
+
     private void receive(FileTransfer.Item item) {
         if (pending != null || picker != 0 || job != null) return;
         start("正在接收 · " + item.name, task -> {
-            Pending temp = new Pending(ui.getCacheDir(), item);
+            boolean resume = session.filesResumable();
+            FilePartial temp = FilePartial.open(ui.getCacheDir(), resume ? session.fileScope() : null, item);
             try {
                 try (FileTransfer files = task.begin()) {
-                    files.get(item, Channels.newOutputStream(temp.temp.getChannel()), task);
+                    if (resume) task.failure = "接收中断，请重选同一文件续传。";
+                    files.get(item, temp.temp, task);
+                    temp.verified();
                 }
             } catch (Exception failure) {
                 temp.close();
@@ -240,29 +309,6 @@ final class FilePanel implements AutoCloseable {
                 if (dialog.isShowing()) pick(SAVE);
             });
         });
-    }
-
-    // Android internal storage supports unlink-while-open. Even a killed process
-    // leaves no partial document behind. Nothing is exported until SHA-256 matches.
-    private static final class Pending implements AutoCloseable {
-        final RandomAccessFile temp;
-        final FileTransfer.Item item;
-
-        Pending(File cache, FileTransfer.Item item) throws IOException {
-            this.item = item;
-            if (cache.getUsableSpace() < item.size + (16L << 20))
-                throw new FileTransfer.Problem("手机缓存空间不足。");
-            File path = File.createTempFile("pv-", ".part", cache);
-            temp = new RandomAccessFile(path, "rw");
-            if (!path.delete()) {
-                temp.close();
-                throw new IOException();
-            }
-        }
-
-        @Override public void close() {
-            try { temp.close(); } catch (IOException ignored) {}
-        }
     }
 
     private interface Work { void run(Job task) throws Exception; }
@@ -292,11 +338,21 @@ final class FilePanel implements AutoCloseable {
         private Future<?> future;
         private String failure = "传输失败，请检查网络、文件权限和可用空间后重试。";
         private volatile boolean stopped;
-        private long lastUpdate;
+        private long lastUpdate, sampleTime, sampleBytes, speed;
+        private volatile boolean transferring;
+        private boolean resumed;
+        private DragAndDropPermissions grant;
 
-        FileTransfer begin() throws IOException {
+        void releaseGrant() {
+            if (grant != null) grant.release();
+            grant = null;
+        }
+
+        FileTransfer begin() throws IOException { return begin(null); }
+
+        FileTransfer begin(String sender) throws IOException {
             if (stopped) throw new IOException();
-            wire = session.newTransfer();
+            wire = session.newTransfer(sender);
             if (stopped) { wire.close(); throw new IOException(); }
             return wire;
         }
@@ -304,20 +360,42 @@ final class FilePanel implements AutoCloseable {
         void done(Runnable next) {
             main.post(() -> {
                 if (this != job) return;
+                releaseGrant();
                 job = null;
                 next.run();
             });
+        }
+
+        @Override public void checking(long bytes) {
+            main.post(() -> {
+                if (this == job) note.setText("正在验证续传数据 · " + size(bytes));
+            });
+        }
+
+        @Override public void started(long offset, long total) {
+            transferring = true;
+            resumed = offset > 0;
+            sampleTime = SystemClock.elapsedRealtime();
+            sampleBytes = offset;
+            report(offset, total);
         }
 
         @Override public void report(long bytes, long total) {
             long now = SystemClock.elapsedRealtime();
             if (now - lastUpdate < 180 && bytes < total) return;
             lastUpdate = now;
+            if (sampleTime != 0 && now - sampleTime >= 350) {
+                speed = (bytes - sampleBytes) * 1000 / (now - sampleTime);
+                sampleTime = now;
+                sampleBytes = bytes;
+            }
+            String prefix = resumed ? "续传 · " : "";
+            String suffix = speed > 0 ? " · " + size(speed) + "/s" : "";
             main.post(() -> {
                 if (this != job || total == 0) return;
                 meter.setIndeterminate(false);
                 meter.setProgress((int)(bytes * 1000 / total));
-                note.setText(size(bytes) + " / " + size(total) + "   " + bytes * 100 / total + "%");
+                note.setText(prefix + size(bytes) + " / " + size(total) + " · " + bytes * 100 / total + "%" + suffix);
             });
         }
     }
@@ -334,16 +412,19 @@ final class FilePanel implements AutoCloseable {
 
     private void cancel() {
         boolean saving = pending != null && job != null;
+        boolean resume = job != null && job.wire != null && job.wire.resumable && job.transferring;
         if (job != null) {
             job.stopped = true;
             job.future.cancel(true);
             job.signal.cancel();
+            job.releaseGrant();
             FileTransfer wire = job.wire;
             if (wire != null) wire.close();
             job = null;
         }
         discard();
-        status(saving ? "已取消保存，目标位置可能有未完成的文件。" : "已取消。", FADED);
+        status(saving ? "已取消保存，目标位置可能有未完成的文件。"
+                : resume ? "已停止。重选同一文件可续传。" : "已取消。", FADED);
     }
 
     @Override public void close() {

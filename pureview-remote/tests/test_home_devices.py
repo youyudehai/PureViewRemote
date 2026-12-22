@@ -311,10 +311,34 @@ class HomeDeviceTests(unittest.TestCase):
             self.assertLess(g.profile.winfo_rooty(), g._recent_box.winfo_rooty())
             self.assertTrue(g._device_rows[0].connect.winfo_ismapped())
             self.assertTrue(g.btn_connect.winfo_ismapped())
+            self.assertTrue(g.btn_transfer.winfo_ismapped())
+            self.assertLess(g.entry_target_id.winfo_rooty(), g.entry_target_pin.winfo_rooty())
+            self.assertLess(g.btn_connect.winfo_rootx(), g.btn_transfer.winfo_rootx())
+            if w == 1090:
+                self.assertLess(g.entry_target_id.winfo_rootx(), g.btn_connect.winfo_rootx())
             self.assertTrue(g.btn_host_toggle.winfo_ismapped())
             for action in (*g._methods.values(), *g._home_tabs.values()):
                 self.assertTrue(action.winfo_ismapped())
                 self.assertGreaterEqual(action.winfo_width(), action.winfo_reqwidth())
+
+    def test_local_folder_toggle_rechecks_sessions_even_if_dialog_was_opened_first(self):
+        g = self.gui
+        g.config.file_transfer_enabled = False
+        g.host.server._has_any_client.return_value = False
+        g.btn_files.invoke()
+        dialog = next(w for w in g.root.winfo_children() if isinstance(w, self.module.tk.Toplevel))
+        toggle = next(w for body in dialog.winfo_children() for w in body.winfo_children()
+                      if isinstance(w, self.module.tk.Checkbutton))
+        g.host.server._has_any_client.return_value = True
+        with patch.object(self.module.messagebox, "showinfo") as warning:
+            toggle.invoke()
+            warning.assert_called_once()
+        self.assertFalse(g.config.file_transfer_enabled)
+        g.host.save_settings.assert_not_called()
+        g.host.server._has_any_client.return_value = False
+        toggle.invoke()
+        self.assertTrue(g.config.file_transfer_enabled)
+        g.host.save_settings.assert_called_once()
 
     def test_late_refresh_respects_selection_and_keeps_pages_independent(self):
         g = self.gui

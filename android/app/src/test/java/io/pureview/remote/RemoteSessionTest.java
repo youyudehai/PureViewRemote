@@ -97,6 +97,7 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         ws.receive.onMessage(ws, new JSONObject().put("type", "auth_ok")
                 .put("files_token", "ab".repeat(32)).toString());
         assertTrue(session.filesEnabled());
+        assertFalse(session.filesResumable());
         FileTransfer files = session.newTransfer();
         assertThrows(java.io.IOException.class, session::newTransfer);
         files.close();
@@ -104,6 +105,18 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         session.close();
         assertTrue(next.closed());
         assertThrows(java.io.IOException.class, session::newTransfer);
+    }
+
+    @Test public void resumesOnlyWhenTheAuthenticatedPcAdvertisesV2() throws Exception {
+        begin("pin", "123456");
+        assertEquals(1, new JSONObject(ws.text.get(0)).getInt("files_v"));
+        assertFalse(session.filesResumable());
+        ws.receive.onMessage(ws, new JSONObject().put("type", "auth_ok").put("files_v", 2)
+                .put("files_token", "ab".repeat(32)).toString());
+        assertTrue(session.filesResumable());
+        try (FileTransfer files = session.newTransfer()) { assertTrue(files.resumable); }
+        session.close();
+        assertFalse(session.filesResumable());
     }
 
     @Test public void oldPcOrMalformedFilesTokenCannotCreateAFileChannel() throws Exception {

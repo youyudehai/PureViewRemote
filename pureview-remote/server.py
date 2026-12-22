@@ -125,6 +125,7 @@ class ClientSession:
     rtt_ms: float = 35.0
     window_sent: int = 0
     window_drops: int = 0
+    last_media_drop: float = 0.0
     sending_video: bool = False
     mobile: MobileVideo | None = field(default=None, repr=False)
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
@@ -165,6 +166,7 @@ class PureViewServer:
         self._lan_responder: LanDiscoveryResponder | None = None
         self.net_info = NetworkInfo()  # Filled during start(), without probing twice.
         self.clients: dict[ServerConnection, ClientSession] = {}
+        self._file_sessions: dict[ServerConnection, ClientSession] = {}
         self._sessions_by_id: dict[str, ClientSession] = {}
         self._failed_auth: dict[str, list[float]] = {}
         self._issued_challenges: dict[str, list[float]] = {}
@@ -291,8 +293,10 @@ class PureViewServer:
             return None
         return AuthChallenge(mode, cfg.device_id, key, self._auth_hash(msg), authority=authority)
 
-    def _verify_auth(self, msg: dict, challenge: AuthChallenge | None) -> AuthGrant | None:
+    def _verify_auth(self, msg: dict, challenge: AuthChallenge | None, *, files_only=False) -> AuthGrant | None:
         cfg = self.config
+        if files_only and (not challenge or challenge.mode not in ("device", "password")):
+            return None
         response_hash = self._auth_hash(msg)
         if challenge is None:
             # Old clients send only PIN/QR credentials. Never downgrade an
@@ -306,7 +310,8 @@ class PureViewServer:
             if (time.monotonic() >= challenge.expires or cfg.device_id != challenge.device_id
                     or msg.get("nonce") != challenge.nonce
                     or self._auth_hash(initial) != challenge.request_hash
-                    or not verify_signature(challenge.public_key, challenge.mode, challenge.device_id,
+                    or not verify_signature(challenge.public_key, ("files-" if files_only else "") + challenge.mode,
+                                            challenge.device_id,
                                             challenge.nonce, msg.get("signature"))):
                 return None
             key = challenge.public_key
@@ -379,13 +384,14 @@ class PureViewServer:
             asyncio.get_running_loop().call_later(0.25, self._watch_account, grant, connected, revoke)
 
     async def _request_approval(self, name: str, ip: str, ws: ServerConnection | None = None,
-                                public_key: str = "") -> bool:
+                                public_key: str = "", *, files_only=False) -> bool:
         """Only a positive local decision grants access in attended mode."""
         if self._stopping or self.approval_callback is None:
             return False
         try:
             args = (name, ip, public_key) if public_key else (name, ip)
-            decision = asyncio.ensure_future(self.approval_callback(*args))
+            options = {"files_only": True} if files_only else {}
+            decision = asyncio.ensure_future(self.approval_callback(*args, **options))
             self._pending_approvals.add(decision)
             waiters = {decision}
             try:
@@ -426,7 +432,7 @@ class PureViewServer:
             # The file protocol uses 64 KiB chunks, never a video-sized frame.
             connection.protocol.max_size = 65536
             return None
-        if path in ("/ws", "/ws/ctrl"):
+        if path in ("/ws", "/ws/ctrl", "/ws/file-session"):
             return None  # Proceed with WebSocket handshake
 
         if path == "/api/health":
@@ -473,6 +479,9 @@ class PureViewServer:
         return self._build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found")
 
     def _has_any_client(self) -> bool:
+        return bool(self._file_sessions) or self._has_media_client()
+
+    def _has_media_client(self) -> bool:
         return bool(self.clients) or (self.udp.client_count > 0)
 
     def _cancel_direct_timer(self) -> None:
@@ -533,7 +542,7 @@ class PureViewServer:
 
     async def _ensure_pipelines_started(self, *, single_cursor: bool = False) -> None:
         async with self._pipeline_lock:
-            if not self._stopping and self._has_any_client():
+            if not self._stopping and self._has_media_client():
                 # A newly joined viewer must not inherit another viewer's boost.
                 if self._direct_timer is not None:
                     self._cancel_direct_timer()
@@ -565,7 +574,7 @@ class PureViewServer:
 
     async def _maybe_stop_pipelines_if_idle(self) -> None:
         async with self._pipeline_lock:
-            if not self._has_any_client():
+            if not self._has_media_client():
                 self._cancel_direct_timer()
                 log.info("No active clients; pausing GPU video & audio capture to save power.")
                 if self._abr_task:
@@ -672,7 +681,7 @@ class PureViewServer:
                     updates.pop("preset", None)
                 if not updates:
                     return self.video.config
-            if (not persist or "hdr_mode" in updates) and not self._has_any_client():
+            if (not persist or "hdr_mode" in updates) and not self._has_media_client():
                 # A delayed congestion report must not affect the next session.
                 return self.video.config
 
@@ -755,7 +764,7 @@ class PureViewServer:
                 await self.audio.restart(ac)
             # restart() deliberately preserves a stopped pipeline. Re-enabling
             # audio with viewers still connected must start it explicitly.
-            if ac.enabled and self._has_any_client() and not self.audio.is_running:
+            if ac.enabled and self._has_media_client() and not self.audio.is_running:
                 await self.audio.start()
 
         await self._broadcast_json({"type": "config_updated", "audio_config": asdict(ac)})
@@ -1010,6 +1019,7 @@ class PureViewServer:
             if sess.sending_video or buf_size > 196_608 or window_full:
                 sess.dropped_frames += 1
                 sess.window_drops += 1
+                sess.last_media_drop = time.monotonic()
                 sess.needs_keyframe = True
                 continue
 
@@ -1136,6 +1146,11 @@ class PureViewServer:
             await self._handle_ctrl_ws(ws, sid)
             return
 
+        files_only = parsed.path == "/ws/file-session"
+        if files_only and (not self.config.use_tls or not self.config.file_transfer_enabled
+                           or not ws.transport or ws.transport.get_extra_info("ssl_object") is None):
+            await ws.close(4003, "File exchange unavailable")
+            return
         # Video/main WebSocket: cap OS TCP send buffer to 256KB to eliminate multi-second kernel bufferbloat
         self._configure_low_latency_socket(ws, sndbuf=262_144)
         ip = self._remote_ip(ws)
@@ -1159,22 +1174,63 @@ class PureViewServer:
         if auth and auth.get("proof_mode") == "account" and (
                 not self.config.use_tls or not ws.transport or ws.transport.get_extra_info("ssl_object") is None):
             auth = None
+        if files_only and auth and auth.get("proof_mode") not in ("password", "device"):
+            auth = None
         if auth and "proof_mode" in auth:
             challenge = self._issue_challenge(ip, auth)
             if challenge:
                 await self._send_json(ws, challenge.payload())
                 auth = await receive_auth()
-        grant = self._verify_auth(auth, challenge) if auth and self._check_rate_limit(ip) else None
+        grant = self._verify_auth(auth, challenge, files_only=files_only) if auth and self._check_rate_limit(ip) else None
         if grant is None:
             self._record_auth_fail(ip)
             await self._send_json(ws, {"type": "auth_fail", **self._auth_failure(auth)})
             await ws.close(4003, "Invalid credentials")
             return
 
+        if files_only:
+            await self._run_file_session(ws, ip, auth, grant)
+            return
         try:
             await self._run_ws_session(ws, ip, auth, grant)
         finally:
             self._release_account(grant)
+
+    async def _run_file_session(self, ws, ip, auth, grant):
+        # Never register with video, input, clipboard, or /ws/ctrl.
+        name = "".join(c for c in str(auth.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
+        if grant.policy == "approval":
+            await self._send_json(ws, {"type": "auth_pending"})
+            if not await self._request_approval(name, ip, ws, files_only=True):
+                await self._send_json(ws, {"type": "auth_fail", "reason": "文件传输请求被拒绝或已超时"})
+                return
+        if (not self._auth_still_valid(auth, grant) or not self.config.file_transfer_enabled
+                or len(self._file_sessions) >= self.config.max_clients):
+            await self._send_json(ws, {"type": "auth_fail", "reason": "文件传输未启用、验证过期或连接数已满"})
+            return
+        session = ClientSession(ws, ip, mode="files", audio_enabled=False, grant=grant,
+                                files_token=secrets.token_hex(32))
+        self._file_sessions[ws] = session
+        try:
+            if self.on_event:
+                self.on_event(f"仅文件传输 · {name} 已连接")
+            await self._send_json(ws, {"type": "auth_ok", "files_v": 2, "files_token": session.files_token})
+            auth.clear()
+            while (not self._stopping and self.config.file_transfer_enabled
+                   and self.config.use_tls and session.grant.device_id == self.config.device_id):
+                try:
+                    # Heartbeats are WebSocket ping/pong only. No commands allowed.
+                    await asyncio.wait_for(ws.recv(), 1)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+        except ConnectionClosed:
+            pass
+        finally:
+            self._file_sessions.pop(ws, None)
+            disconnect_files(session)
+            if self.on_event:
+                self.on_event("仅文件传输 · 已断开")
 
     def _revoke_account_ws(self, sess: ClientSession) -> None:
         self.clients.pop(sess.ws, None)
@@ -1251,7 +1307,7 @@ class PureViewServer:
                     return
             if mobile_viewer and auth.get("files_v") == 1 and self.config.file_transfer_enabled:
                 sess.files_token = secrets.token_hex(32)
-                state = dict(state, files_token=sess.files_token)
+                state = dict(state, files_token=sess.files_token, files_v=2)
             await self._send_json(ws, {"type": "auth_ok", "session_id": sess.session_id, **state})
             if sess.mobile is not None:
                 path = sess.mobile

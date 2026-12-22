@@ -40,8 +40,9 @@ from sdl2.surface import SDL_YUV_CONVERSION_BT709
 
 from monitors import enable_dpi_awareness
 from route_channel import RouteReader
-from settings_bridge import SettingsSession
+from settings_bridge import MAX_DROP_FILES, SettingsSession
 from stream_size import RESOLUTION_MODES, stream_size
+from viewer_files import FileDrops, FilesButton
 from udp_proto import (
     C_AUTH,
     C_CTRL,
@@ -392,6 +393,7 @@ class NativeRemoteViewer(ViewerPath):
         self.cur_mbps = 0.0
         self.render_fps = 0
         self._last_video_present = 0.0
+        self._presented_frames = 0
         self._viewer_stats = ViewerStats()
         self._playback = PlaybackHealth()
         self._playback_visible = True
@@ -1210,6 +1212,7 @@ class NativeRemoteViewer(ViewerPath):
             auth["path_v"] = 1
         if self._files_port:
             auth["files_v"] = 1
+            auth["files_resume"] = True
         file_options = None
         requires_proof = self._password_mode or self._account_mode
         if self._account_mode:
@@ -1401,8 +1404,11 @@ class NativeRemoteViewer(ViewerPath):
                 if self._profile_gen is None:
                     self._hot_bitrate = st.get("hot_bitrate") is True
                 self._authed_ts = now
-                if st.get("files_v") == 1:
+                if type(st.get("files_v")) is int and st["files_v"] in (1, 2) and file_options is not None:
                     self._files_options = file_options
+                    self._files_options["v"] = st["files_v"]
+                    if signed_challenge:
+                        self._files_options["device"] = signed_challenge[0]
                 self.authenticated = True
                 if signed_challenge and auth.get("path_v"):
                     self._enable_path(st.get("path_key"))
@@ -1833,13 +1839,36 @@ class NativeRemoteViewer(ViewerPath):
         elif op == "paste":
             self.send_ctrl_reliable({"type": "clipboard_get"})
 
-    def _open_files(self):
-        if not self.authenticated or (self._files_panel and self._files_panel.worker.is_alive()):
+    def _files_status(self):
+        """Private pacing telemetry. Never count a redraw as a video frame."""
+        with self._frame_lock:
+            sample = self._rtt_samples[-1] if self._rtt_samples else None
+            drops = self._reassembler.incomplete_drops + self._decode_queue.dropped
+        last = self._last_video_present
+        visible = self._playback_visible
+        now = time.perf_counter()
+        age = max(0, round((now - sample[0]) * 1000)) if sample else -1
+        fresh = 0 <= age <= 2000
+        return dict(op="status", sampled_at=now, rtt_ms=max(1, round(sample[1])) if fresh else 0,
+                    rtt_age_ms=age, base_rtt_ms=self._rtt_baseline_ms,
+                    fps=round(self.render_fps), frames=self._presented_frames,
+                    stall_ms=max(0, round((now - last) * 1000)) if visible and last else 0,
+                    server_fps=round(self.server_fps) if fresh else 0,
+                    video_mbps=self.cur_mbps, drops=drops, relay=self.is_relay, visible=visible)
+
+    def _open_files(self, paths=()):
+        if not self.authenticated:
             return
         try:
-            panel = SettingsSession(self._files_options or {}, lambda: {}, files=True)
-            panel.start()
-            self._files_panel = panel
+            panel = self._files_panel
+            if panel is None or not panel.worker.is_alive():
+                panel = SettingsSession(self._files_options or {}, self._files_status, files=True)
+                panel.start()
+                self._files_panel = panel
+                if not paths:
+                    return
+            if not panel.notify_files(paths if self._files_options else ()):
+                self._settings_notice = " [文件列表过长或窗口忙，请分批重试]"
         except (OSError, RuntimeError):
             self._settings_notice = " [文件收发窗口未能打开]"
 
@@ -1922,6 +1951,8 @@ class NativeRemoteViewer(ViewerPath):
         for sdl_cid in _SYS_ID_TO_SDL_CURSOR:
             sys_cursors.append(sdl2.SDL_CreateSystemCursor(sdl_cid))
         custom_cursor = None
+        remote_cursor = sys_cursors[0]
+        hand_cursor = False
         remote_cursor_hidden = False
         mouse_inside = True
         cursor_shown_state = True
@@ -1933,6 +1964,9 @@ class NativeRemoteViewer(ViewerPath):
         hdr_texture = None
         hdr_rect = hdr_shown = hdr_press = None
         over_hdr = False
+        files_button = FilesButton()
+        drops = FileDrops()
+        hwnd = None
         tex_w, tex_h, tex_kind = 0, 0, ""
         default_yuv = current_yuv = sdl2.SDL_GetYUVConversionMode()
 
@@ -1956,7 +1990,12 @@ class NativeRemoteViewer(ViewerPath):
             wm_info = sdl2.SDL_SysWMinfo()
             sdl2.SDL_VERSION(wm_info.version)
             if sdl2.SDL_GetWindowWMInfo(window, ctypes.byref(wm_info)):
-                _apply_dark_titlebar_hwnd(int(wm_info.info.win.window))
+                hwnd = int(wm_info.info.win.window)
+                _apply_dark_titlebar_hwnd(hwnd)
+                files_button.update_dpi(hwnd)
+
+            for kind in (sdl2.SDL_DROPBEGIN, sdl2.SDL_DROPFILE, sdl2.SDL_DROPCOMPLETE):
+                sdl2.SDL_EventState(kind, sdl2.SDL_ENABLE)
 
             renderer = sdl2.SDL_CreateRenderer(window, -1, sdl2.SDL_RENDERER_ACCELERATED)
             if not renderer:
@@ -2005,7 +2044,9 @@ class NativeRemoteViewer(ViewerPath):
                         remote_cursor_hidden = False
                         sid = cur_body[1]
                         if 0 <= sid < len(sys_cursors) and sys_cursors[sid]:
-                            sdl2.SDL_SetCursor(sys_cursors[sid])
+                            remote_cursor = sys_cursors[sid]
+                            if not hand_cursor:
+                                sdl2.SDL_SetCursor(remote_cursor)
                     elif kind == 2 and len(cur_body) > 9:
                         try:
                             cw, ch, hx, hy = struct.unpack_from(">HHHH", cur_body, 1)
@@ -2019,7 +2060,9 @@ class NativeRemoteViewer(ViewerPath):
                                     sdl2.SDL_FreeSurface(surf)
                                     if new_cur:
                                         remote_cursor_hidden = False
-                                        sdl2.SDL_SetCursor(new_cur)
+                                        remote_cursor = new_cur
+                                        if not hand_cursor:
+                                            sdl2.SDL_SetCursor(remote_cursor)
                                         if custom_cursor is not None:
                                             sdl2.SDL_FreeCursor(custom_cursor)
                                         custom_cursor = new_cur
@@ -2029,7 +2072,13 @@ class NativeRemoteViewer(ViewerPath):
                 # Enforce single cursor: hide local OS cursor automatically if host bakes cursor into video (draw_mouse=True)
                 if not self.pointer_locked:
                     remote_draws_mouse = bool(self.video_config.get("draw_mouse", False))
-                    if self._settings_open or over_hdr or not mouse_inside or not has_video:
+                    over_control = over_hdr or files_button.hover or files_button.press is not None
+                    if over_control != hand_cursor:
+                        hand_cursor = over_control
+                        cursor = sys_cursors[sdl2.SDL_SYSTEM_CURSOR_HAND] if over_control else remote_cursor
+                        if cursor:
+                            sdl2.SDL_SetCursor(cursor)
+                    if self._settings_open or over_control or not mouse_inside or not has_video:
                         want_show = True
                     elif remote_draws_mouse:
                         want_show = False
@@ -2081,8 +2130,18 @@ class NativeRemoteViewer(ViewerPath):
                         self._pending_move = None
                         running = False
                         break
+                    elif etype in (sdl2.SDL_DROPBEGIN, sdl2.SDL_DROPFILE,
+                                   sdl2.SDL_DROPTEXT, sdl2.SDL_DROPCOMPLETE):
+                        try:
+                            paths = drops.receive(ev, self.authenticated)
+                            if paths:
+                                self._open_files(paths)
+                        except ValueError:
+                            self._settings_notice = f" [请拖入本机文件，每次最多 {MAX_DROP_FILES} 个]"
                     elif etype == sdl2.SDL_WINDOWEVENT:
                         needs_redraw = True
+                        if ev.window.event in (sdl2.SDL_WINDOWEVENT_SIZE_CHANGED, sdl2.SDL_WINDOWEVENT_MOVED):
+                            files_button.update_dpi(hwnd)
                         if ev.window.event in (sdl2.SDL_WINDOWEVENT_MINIMIZED, sdl2.SDL_WINDOWEVENT_HIDDEN,
                                                sdl2.SDL_WINDOWEVENT_RESTORED, sdl2.SDL_WINDOWEVENT_SHOWN):
                             self._playback_visible = ev.window.event in (
@@ -2095,10 +2154,13 @@ class NativeRemoteViewer(ViewerPath):
                             mouse_inside = True
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_LEAVE:
                             mouse_inside = False
+                            files_button.hover = over_hdr = False
                             self._pending_move = None
                         elif ev.window.event == sdl2.SDL_WINDOWEVENT_FOCUS_LOST:
                             self._pending_move = None
                             hdr_press = None
+                            files_button.reset()
+                            over_hdr = False
                             local_keys.clear()  # key-up may go to the settings dialog
                             if self.authenticated:
                                 self.send_ctrl_reliable({"type": "release_all"})
@@ -2128,6 +2190,8 @@ class NativeRemoteViewer(ViewerPath):
                             local_keys.add(sc)
                             self._pending_move = None
                             self.pointer_locked = not self.pointer_locked
+                            files_button.hover = over_hdr = False
+                            needs_redraw = True
                             sdl2.SDL_SetRelativeMouseMode(sdl2.SDL_TRUE if self.pointer_locked else sdl2.SDL_FALSE)
                             cursor_shown_state = None
                             continue
@@ -2150,8 +2214,12 @@ class NativeRemoteViewer(ViewerPath):
                     elif etype == sdl2.SDL_MOUSEMOTION:
                         if not self.authenticated:
                             continue
+                        was_hover = files_button.hover
+                        local = not self.pointer_locked and files_button.motion(ev.motion.x, ev.motion.y, ev.motion.state)
+                        if was_hover != files_button.hover or files_button.press is not None:
+                            needs_redraw = True
                         over_hdr = bool(not self.pointer_locked and _hdr_hit(hdr_rect, ev.motion.x, ev.motion.y))
-                        if hdr_press or (over_hdr and not ev.motion.state):
+                        if local or hdr_press or (over_hdr and not ev.motion.state):
                             self._pending_move = None
                             continue
                         if self.pointer_locked:
@@ -2165,6 +2233,10 @@ class NativeRemoteViewer(ViewerPath):
                             continue
                         down = etype == sdl2.SDL_MOUSEBUTTONDOWN
                         if ev.button.button == sdl2.SDL_BUTTON_LEFT:
+                            if (not self.pointer_locked or files_button.press is not None) and files_button.left(
+                                    ev.button.x, ev.button.y, down, self._open_files):
+                                needs_redraw = True
+                                continue
                             hit = None if self.pointer_locked else _hdr_hit(hdr_rect, ev.button.x, ev.button.y)
                             if down and hit:
                                 hdr_press = (hdr_shown, hit)
@@ -2190,6 +2262,8 @@ class NativeRemoteViewer(ViewerPath):
                         if b is not None:
                             self._send_mouse_btn(b, down)
                     elif etype == sdl2.SDL_MOUSEWHEEL:
+                        if not self.pointer_locked and (files_button.hover or files_button.press is not None):
+                            continue
                         if self.authenticated:
                             self._flush_mouse_move(force=True)
                             # SDL wheel y > 0 is scroll up; our server expects positive dy = scroll down
@@ -2286,11 +2360,15 @@ class NativeRemoteViewer(ViewerPath):
                                                          round(box.w * sx), round(box.h * sy))
                     if hdr_rect is None:
                         over_hdr = False
+                    if self.authenticated and has_video and not self.pointer_locked:
+                        files_button.render(renderer, win_w.value, win_h.value,
+                                            out_w.value, out_h.value, hdr_rect)
                     sdl2.SDL_RenderPresent(renderer)
                     # The splash and periodic redraws of the same texture do not
                     # indicate progress, even when the decoder keeps receiving data.
                     if uploaded and copied and self._playback_visible:
                         self._last_video_present = time.perf_counter()
+                        self._presented_frames += 1
                         if report_first_frame and self.authenticated:
                             report_first_frame = False
                             try:
@@ -2329,7 +2407,7 @@ class NativeRemoteViewer(ViewerPath):
                     last_title_state = title_state
                     mode_tag = f" · {self.link_label}" if self.link_label else ""
                     if self.authenticated:
-                        lock_tag = " [🎮鼠标已锁定]" if self.pointer_locked else ""
+                        lock_tag = " [🎮鼠标已锁定] [Ctrl+Shift+F 文件传输]" if self.pointer_locked else ""
                         mute_tag = "" if self.audio_enabled else " [🔇静音]"
                         live = "等待回复" if stale else f"{int(last_pong[1])}ms"
                         gap_tag = f" · {gap}" if gap else ""
@@ -2370,6 +2448,7 @@ class NativeRemoteViewer(ViewerPath):
                     sdl2.SDL_FreeCursor(sc_cur)
             if hdr_texture:
                 sdl2.SDL_DestroyTexture(hdr_texture)
+            files_button.close()
             if texture is not None:
                 sdl2.SDL_DestroyTexture(texture)
             if renderer is not None:

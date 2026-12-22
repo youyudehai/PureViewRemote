@@ -37,12 +37,13 @@ final class RemoteDeck extends FrameLayout {
     private final int panelWidth;
     private final ArrayList<TextView> labels = new ArrayList<>();
     final TextView summary;
+    private final TextView transfer;
     private int safeLeft, safeTop, safeRight, safeBottom;
     private boolean expanded, shortcuts, rotated;
     private WindowInsets physicalInsets;
     private QuickPad quickPad;
 
-    RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect) {
+    RemoteDeck(MainActivity ui, Runnable onOpen, Runnable disconnect, Runnable openFiles) {
         super(ui);
         this.ui = ui;
         SessionPreferences.loadAnchor(ui, anchor);
@@ -59,11 +60,24 @@ final class RemoteDeck extends FrameLayout {
         addView(panel, new LayoutParams(panelWidth, WRAP, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
 
         LinearLayout header = ui.stack(false);
-        TextView name = ui.label("远程控制", 18, WHITE, true);
+        TextView name = ui.label("远程控制", 17, WHITE, true);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         name.setCompoundDrawablesRelative(icon(R.drawable.home_devices, 23, SKY), null, null, null);
         name.setCompoundDrawablePadding(ui.dp(8));
         name.setPadding(ui.dp(5), 0, 0, 0);
         ui.share(header, name);
+        transfer = ui.button("文件传输", COBALT, WHITE, () -> {
+            if (dismiss()) openFiles.run();
+        });
+        transfer.setCompoundDrawablesRelative(icon(R.drawable.remote_files, 16, WHITE), null, null, null);
+        transfer.setCompoundDrawablePadding(ui.dp(4));
+        transfer.setTextSize(14);
+        transfer.setMinHeight(ui.dp(40));
+        transfer.setVisibility(GONE);
+        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(WRAP, WRAP);
+        action.rightMargin = ui.dp(6);
+        header.addView(transfer, action);
         TextView end = ui.button("断开", 0xff42283f, 0xffffb4bf, disconnect);
         end.setCompoundDrawablesRelative(icon(R.drawable.remote_disconnect, 16, 0xffffb4bf), null, null, null);
         end.setCompoundDrawablePadding(ui.dp(5));
@@ -230,6 +244,7 @@ final class RemoteDeck extends FrameLayout {
     }
 
     void authenticated() {
+        transfer.setVisibility(VISIBLE);
         tools.setVisibility(VISIBLE);
         GradientDrawable dot = ui.shape(MINT, 4);
         dot.setBounds(0, 0, ui.dp(7), ui.dp(7));

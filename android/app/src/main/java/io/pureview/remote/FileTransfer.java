@@ -7,6 +7,8 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -27,7 +29,10 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
     static final int CHUNK = 65536;
     static final long LIMIT = 8L << 30;
     private static final int WINDOW = 8 * CHUNK;
-    private static final long CHUNK_NS = TimeUnit.SECONDS.toNanos(1) / 16; // 1 MiB/s, like the host
+    private static final long LEGACY_INTERVAL_NS = TimeUnit.SECONDS.toNanos(1) / 16;
+    private final FilePacing.Media media;
+    private final String sender;
+    final boolean resumable;
     private static final Object END = new Object();
     private final ArrayBlockingQueue<Object> replies = new ArrayBlockingQueue<>(8);
     private final WebSocket.Factory transport;
@@ -37,7 +42,13 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
     private volatile boolean cancelled;
     private volatile boolean complete;
 
-    interface Progress { void report(long bytes, long size); }
+    interface Progress {
+        void report(long bytes, long size);
+        default void checking(long bytes) {}
+        default void started(long offset, long size) {}
+    }
+
+    interface Reopen { InputStream open() throws IOException; }
 
     static final class Problem extends IOException {
         Problem(String safeMessage) { super(safeMessage); }
@@ -80,6 +91,14 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
     }
 
     FileTransfer(WebSocket.Factory transport, Request endpoint, String token) {
+        this(transport, endpoint, token, false, null, null);
+    }
+
+    FileTransfer(WebSocket.Factory transport, Request endpoint, String token,
+                 boolean resumable, FilePacing.Media media, String sender) {
+        this.resumable = resumable;
+        this.media = media;
+        this.sender = sender;
         this.transport = transport;
         this.endpoint = endpoint;
         this.token = token;
@@ -96,10 +115,15 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
         throw new JSONException("Missing integer");
     }
 
-    private synchronized void start(String op, Item file) throws IOException, JSONException {
+    private synchronized void start(String op, Item file, long offset, String prefix) throws IOException, JSONException {
         if (cancelled || token == null) throw new IOException();
         JSONObject request = new JSONObject().put("op", op).put("token", token);
         if (file != null) request.put("name", file.name).put("size", file.size);
+        if (resumable && file != null) {
+            request.put("v", 2);
+            if ("get".equals(op)) request.put("offset", offset).put("prefix", prefix).put("health", health());
+            else if (sender != null) request.put("sender", sender);
+        }
         token = null;
         socket = transport.newWebSocket(endpoint, this);
         if (!socket.send(request.toString())) throw new IOException();
@@ -130,9 +154,9 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
     }
     @Override public void onFailure(WebSocket ws, Throwable failure, Response response) { enqueue(END); }
 
-    private Object next() throws IOException, JSONException, InterruptedException {
+    private Object next(int timeout) throws IOException, JSONException, InterruptedException {
         if (cancelled) throw new IOException();
-        Object data = replies.poll(25, TimeUnit.SECONDS);
+        Object data = replies.poll(timeout, TimeUnit.SECONDS);
         if (cancelled || data == null || data == END) throw new IOException();
         if (data instanceof String raw) {
             JSONObject msg = new JSONObject(raw);
@@ -147,20 +171,26 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
     }
 
     private JSONObject expect(String type) throws IOException, JSONException, InterruptedException {
-        if (next() instanceof JSONObject msg && type.equals(msg.opt("type"))) return msg;
+        if (next(resumable && "ready".equals(type) ? 180 : 25) instanceof JSONObject msg && type.equals(msg.opt("type"))) return msg;
         throw new IOException();
     }
 
     Listing list() throws IOException, JSONException, InterruptedException {
-        start("list", null);
+        start("list", null, 0, "");
         Listing list = new Listing(expect("list"));
         complete = true;
         return list;
     }
 
-    private MessageDigest ready(String operation, Item item) throws IOException, JSONException, InterruptedException {
-        start(operation, item);
-        if (number(expect("ready"), "size") != item.size) throw new Problem("电脑上的文件已变化，请刷新。");
+    private JSONObject ready(String op, Item item, long offset, String prefix)
+            throws IOException, JSONException, InterruptedException {
+        start(op, item, offset, prefix);
+        JSONObject reply = expect("ready");
+        if (number(reply, "size") != item.size) throw new Problem("电脑上的文件已变化，请刷新。");
+        return reply;
+    }
+
+    static MessageDigest sha256() throws IOException {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
@@ -175,52 +205,147 @@ final class FileTransfer extends WebSocketListener implements AutoCloseable {
         return done;
     }
 
+    private void send(JSONObject message) throws IOException {
+        if (cancelled || !socket.send(message.toString())) throw new IOException();
+    }
+
+    private String health() {
+        return media == null ? "good" : media.read(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()));
+    }
+
+    // Prefix validation also seeds the full-file digest. Do not assume the
+    // platform's SHA-256 provider supports cloning a MessageDigest.
+    private String prefix(InputStream input, long offset, MessageDigest full, Progress progress) throws IOException {
+        if (offset == 0) return "";
+        progress.checking(offset);
+        MessageDigest partial = sha256();
+        byte[] data = new byte[CHUNK];
+        while (offset > 0) {
+            int count = (int)Math.min(offset, CHUNK);
+            readFully(input, data, count);
+            full.update(data, 0, count);
+            partial.update(data, 0, count);
+            offset -= count;
+        }
+        return AuthProof.hex(partial.digest(), 32);
+    }
+
     void get(Item item, OutputStream temp, Progress progress) throws IOException, JSONException, InterruptedException {
-        MessageDigest digest = ready("get", item);
-        long received = 0;
+        get(item, temp, null, progress);
+    }
+
+    void get(Item item, RandomAccessFile temp, Progress progress) throws IOException, JSONException, InterruptedException {
+        get(item, Channels.newOutputStream(temp.getChannel()), temp, progress);
+    }
+
+    private void get(Item item, OutputStream temp, RandomAccessFile cached, Progress progress)
+            throws IOException, JSONException, InterruptedException {
+        long proposed = 0;
+        String hash = "";
+        MessageDigest digest = sha256();
+        if (resumable && cached != null) {
+            proposed = cached.length();
+            if (proposed > item.size) proposed = 0;
+            if (proposed != item.size) proposed -= proposed % CHUNK;
+            cached.seek(0);
+            hash = prefix(Channels.newInputStream(cached.getChannel()), proposed, digest, progress);
+        }
+        JSONObject reply = ready("get", item, proposed, hash);
+        long offset = resumable ? number(reply, "offset") : 0;
+        if (offset != 0 && offset != proposed) throw new IOException();
+        if (offset == 0) digest.reset();
+        if (cached != null) {
+            cached.setLength(offset);
+            cached.seek(offset);
+        }
+        progress.started(offset, item.size);
+        long received = offset;
         while (received < item.size) {
-            Object data = next();
-            if (!(data instanceof ByteString bytes) || bytes.size() > item.size - received) throw new IOException();
+            Object data = next(25);
+            if (!(data instanceof ByteString bytes) || bytes.size() > item.size - received
+                    || (resumable && bytes.size() != Math.min(CHUNK, item.size - received))) throw new IOException();
             digest.update(bytes.asByteBuffer());
             bytes.write(temp);
             received += bytes.size();
+            if (resumable && received < item.size && (received - offset) % WINDOW == 0) {
+                send(new JSONObject().put("type", "ack").put("bytes", received).put("health", health()));
+            }
             progress.report(received, item.size);
         }
         finish(AuthProof.hex(digest.digest(), 32));
     }
 
+    private void readFully(InputStream input, byte[] data, int count) throws IOException {
+        for (int pos = 0; pos < count;) {
+            if (cancelled) throw new IOException();
+            int read;
+            try { read = input.read(data, pos, count - pos); }
+            catch (IOException | RuntimeException failure) { throw new Problem("文件读取失败，请先下载到手机再重试。"); }
+            if (read <= 0) throw new Problem("文件读取不完整，请重新选择。");
+            pos += read;
+        }
+    }
+
     String put(Item item, InputStream input, Progress progress) throws IOException, JSONException, InterruptedException {
-        MessageDigest digest = ready("put", item);
+        return put(item, input, progress, null);
+    }
+
+    String put(Item item, InputStream input, Progress progress, Reopen reopen)
+            throws IOException, JSONException, InterruptedException {
+        JSONObject reply = ready("put", item, 0, "");
+        MessageDigest digest = sha256();
+        long offset = resumable ? number(reply, "offset") : 0;
+        if (offset < 0 || offset > item.size || (offset != item.size && offset % CHUNK != 0)) throw new IOException();
+        if (resumable) {
+            String expected = text(reply, "prefix");
+            if (offset == 0 ? !expected.isEmpty() : !expected.matches("[0-9a-f]{64}")) throw new IOException();
+            if (!expected.equals(prefix(input, offset, digest, progress))) {
+                // Same filename and length but different contents. A provider may
+                // expose a non-seekable pipe, so reopen the user-granted URI.
+                if (reopen == null) throw new IOException();
+                input.close();
+                try (InputStream fresh = reopen.open()) {
+                    if (fresh == null) throw new IOException();
+                    return upload(item, fresh, progress, 0, sha256());
+                }
+            }
+        }
+        return upload(item, input, progress, offset, digest);
+    }
+
+    private String upload(Item item, InputStream input, Progress progress, long offset, MessageDigest digest)
+            throws IOException, JSONException, InterruptedException {
+        if (resumable) send(new JSONObject().put("type", "start").put("offset", offset));
+        progress.started(offset, item.size);
         byte[] data = new byte[CHUNK];
-        long sent = 0;
-        long nextSend = System.nanoTime();
+        FilePacing rate = new FilePacing(health());
+        long sent = offset;
+        long nextSend = System.nanoTime(), windowStart = nextSend;
         while (sent < item.size) {
             int count = (int) Math.min(CHUNK, item.size - sent);
-            for (int pos = 0; pos < count;) {
-                if (cancelled) throw new IOException();
-                int read;
-                try { read = input.read(data, pos, count - pos); }
-                catch (IOException | RuntimeException failure) { throw new Problem("文件读取失败，请先下载到手机再重试。"); }
-                if (read <= 0) throw new Problem("文件读取不完整，请重新选择。");
-                pos += read;
-            }
+            readFully(input, data, count);
             digest.update(data, 0, count);
-            // Pace within each ACK window as well. Never catch up with a
-            // burst after a slow source or a delayed acknowledgement.
             long wait = nextSend - System.nanoTime();
             if (wait > 0) TimeUnit.NANOSECONDS.sleep(wait);
             if (cancelled || !socket.send(ByteString.of(data, 0, count))) throw new IOException();
-            nextSend = System.nanoTime() + CHUNK_NS;
+            long queued = System.nanoTime();
             sent += count;
-            if (sent < item.size && sent % WINDOW == 0 && number(expect("ack"), "bytes") != sent)
-                throw new IOException();
+            if (sent < item.size && (sent - offset) % WINDOW == 0) {
+                JSONObject ack = expect("ack");
+                if (number(ack, "bytes") != sent) throw new IOException();
+                if (resumable) {
+                    long now = System.nanoTime();
+                    rate.ack(now - windowStart, WINDOW, now - queued, health(), ack.optString("health", "good"));
+                    windowStart = now;
+                }
+            }
+            nextSend = queued + (resumable ? rate.intervalNs(count) : LEGACY_INTERVAL_NS);
             progress.report(sent, item.size);
         }
         if (cancelled) throw new IOException();
         if (input.read() != -1) throw new Problem("文件大小已变化，请重新选择。");
         String hash = AuthProof.hex(digest.digest(), 32);
-        if (cancelled || !socket.send(new JSONObject().put("type", "finish").put("sha256", hash).toString()))
-            throw new IOException();
+        send(new JSONObject().put("type", "finish").put("sha256", hash));
         return new Item(text(finish(hash), "name"), item.size).name;
     }
 

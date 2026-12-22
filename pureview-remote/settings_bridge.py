@@ -5,22 +5,28 @@ import json
 import logging
 from multiprocessing.connection import Pipe
 import os
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import subprocess
 import sys
 import threading
+import time
 
 from paths import RESOURCE_DIR, is_frozen
 
 log = logging.getLogger("pureview.settings")
 _LIMIT = 65536
+MAX_DROP_FILES = 32
 
 
-def send(pipe, data):
+def _encode(data):
     raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(raw) > _LIMIT:
         raise ValueError("Settings message too large")
-    pipe.send_bytes(raw)
+    return raw
+
+
+def send(pipe, data):
+    pipe.send_bytes(_encode(data))
 
 
 def read(pipe):
@@ -65,14 +71,28 @@ class SettingsSession:
         self.initial = initial
         self._status = status
         self._commands = Queue(maxsize=32)
+        self._outbox = Queue(maxsize=32) if files else None
         self._stop = threading.Event()
         self.ready = threading.Event()
         self.failed = False
         self.proc = None
-        self.worker = threading.Thread(target=self._serve, name="F8-bridge", daemon=True)
+        self._label = "Files" if files else "F8"
+        self.worker = threading.Thread(target=self._serve, name=self._label + "-bridge", daemon=True)
 
     def start(self):
         self.worker.start()
+
+    def notify_files(self, paths=()):
+        """Queue a local drop even while the file window is starting."""
+        if (self._outbox is None or self._stop.is_set() or len(paths) > MAX_DROP_FILES
+                or sum(map(len, paths)) > _LIMIT):
+            return False
+        try:
+            message = {"op": "drop", "paths": list(paths)} if paths else {"op": "focus"}
+            self._outbox.put_nowait(_encode(message))
+        except (Full, ValueError):
+            return False
+        return True
 
     def pump(self, dispatch):
         # Only the SDL thread may change audio or send viewer controls.
@@ -105,16 +125,34 @@ class SettingsSession:
                     self.proc = (_launch(child.fileno(), "--viewer-files") if self.files
                                  else _launch(child.fileno()))
                 send(parent, self.initial)
+                next_sample = 0
                 while not self._stop.is_set():
+                    if self.files and self.ready.is_set():
+                        # Only the bridge writes to the child. A busy Tk window
+                        # must never block presentation or input in SDL.
+                        for _ in range(8):
+                            try:
+                                raw = self._outbox.get_nowait()
+                            except Empty:
+                                break
+                            parent.send_bytes(raw)
+                        now = time.monotonic()
+                        if now >= next_sample:
+                            sample = self._status()
+                            if sample and sample.get("op") == "status":
+                                send(parent, sample)
+                            next_sample = now + 0.4
                     if not parent.poll(0.08):
                         if self.proc.poll() is not None:
                             break
                         continue
                     message = read(parent)
-                    if message == {"op": "status"}:
-                        send(parent, self._status())
-                    elif message == {"op": "ready"}:
+                    if message == {"op": "ready"}:
                         self.ready.set()
+                    elif self.files:
+                        continue
+                    elif message == {"op": "status"}:
+                        send(parent, self._status())
                     else:
                         self._commands.put_nowait(message)
         except EOFError:
@@ -122,7 +160,7 @@ class SettingsSession:
         except Exception as exc:
             if not self._stop.is_set():
                 self.failed = True
-                log.warning("F8 channel closed (%s)", type(exc).__name__)
+                log.warning("%s channel closed (%s)", self._label, type(exc).__name__)
         finally:
             if self.proc is not None:
                 try:
@@ -132,4 +170,4 @@ class SettingsSession:
                     code = self.proc.wait(timeout=1)
                 if not self._stop.is_set() and (code or not self.ready.is_set()):
                     self.failed = True
-                    log.warning("F8 window exited (0x%08X)", code & 0xFFFFFFFF)
+                    log.warning("%s window exited (0x%08X)", self._label, code & 0xFFFFFFFF)

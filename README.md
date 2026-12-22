@@ -2,19 +2,24 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.0/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.0](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.0/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.8.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.1/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
 
-## v2.8.0 · 智能预连接与双向文件收发
+## v2.8.1 · 独立文件传输、拖放和断点续传
 
 **升级** 请先从系统托盘完全退出被控电脑上的旧版，替换 EXE 并重新开启服务，再升级控制端。原有同账号信任、连接密码和授权码仍可使用。新功能需要双方都更新。
 
+- **只传文件** 在 Windows「手动连接」依次输入设备码和授权码或连接密码，点击右侧「文件传输」。只建立已验证的加密文件会话，不启动桌面、音频、剪贴板或键鼠控制。
+- **远控中收发** Windows 远控窗口顶部有「文件传输」按钮，支持直接从资源管理器拖入文件。安卓打开远控侧边菜单，点顶部的「文件传输」。
+- **断点续传** 中断后重新连接并选中原文件，核对已有部分后继续。内容不匹配时从头传。Windows 支持暂停和继续。电脑端同名文件自动编号。
+- **动态调速** 新协议根据文件传输确认、延迟和画面状态调整发送节奏。线路拥堵时优先让出带宽，稳定后逐步加速。每个会话同时传一个文件，单个最多 8 GiB。
+- **被控电脑** 在「本机设备 → 文件收发」管理开关和专用文件夹。**已验证的设备均能下载「发送」文件夹中的普通文件**，请只放打算分享的文件，用完移走。详见 [Windows 说明](pureview-remote/README.md#文件收发) 和 [手机说明](android/README.md#文件收发)。
+
+## v2.8.0 · 智能预连接
+
 - **智能预连接** 主界面为最近使用的一台同账号信任设备提前准备组网。看到「已就绪」即可点击连接。预连接期间没有桌面、音频或文件传输。点击后仍需验证，线路失效时可以重新组网。「已就绪」不保证最终走 P2P。
 - **资源控制** Windows 在主窗口显示时工作，组网就绪后最多空闲 120 秒，最小化或收至托盘时释放。可在「节点设置」关闭。安卓在前台设备列表最多预连 30 秒，默认不使用移动数据或计费网络，可在「设置 → 智能预连接」调整。
-- **Windows 控制端** 连接后按 **Ctrl+Shift+F** 或打开「F8 → 文件收发」。安卓点远控悬浮菜单里的「文件」。选择本机文件可发到被控电脑，点选对方发送列表中的文件可接收到本机。
-- **被控电脑** 点主窗口「文件收发」打开 `%USERPROFILE%\PureView Remote` 下的「发送」或「接收」文件夹。**所有通过远控验证的控制端都可以下载「发送」中的普通文件**，请只放打算分享的文件，用完移走。可在此关闭收发。
-- **传输限制** 使用现有 HTTPS 端口的独立加密连接，无需 OneDrive 或额外开放端口。每个会话同时传一个文件，单个最多 8 GiB，目标上限约 1 MiB/s。接收前校验 SHA-256，电脑端同名文件自动编号。支持取消，中断后需重新传输。详见 [Windows 说明](pureview-remote/README.md#文件收发) 和 [手机说明](android/README.md#文件收发)。
 
 ## v2.7.4 · 缩短信任设备的首帧等待
 
@@ -118,7 +123,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑和安卓手机也更新到 v2.8.0，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
+2. 另一台电脑和安卓手机也更新到 v2.8.1，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 首次验证和重新验证时，软件通过微软返回的账号身份核对请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -157,7 +162,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.0 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.1 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -260,13 +265,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 在本页顶部更新版本说明和下载链接。发布流程会自动链接到对应标签下的说明，无需为每个版本修改工作流。
 
-更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.1`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.1`，再点击 **Run workflow**。留空只做构建检查。
+更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.2`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.2`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.8.1
-git push origin refs/tags/v2.8.1
+git tag v2.8.2
+git push origin refs/tags/v2.8.2
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立作业用 EXE 的 SHA-256 生成 GitHub 构建证明。证明成功后，发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

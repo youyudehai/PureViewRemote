@@ -58,6 +58,17 @@ class KeyTests(unittest.TestCase):
 
             async def approve():
                 key = public_key_hex(Ed25519PrivateKey.generate())
+                pending = asyncio.create_task(app._handle_approval_async("laptop", "127.0.0.1", key,
+                                                                         files_only=True))
+                await asyncio.sleep(0)
+                app.root.update()
+                self.assertIn("文件传输", app._approval_window.title())
+                buttons = [btn.cget("text") for row in app._approval_window.winfo_children()
+                           for btn in row.winfo_children() if isinstance(btn, gui_app.tk.Button)]
+                self.assertCountEqual(buttons, ["允许本次传输", "拒绝"])
+                click(app._approval_window, "允许本次传输")
+                self.assertTrue(await asyncio.wait_for(pending, 2))
+                app.host._trust_device_async.assert_not_awaited()
                 pending = asyncio.create_task(app._handle_approval_async("laptop", "127.0.0.1", key))
                 await asyncio.sleep(0)
                 app.root.update()

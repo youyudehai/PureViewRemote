@@ -372,6 +372,7 @@ class _DeviceRow(Surface):
 
 class PureViewGUI:
     _preconnect = None
+    _files_only = False
 
     def __init__(self) -> None:
         enable_dpi_awareness()
@@ -672,7 +673,7 @@ class PureViewGUI:
             stacked = narrow
             area.columnconfigure(1, weight=0 if narrow else 1, uniform="" if narrow else "card")
             left.grid_configure(padx=(0, 0 if narrow else p(10)))
-            right.grid(row=int(narrow), column=int(not narrow), sticky="new",
+            right.grid(row=int(narrow), column=int(not narrow), sticky="nsew",
                        padx=(0 if narrow else p(10), 0), pady=(p(14) if narrow else 0, 0))
 
         arrange()
@@ -854,7 +855,7 @@ class PureViewGUI:
     def _build_client_card(self, parent) -> None:
         p = self._px
         pad = tk.Frame(parent, bg=CARD)
-        pad.pack(fill="both", expand=True, padx=p(20), pady=p(18))
+        pad.pack(fill="both", expand=True, padx=p(20), pady=(p(16), p(12)))
         heading = tk.Frame(pad, bg=CARD)
         heading.pack(fill="x")
         title = tk.Frame(heading, bg=CARD)
@@ -874,7 +875,7 @@ class PureViewGUI:
                 methods.pack_configure(side="right", fill="none", pady=0)
 
         heading.bind("<Configure>", fit_methods)
-        target, credentials = self._columns(pad)
+        target, launch = self._columns(pad)
         row = tk.Frame(target, bg=CARD, height=p(26))
         row.pack(fill="x", pady=(0, p(6)))
         self._caption(row, "对方设备码", size=10, bold=True, fg=TEXT).pack(side="left")
@@ -893,6 +894,8 @@ class PureViewGUI:
             btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=32, padx=14, bold=True)
             btn.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
             self._methods[key] = btn
+        credentials = tk.Frame(target, bg=CARD)
+        credentials.pack(fill="x", pady=(p(11), 0))
         credentials.columnconfigure(0, weight=1)
         self._manual_fields = tk.Frame(credentials, bg=CARD)
         self._manual_fields.grid(row=0, column=0, sticky="ew")
@@ -923,46 +926,50 @@ class PureViewGUI:
         self._caption(self._progress_field, "连接状态", size=10, bold=True, fg=TEXT).pack(anchor="w", pady=(p(3), 0))
         self._change_login_method()
 
-        sizing, launch = self._columns(pad)
-        choices = Surface(sizing, fill=INPUT_BG, radius=9, edge=None)
-        choices.pack(fill="x")
+        sizing = tk.Frame(launch, bg=CARD, height=p(26))
+        sizing.pack(fill="x", pady=(0, p(6)))
+        sizing.pack_propagate(False)
+        self._caption(sizing, "远控分辨率", size=10, bold=True, fg=TEXT).pack(side="left")
+        self._caption(sizing, "仅缩放画面，不改变桌面布局", size=8).pack(side="right")
+        choices = Surface(launch, fill=INPUT_BG, radius=9, edge=None)
+        choices.pack(fill="both", expand=True)
         choices.columnconfigure((0, 1, 2), weight=1, uniform="size")
+        choices.rowconfigure(0, weight=1)
         self._resolution_buttons = {}
         sizes = (("last", "上次设置"), ("remote", "被控端原画"), ("controller", "适配控制端"))
         for i, (key, label) in enumerate(sizes):
             option = self._action(choices, label, lambda mode=key: self._select_resolution(mode), pixels=38, padx=4, radius=9)
-            option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="ew")
+            option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="nsew")
             self._resolution_buttons[key] = option
         self._select_resolution("last", notify=False)
 
+        actions = tk.Frame(launch, bg=CARD)
+        actions.pack(fill="both", expand=True, pady=(p(11), 0))
+        actions.columnconfigure((0, 1), weight=1, uniform="action")
+        actions.rowconfigure(0, weight=1)
         self.btn_connect = self._action(
-            launch,
-            "连接电脑",
-            self._on_connect_click,
-            fill=PRIMARY,
-            fg="white",
-            hover=PRIMARY_HOVER,
-            size=11,
-            bold=True,
-            pixels=46,
-            radius=12,
-            symbol="arrow",
+            actions, "连接电脑", self._on_connect_click, fill=PRIMARY, hover=PRIMARY_HOVER, fg="white",
+            size=11, bold=True, pixels=78, radius=12, symbol="screen", stacked=True,
         )
-        self.btn_connect.pack(fill="x")
-        self._caption(sizing, "仅调整画面，不更改桌面分辨率", size=8).pack(anchor="w", pady=(p(7), 0))
+        self.btn_transfer = self._action(
+            actions, "文件传输", lambda: self._on_connect_click(files_only=True), fill="#283b70", fg=ACCENT,
+            size=11, bold=True, pixels=78, radius=12, symbol="link", stacked=True,
+        )
+        self.btn_connect.grid(row=0, column=0, sticky="nsew", padx=(0, p(6)))
+        self.btn_transfer.grid(row=0, column=1, sticky="nsew", padx=(p(6), 0))
+
         # Use the same live status for manual validation, account progress and
         # a running tunnel. During a connection it replaces the secret field.
-        self._status_parent = launch
         self.lbl_client_status = self._caption(
-            pad, "优先直连，自动切换中继", anchor="w", justify="left", width=1, wraplength=p(245)
+            pad, "文件传输无需打开远程桌面", anchor="w", justify="left", width=1, wraplength=p(245)
         )
-        self.lbl_client_status.pack(in_=launch, fill="x", pady=(p(7), 0))
+        self.lbl_client_status.pack(fill="x", pady=(p(7), 0))
 
         def fit_status(event):
             if event.width > 1 and event.width != self.lbl_client_status["wraplength"]:
                 self.lbl_client_status.configure(wraplength=event.width)
 
-        launch.bind("<Configure>", fit_status)
+        self.lbl_client_status.bind("<Configure>", fit_status)
 
     def _select_resolution(self, mode, *, notify=True):
         # A fresh click, even on the same option, is for the next launch.
@@ -981,7 +988,18 @@ class PureViewGUI:
     def _connection_view(self, active, *, account=False):
         # Keep the cancellation button in its usual position. An in-progress
         # account request can still be cancelled by choosing either manual tab.
-        self._client_title.configure(text="远程连接" if active else "手动连接")
+        transferring = active and self._files_only
+        title = "文件传输" if transferring else "远程连接"
+        self._client_title.configure(text=title if active else "手动连接")
+        for button in self._resolution_buttons.values():
+            button.style(enabled=not transferring)
+        self.btn_connect.style(text="连接电脑", fill=CARD_ALT if transferring else PRIMARY,
+                               hover=PRIMARY_HOVER, symbol="screen", enabled=not transferring)
+        self.btn_transfer.style(text="文件传输", fill="#283b70" if not active else CARD_ALT,
+                                hover="#2a3856", fg=ACCENT, symbol="link", enabled=not active or transferring)
+        if active:
+            button = self.btn_transfer if transferring else self.btn_connect
+            button.style(text="取消连接", fill=DANGER, hover="#e05868", fg="white", symbol="stop")
         self.lbl_client_status.pack_forget()
         locked = active and self.client_tunnel is not None
         self._paste_button.style(enabled=not locked)
@@ -1000,7 +1018,7 @@ class PureViewGUI:
         else:
             self._progress_field.grid_remove()
             self._manual_fields.grid()
-            self.lbl_client_status.pack(in_=self._status_parent, fill="x", pady=(self._px(7), 0))
+            self.lbl_client_status.pack(fill="x", pady=(self._px(7), 0))
         for mode, button in self._methods.items():
             selected = not account and mode == self.var_method.get()
             button.style(fill="#2a3e65" if selected else INPUT_BG, fg=ACCENT if selected else MUTED,
@@ -1106,7 +1124,8 @@ class PureViewGUI:
 
         self.root.after(0, _update)
 
-    async def _handle_approval_async(self, client_name: str, remote_ip: str, public_key: str = "") -> bool:
+    async def _handle_approval_async(self, client_name: str, remote_ip: str, public_key: str = "",
+                                     *, files_only: bool = False) -> bool:
         """Display one time-limited request. A cancelled connection closes its prompt."""
         loop = asyncio.get_running_loop()
         decision = loop.create_future()
@@ -1126,15 +1145,17 @@ class PureViewGUI:
             self._show_window()
             dialog = tk.Toplevel(self.root, bg=CARD)
             self._approval_window = dialog
-            dialog.title("PureView · 远程控制请求")
+            dialog.title("PureView · 文件传输请求" if files_only else "PureView · 远程控制请求")
             dialog.transient(self.root)
             dialog.resizable(False, False)
             dialog.attributes("-topmost", True)
             name = " ".join(client_name.split())[:48]
+            question = ("允许此设备通过专用文件夹收发文件吗？\n仅限本次传输，无法查看或控制桌面。"
+                        if files_only else "允许此设备查看并控制你的电脑吗？")
             tk.Label(dialog, bg=CARD, fg=TEXT, padx=24, pady=18, font=(FONT_FAMILY, 11),
-                     text=f"允许此设备查看并控制你的电脑吗？\n\n设备名  {name}\n来源  {remote_ip}",
+                     text=f"{question}\n\n设备名  {name}\n来源  {remote_ip}",
                      justify="left", wraplength=360).pack(anchor="w")
-            can_trust = valid_public_key(public_key)
+            can_trust = not files_only and valid_public_key(public_key)
             if can_trust:
                 tk.Label(dialog, bg=CARD, fg=MUTED, padx=24, pady=6, font=(FONT_FAMILY, 9),
                          text=f"设备指纹  {fingerprint(public_key)}\n长期授权后，此设备凭有效授权码重连时不再弹窗。",
@@ -1167,7 +1188,8 @@ class PureViewGUI:
             if can_trust:
                 self._make_btn(row, "允许并长期授权", lambda: finish("trust"), bg=PRIMARY,
                                hover=PRIMARY_HOVER).pack(side="right", padx=(8, 0))
-            self._make_btn(row, "允许本次连接", lambda: finish(True)).pack(side="right")
+            self._make_btn(row, "允许本次传输" if files_only else "允许本次连接",
+                           lambda: finish(True)).pack(side="right")
             deny = self._make_btn(row, "拒绝", finish, bg=DANGER, hover="#dc2626")
             deny.pack(side="right", padx=10)
             deny.focus_set()
@@ -1175,7 +1197,7 @@ class PureViewGUI:
 
         self.root.after(0, ask)
         result = await asyncio.wait_for(decision, timeout=33)
-        if result == "trust" and valid_public_key(public_key):
+        if result == "trust" and not files_only and valid_public_key(public_key):
             trusted = await self.host._trust_device_async(public_key, client_name)
             self.root.after(0, self._sync_access)
             return trusted
@@ -1691,9 +1713,8 @@ class PureViewGUI:
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))
         self._connection_view(True, account=True)
-        self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
 
-    def _on_connect_click(self) -> None:
+    def _on_connect_click(self, *, files_only=False) -> None:
         center = getattr(self, "_device_center", None)
         if center and center.connecting:
             center.cancel_connection()
@@ -1735,9 +1756,9 @@ class PureViewGUI:
         self._pending_history = (
             None if is_direct_addr else (did, method, code if self.var_remember.get() else "")
         )
-        self._start_tunnel(did, code, use_password)
+        self._start_tunnel(did, code, use_password, files_only=files_only)
 
-    def _start_tunnel(self, did, code, use_password, *, account=None, attempt=None):
+    def _start_tunnel(self, did, code, use_password, *, account=None, attempt=None, files_only=False):
         extra = {}
         self._account_session = (attempt.login, did) if attempt else None
         self._quick_attempt = attempt if attempt and attempt.resume else None
@@ -1752,7 +1773,9 @@ class PureViewGUI:
                 extra.update(account_trust=attempt.proof(),
                              on_account_trusted=lambda: attempt.confirm(service))
             self.var_target_id.set(format_device_id(did))
-        self._resolution_submitted = getattr(self, "_resolution_override", False)
+        if files_only:
+            extra["files_only"] = True
+        self._resolution_submitted = not files_only and getattr(self, "_resolution_override", False)
         client = EasyTierClientTunnel(
             **extra,
             device_id=did,
@@ -1770,8 +1793,8 @@ class PureViewGUI:
         )
         prepared = self._preconnect.take(client, attempt) if self._preconnect else None
         self.client_tunnel = prepared or client
+        self._files_only = files_only
         self._connection_view(True, account=bool(account))
-        self.btn_connect.style(text="取消连接", fill=DANGER, hover="#e05868", symbol="stop")
         self.var_target_pin.set("")
         self._saved_selection = None
         self.var_remember.set(False)
@@ -1782,14 +1805,15 @@ class PureViewGUI:
         self._account_session = self._quick_attempt = None
         self._pending_history = None
         self.client_tunnel = None
+        self._files_only = False
         self._connection_view(False)
-        self.btn_connect.style(text="连接电脑", fill=PRIMARY, hover=PRIMARY_HOVER, symbol="arrow")
 
     def _disconnect_client(self) -> None:
+        message = "已断开文件传输" if self._files_only else "已断开远程连接"
         if self.client_tunnel is not None:
             self.client_tunnel.cancel()
         self._reset_client()
-        self.lbl_client_status.configure(text="已断开远程连接", fg=themed(self.root, MUTED))
+        self.lbl_client_status.configure(text=message, fg=themed(self.root, MUTED))
 
     def _client_status_from_thread(self, state: str, msg: str, source: EasyTierClientTunnel) -> None:
         colors = {
@@ -1815,7 +1839,8 @@ class PureViewGUI:
                 # selection made while this viewer was waiting for approval.
                 if self._resolution_submitted:
                     self._select_resolution("last", notify=False)
-                self.btn_connect.style(text="断开连接", fill=DANGER, hover="#e05868", symbol="stop")
+                button = self.btn_transfer if self._files_only else self.btn_connect
+                button.style(text="断开连接")
                 pending, self._pending_history = self._pending_history, None
                 if pending:
                     self._write_history(*pending)
