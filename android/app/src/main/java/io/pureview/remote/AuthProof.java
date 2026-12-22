@@ -19,6 +19,7 @@ final class AuthProof implements AutoCloseable {
     private char[] secret;
     private String publicKey;
     private boolean started;
+    private final AccountTrust trust;
 
     /** Internal transfer between the verified account grant and one foreground session.
      * Never accept a pasted token, a LAN target or an unpinned first-contact preview. */
@@ -29,6 +30,13 @@ final class AuthProof implements AutoCloseable {
     }
 
     AuthProof(Pairing target, String mode, String value) {
+        this(target, mode, value, null);
+    }
+
+    AuthProof(Pairing target, String mode, String value, AccountTrust trust) {
+        if (trust != null && (!"account".equals(mode) || target == null || !trust.deviceId.equals(target.deviceId)))
+            throw new IllegalArgumentException("请重新验证账号。");
+        this.trust = trust;
         if ("account".equals(mode)) {
             if (!validAccount(target, value)) {
                 throw new IllegalArgumentException("本次账号授权无效，请刷新设备列表后重试。");
@@ -53,6 +61,9 @@ final class AuthProof implements AutoCloseable {
     }
 
     boolean isAccount() { return mode.equals("account"); }
+    AccountTrust trustResult(JSONObject msg) {
+        return trust != null && (trust.accepted(msg) || trust.rejected(msg)) ? trust : null;
+    }
     boolean requiresProof() { return isAccount() || mode.equals("password"); }
 
     private JSONObject request() throws JSONException {
@@ -64,6 +75,8 @@ final class AuthProof implements AutoCloseable {
     private JSONObject proofRequest() throws JSONException {
         JSONObject result = request().put("proof_mode", mode);
         if (isAccount()) result.put("public_key", publicKey);
+        if (trust != null && !trust.resuming())
+            result.put("trust_key", trust.publicKey).put("trust_sig", trust.signature);
         return result;
     }
 
@@ -81,7 +94,7 @@ final class AuthProof implements AutoCloseable {
         }
         if (requiresProof()) return proofRequest();
         // An attended PIN or QR login uses the existing host approval policy.
-        // There is no durable Android device identity to offer for long-term trust.
+        // Same-account trust credentials never apply to this path.
         try {
             return request().put(mode, new String(secret));
         } finally {
@@ -168,16 +181,19 @@ final class AuthProof implements AutoCloseable {
     private String sign(char[] material, String nonce) throws GeneralSecurityException {
         byte[] seed = isAccount() ? accountSeed(material) : seed(material, deviceId);
         try {
-            Ed25519Signer signer = new Ed25519Signer();
-            signer.init(true, new Ed25519PrivateKeyParameters(seed, 0));
-            byte[] message = ("PureViewRemote/v1|" + mode + "|" + deviceId + "|" + nonce)
-                    .getBytes(StandardCharsets.UTF_8);
-            signer.update(message, 0, message.length);
-            byte[] signature = signer.generateSignature();
-            return hex(signature, signature.length);
+            return signBytes(seed, "PureViewRemote/v1|" + mode + "|" + deviceId + "|" + nonce);
         } finally {
             Arrays.fill(seed, (byte)0);
         }
+    }
+
+    static String signBytes(byte[] seed, String text) {
+        Ed25519Signer signer = new Ed25519Signer();
+        signer.init(true, new Ed25519PrivateKeyParameters(seed, 0));
+        byte[] message = text.getBytes(StandardCharsets.UTF_8);
+        signer.update(message, 0, message.length);
+        byte[] signature = signer.generateSignature();
+        return hex(signature, signature.length);
     }
 
     @Override public synchronized void close() {

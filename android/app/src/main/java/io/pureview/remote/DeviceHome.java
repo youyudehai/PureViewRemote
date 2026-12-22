@@ -222,7 +222,8 @@ final class DeviceHome extends LinearLayout {
         // Presence is only advisory. Even a stale offline report must never block a connection.
         boolean offline = state == DevicePresence.State.OFFLINE;
         int text = offline ? theme.accent : 0xffffffff;
-        TextView connect = ui.button(device.conflict ? "核对" : "连接", offline ? theme.tint : theme.primary, text,
+        String action = device.conflict ? "核对" : directory.hasTrust(device) ? "快连" : "连接";
+        TextView connect = ui.button(action, offline ? theme.tint : theme.primary, text,
                 () -> directory.choose(device, device.preferred()));
         connect.setContentDescription(connect.getText() + " · " + device.name);
         connect.setMinWidth(dp(compact() ? 58 : 80));

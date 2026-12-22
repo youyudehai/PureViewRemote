@@ -31,6 +31,8 @@ appearance.txt
 *.pvlink
 onedrive.bin
 onedrive.lock
+onedrive.*-trust.bin
+onedrive.*-trust.lock
 
 # Android local SDK, build caches, signed outputs and private keys
 .gradle/

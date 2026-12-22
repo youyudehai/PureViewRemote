@@ -10,6 +10,10 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--viewer-se
     from viewer_settings import run_panel
     raise SystemExit(run_panel(int(sys.argv[2])))
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--viewer"]:
+    from native_viewer import main as run_viewer
+    raise SystemExit(run_viewer(sys.argv[2:]))
+
 import asyncio
 import logging
 import os
@@ -1206,7 +1210,7 @@ class PureViewGUI:
         self.var_unattended.set(password or legacy)
         self.chk_unattended.configure(text="随机码直连" if legacy else "密码无人值守")
         self.btn_password.style(text="更改连接密码" if password else "设置连接密码")
-        self.btn_trust.style(text=f"长期授权 ({len(self.config.trusted_devices)})")
+        self.btn_trust.style(text="长期授权")
         for button in (self.btn_refresh, self.btn_custom):
             button.style(enabled=not password)
 
@@ -1217,28 +1221,44 @@ class PureViewGUI:
         dlg.resizable(False, False)
         tk.Label(dlg, text="已长期授权的控制端", bg=CARD, fg=TEXT,
                  font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=20, pady=(18, 6))
-        tk.Label(dlg, text="首次接入时选择「允许并长期授权」。重连仍需有效授权码或配对令牌。\n"
-                 "撤销后该设备需重新确认。已知连接密码的设备仍可以用密码登录。",
+        tk.Label(dlg, text="同账号快连会逐次验证设备。撤销后需重新通过 OneDrive 验证。\n"
+                 "授权码设备撤销后需重新确认。连接密码仍可单独使用。",
                  bg=CARD, fg=MUTED, justify="left", font=(FONT_FAMILY, 9)).pack(anchor="w", padx=20)
-        entries = list(self.config.trusted_devices)
-        devices = tk.Listbox(dlg, height=7, width=56, bg=INPUT_BG, fg=TEXT, selectbackground=PRIMARY,
+        grants = self._devices().monitor.grants
+        entries = [("同账号", item["key"], item["name"], time.strftime("%m-%d %H:%M", time.localtime(item["created"])))
+                   for item in grants.list_trusted()]
+        entries.extend(("授权码", item["public_key"], item["name"], "") for item in self.config.trusted_devices)
+        devices = tk.Listbox(dlg, height=7, width=66, bg=INPUT_BG, fg=TEXT, selectbackground=PRIMARY,
                              relief="flat", font=(MONO_FAMILY, 10), exportselection=False)
         devices.pack(fill="x", padx=20, pady=12)
-        for item in entries:
-            devices.insert(tk.END, f"  {fingerprint(item['public_key'])}    {item['name'][:20]}")
+        for method, key, name, when in entries:
+            devices.insert(tk.END, f"  {method}   {fingerprint(key)}   {when}   {name[:14]}")
         if not entries:
             devices.insert(tk.END, "  暂无长期授权设备")
 
         def revoke() -> None:
             if not entries or not devices.curselection() or self._changing_access:
                 return
-            selected = entries[devices.curselection()[0]]
+            method, key, name, _ = entries[devices.curselection()[0]]
+            account = method == "同账号"
+            impact = ("此设备的同账号会话将断开。重新通过 OneDrive 验证后仍可连接。"
+                      if account else "为立即生效，当前所有连接将断开。")
             if not messagebox.askyesno("撤销长期授权",
-                    f"确定撤销 {selected['name']} 的长期授权？为立即生效，当前所有连接将断开。",
+                    f"确定撤销 {name} 的{method}信任？\n{fingerprint(key)}\n\n{impact}",
                     parent=dlg, default="no"):
                 return
             dlg.destroy()
-            self._request_access_change(False, revoke=selected["public_key"])
+            if account:
+                def remove():
+                    try:
+                        removed = grants.revoke_trusted(key)
+                        notice = "已撤销该设备的同账号快连。" if removed else "信任记录已变化，请重新查看长期授权。"
+                    except Exception:
+                        notice = "无法保存撤销结果，请暂停被控服务并检查本机存储。"
+                    self._log_from_thread(notice)
+                threading.Thread(target=remove, name="Revoke-Account", daemon=True).start()
+            else:
+                self._request_access_change(False, revoke=key)
 
         row = tk.Frame(dlg, bg=CARD)
         row.pack(fill="x", padx=20, pady=(0, 16))
@@ -1641,6 +1661,7 @@ class PureViewGUI:
         self.lbl_client_status.configure(text=text, fg=themed(self.root, ACCENT))
 
     def _prepare_account(self, did):
+        self._account_started = time.perf_counter()
         self._pending_history = None
         self._change_login_method()
         self.var_target_id.set(format_device_id(did))
@@ -1691,11 +1712,20 @@ class PureViewGUI:
         )
         self._start_tunnel(did, code, use_password)
 
-    def _start_tunnel(self, did, code, use_password, *, account=None):
+    def _start_tunnel(self, did, code, use_password, *, account=None, attempt=None):
         extra = {}
+        self._account_session = (attempt.login, did) if attempt else None
+        self._quick_attempt = attempt if attempt and attempt.resume else None
         if account:
             self._pending_history = None
-            extra = dict(account_seed=account.seed, account_mesh=account.mesh)
+            extra = dict(account_seed=account.seed, account_mesh=account.mesh,
+                         account_started=getattr(self, "_account_started", None))
+            if attempt and attempt.resume:
+                extra["account_resume"] = True
+            elif attempt:
+                service = self._devices().service
+                extra.update(account_trust=attempt.proof(),
+                             on_account_trusted=lambda: attempt.confirm(service))
             self.var_target_id.set(format_device_id(did))
         self._resolution_submitted = getattr(self, "_resolution_override", False)
         client = EasyTierClientTunnel(
@@ -1722,6 +1752,7 @@ class PureViewGUI:
         client.start(auto_open_window=True)
 
     def _reset_client(self) -> None:
+        self._account_session = self._quick_attempt = None
         self._pending_history = None
         self.client_tunnel = None
         self._connection_view(False)
@@ -1738,6 +1769,7 @@ class PureViewGUI:
             "connecting": WARN,
             "connected": ACCENT,
             "authenticated": SUCCESS,
+            "first_frame": SUCCESS,
             "error": DANGER,
             "stopped": MUTED,
         }
@@ -1747,6 +1779,7 @@ class PureViewGUI:
                 return
             self.lbl_client_status.configure(text=msg, fg=themed(self.root, colors.get(state, MUTED)))
             if state == "authenticated":
+                self._quick_attempt = None
                 # Failed attempts retain the choice. Never consume a later
                 # selection made while this viewer was waiting for approval.
                 if self._resolution_submitted:
@@ -1755,6 +1788,11 @@ class PureViewGUI:
                 pending, self._pending_history = self._pending_history, None
                 if pending:
                     self._write_history(*pending)
+            elif state in ("account_rejected", "account_unreachable"):
+                attempt = getattr(self, "_quick_attempt", None)
+                self._reset_client()
+                if attempt:
+                    self._devices().retry_quick(attempt, msg, rejected=state == "account_rejected")
             elif state in ("error", "stopped"):
                 self._reset_client()
 

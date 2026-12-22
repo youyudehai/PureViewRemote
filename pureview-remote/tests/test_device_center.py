@@ -447,6 +447,72 @@ class DeviceCenterTests(unittest.TestCase):
             self.assertIsNone(g._pending_history)
             recall.assert_not_called()
 
+    def test_trusted_reconnect_while_refresh_pending_and_sign_out(self):
+        from account_access import Connection
+        import cloud_directory
+
+        g, dc = self.gui, self.center
+        g.host.running = False
+        records = cloud_directory.change(cloud_directory.change({}, FIRST, "家"), OTHER, "工作")
+        dc.service.local.write(dict(mode="account_graph", location=MICROSOFT_CLIENT_ID,
+                                    writer="a"*32, identity="owner", account="test", cache="fake",
+                                    sources=[], records=records, checked=1))
+        dc.service.load()
+        dc.state = dc.service.state
+        grant = Connection(OTHER, 9555, "a"*64, "b"*24)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with patch.object(self.module, "EasyTierClientTunnel") as start, \
+                patch("account_host.connect", return_value=grant) as cloud, \
+                patch.object(dc, "update_presence"), patch.object(dc, "_profile"):
+            dc._connect(OTHER)
+            self.drain()
+            options = start.call_args.kwargs
+            self.assertIn("trust_key", options["account_trust"])
+            self.assertTrue(options["on_account_trusted"]())
+            g._disconnect_client()
+            dc._run("refresh", lambda: release.wait(5), "refresh")
+            dc._connect(OTHER)
+            until = time.monotonic() + 3
+            while start.call_count < 2 and time.monotonic() < until:
+                g.root.update()
+                time.sleep(.01)
+            self.assertTrue(dc.busy)
+            self.assertEqual(start.call_count, 2)
+            options = start.call_args.kwargs
+            self.assertTrue(options["account_resume"])
+            self.assertNotEqual(options["account_seed"], grant.seed)
+            self.assertNotIn("account_trust", options)
+            cloud.assert_called_once()
+            release.set()
+            self.drain()
+            with patch("device_center.messagebox.askyesno", return_value=True):
+                dc._unlink()
+                self.drain()
+            self.assertIsNone(g.client_tunnel)
+            self.assertFalse(dc.state.mode)
+            self.assertFalse(dc.service.local.path.with_suffix(".controller-trust.bin").exists())
+
+    def test_account_revocation_is_distinct_from_code_approval(self):
+        g, dc = self.gui, self.center
+        done = threading.Event()
+        with patch.object(dc.monitor.grants, "list_trusted", return_value=[
+                dict(key="a"*64, name="Phone", created=1700000000)]), \
+                patch.object(dc.monitor.grants, "revoke_trusted", return_value=True) as revoke, \
+                patch.object(g, "_log_from_thread", side_effect=lambda _: done.set()), \
+                patch.object(g, "_request_access_change") as rotate, \
+                patch.object(self.module.messagebox, "askyesno", return_value=True):
+            g._show_trust_list()
+            dlg = next(w for w in g.root.winfo_children() if isinstance(w, self.module.tk.Toplevel))
+            entries = next(w for w in dlg.winfo_children() if isinstance(w, self.module.tk.Listbox))
+            self.assertIn("同账号", entries.get(0))
+            entries.selection_set(0)
+            actions = dlg.winfo_children()[-1].winfo_children()
+            actions[-1].invoke()
+            self.assertTrue(done.wait(3))
+            revoke.assert_called_once_with("a"*64)
+            rotate.assert_not_called()
+
     def test_account_connect_does_not_silently_downgrade_after_bad_metadata(self):
         from cloud_errors import UserSyncError
         g, dc = self.gui, self.center

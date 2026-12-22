@@ -31,6 +31,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     // pc is absent only during a first-time manual certificate preview.
     private Pairing pc;
     private final DeviceCode firstContact;
+    private final AccountTrust trust;
+    private final long startedAt;
+    private long firstFrameMs = -1;
     private final TouchController input;
     private final FrameLayout stage;
     private final TextureView screen;
@@ -61,12 +64,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private long statsStartMs, previousTexture = Long.MIN_VALUE;
     private int updates;
 
-    ControlScreen(MainActivity ui, Pairing pc, DeviceCode firstContact) {
+    ControlScreen(MainActivity ui, Pairing pc, DeviceCode firstContact, AccountTrust trust, long startedAt) {
         if ((pc == null) == (firstContact == null)) throw new IllegalArgumentException();
         this.ui = ui;
         defaults = SessionPreferences.read(ui);
         this.pc = pc;
         this.firstContact = firstContact;
+        this.trust = trust;
+        this.startedAt = startedAt;
         input = new TouchController(this);
         trackpad = defaults.trackpad;
         input.setTrackpad(trackpad);
@@ -152,7 +157,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.addView(deck, FILL, FILL);
         root.addView(new LandscapeFrame(stage, deck), FILL, FILL);
         message(pc == null ? "正在查找设备 " + firstContact.id + "…"
-                : pc.mesh ? "正在建立跨网连接…" : "正在连接局域网电脑…");
+                : resuming() ? "信任设备快连中…" : pc.mesh ? "正在建立跨网连接…" : "正在连接局域网电脑…");
     }
 
     boolean dismissPanel() {
@@ -282,8 +287,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             } catch (javax.net.ssl.SSLPeerUnverifiedException mismatch) {
                 active(() -> ui.disconnect(this, "电脑证书不匹配或无效，连接已停止。请核实设备和手机时间。电脑如更换了证书，请先向机主核实后重新配对。"));
             } catch (Exception failure) {
-                active(() -> ui.disconnect(this,
-                        "account".equals(method) ? "同账号验证通过，但跨网连接失败。请检查电脑端的被控服务和默认组网节点。"
+                active(() -> ui.connectionFailed(this,
+                        "account".equals(method) ? "跨网连接失败。请检查电脑端的被控服务和组网节点。"
                                 : "跨网连接失败。请核对设备码、授权码或连接密码、端口，并确认电脑已开启被控服务和默认组网节点。"));
             }
         }, "PureView-Link").start();
@@ -322,7 +327,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         message("正在核验证书和设备…");
         try {
             socket = pc.mesh ? new RemoteSession(pc, this, port, firstContact == null ? link : null) : new RemoteSession(pc, this);
-            socket.connect(method, secret);
+            socket.connect(method, secret, trust);
         } catch (IllegalArgumentException invalid) {
             ui.disconnect(this, "请重新配对并核对连接方式。");
         }
@@ -364,6 +369,12 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         stage.postDelayed(videoDeadline, 12_000);
         enableInput(false);
         screen.setOnTouchListener(null);
+    }
+
+    private boolean resuming() { return trust != null && trust.resuming(); }
+
+    @Override public void onTrustResult(AccountTrust result) {
+        if (result == trust) active(() -> ui.trustResult(result));
     }
 
     @Override public void onAuthenticated() {
@@ -409,7 +420,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     @Override public void onClosed(String reason) {
-        active(() -> ui.disconnect(this, reason));
+        active(() -> ui.connectionFailed(this, reason));
     }
 
     @Override public void onVideoSize(int w, int h) {
@@ -448,6 +459,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         String codec = video.config.optString("codec", "—").toUpperCase(Locale.ROOT);
         String info = sourceTitle() + " · " + (pc.mesh ? "跨网" : "局域网") + " · " + codec
                 + "\n" + metrics + "\n" + player.decoderLabel()
+                + (firstFrameMs < 0 ? "" : "\n" + (trust != null && trust.resuming() ? "信任快连 · " : "")
+                        + "连接到首帧 " + firstFrameMs + " ms")
                 + "\n\n" + video.hdr(elapsedRealtime())
                 + " · " + (video.runtime.optBoolean("native_nvenc") ? "原生 NVENC" : "普通编码")
                 + "\n" + bitrateState() + " · " + video.config.optInt("bitrate_mbps") + " Mbps"
@@ -698,6 +711,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) {}
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
+        if (authenticated && firstFrameMs < 0) firstFrameMs = elapsedRealtime() - startedAt;
         long stamp = texture.getTimestamp();
         if (stamp != previousTexture || stamp == 0) updates++;
         previousTexture = stamp;

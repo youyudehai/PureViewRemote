@@ -10,23 +10,44 @@ from cloud_errors import UserSyncError
 
 
 class Grants:
-    """Server checks only public keys, held until use, expiry or local revocation."""
+    """One-use grants and separate account-bound, revocable public keys.
+
+    Keep the hot packet path memory-only. Registry work runs separately from
+    the session lock, so DPAPI and file writes cannot block input or logout.
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._io = threading.Lock()
+        self._registry = None
+        self._clear(None)
+
+    def _clear(self, epoch):
+        self._epoch = epoch
         self._pending = {}
-        self._active = set()
-        self._epoch = None
+        # Bind each live session to its own response hash. A late close must
+        # not tear down a new session with the same trusted public key.
+        self._active = {}
+        self._trusted = set()
+        self._scope = None
+        self._check = None
+        self._generation = object()
 
     def __deepcopy__(self, memo):
         # AppConfig is copied for editing. Runtime fields are never serialized.
         return self
 
-    def reset(self, epoch=None):
+    def reset(self, epoch=None, *, service=None):
         with self._lock:
-            self._epoch = epoch
-            self._pending.clear()
-            self._active.clear()
+            self._clear(epoch)
+            if service is not None:
+                self._registry = self._profile(service)
+
+    @staticmethod
+    def _profile(service):
+        from host_trust import Registry
+        login = service.graph_login
+        return Registry(service.local.path, login) if login and service.local.path else None
 
     def current(self, epoch):
         with self._lock:
@@ -36,37 +57,175 @@ class Grants:
         # A worker finishing after a restart must not clear the new server's grants.
         with self._lock:
             if self._epoch == epoch:
-                self._epoch = None
-                self._pending.clear()
-                self._active.clear()
+                self._clear(None)
+
+    def publish(self, epoch, folder, marker, mesh, check):
+        """Only the live monitor may activate a registry after Graph verification."""
+        with self._io:
+            with self._lock:
+                registry = self._registry
+                if not registry or epoch != self._epoch:
+                    return
+            scope = registry.scope(folder, marker, mesh)
+            try:
+                devices = set(registry.read(scope))
+            except UserSyncError:
+                # A damaged trust file must never disable a normal cloud login.
+                devices, check = set(), None
+            with self._lock:
+                if self._epoch != epoch:
+                    return
+                if self._trusted - devices:
+                    self._generation = object()
+                for key, (_, enrolled) in list(self._active.items()):
+                    if enrolled and enrolled not in devices:
+                        self._active.pop(key)
+                self._scope, self._check, self._trusted = scope, check, devices
+
+    def pause(self, epoch):
+        with self._lock:
+            if epoch == self._epoch:
+                self._check = None
+                self._generation = object()
+
+    def list_trusted(self):
+        with self._lock:
+            registry, scope = self._registry, self._scope
+        if not registry:
+            return []
+        try:
+            return list(registry.read(scope).values())
+        except UserSyncError:
+            return []
+
+    def trusted_count(self):
+        with self._lock:
+            return len(self._trusted)
+
+    def revoke_trusted(self, key):
+        if not key:
+            return False
+        with self._io:
+            with self._lock:
+                registry = self._registry
+            if registry is None:
+                return False
+            removed = registry.remove(key)
+            with self._lock:
+                if self._registry is registry:
+                    self._generation = object()
+                    self._trusted.discard(key)
+                    for public, (_, enrolled) in list(self._active.items()):
+                        if enrolled == key:
+                            self._active.pop(public)
+            return removed
+
+    def clear_trusted(self, service=None):
+        """Call on logout and host removal. Pausing a server only resets leases."""
+        with self._io:
+            registry = self._profile(service) if service is not None else self._registry
+            if not registry:
+                return
+            with self._lock:
+                if self._registry and self._registry.owner == registry.owner:
+                    self._clear(None)
+                    self._registry = None
+            registry.remove()
 
     def issue(self, epoch, public):
         with self._lock:
             now = time.monotonic()
             self._pending = {k: v for k, v in self._pending.items() if v > now}
-            if not epoch or epoch != self._epoch or len(self._pending) >= 12:
+            if (not epoch or epoch != self._epoch or len(self._pending) >= 12
+                    or public in self._trusted or public in self._active):
                 raise UserSyncError("本机同账号连接已暂停，请稍后重试。")
             self._pending[public] = now + 90
 
-    def valid(self, key):
-        with self._lock:
-            return self._pending.get(key, 0) > time.monotonic()
+    def _authority(self, key):
+        if key not in self._active:
+            if self._pending.get(key, 0) > time.monotonic():
+                return self._epoch
+            if self._check and key in self._trusted and all(v[1] != key for v in self._active.values()):
+                return self._generation
+        return None
 
-    def consume(self, key):
+    def authority(self, key):
         with self._lock:
-            if self._pending.pop(key, 0) <= time.monotonic():
+            return self._authority(key)
+
+    def valid(self, key):
+        return self.authority(key) is not None
+
+    def unknown(self, key):
+        """A client may discard its key only after a definitive registry miss."""
+        with self._lock:
+            return (self._check is not None and key not in self._trusted
+                    and key not in self._pending and key not in self._active)
+
+    def consume(self, key, session=None, authority=None):
+        with self._lock:
+            current = self._authority(key)
+            if current is None or authority is not None and authority is not current:
                 return False
-            self._active.add(key)
+            if self._pending.pop(key, None) is not None:
+                self._active[key] = (session, "")
+            else:
+                self._active[key] = (session, key)
             return True
 
-    def active(self, key):
+    def resuming(self, key, session):
         with self._lock:
-            return key in self._active
+            return self._active.get(key) == (session, key)
 
-    def release(self, key):
+    def active(self, key, session=None):
         with self._lock:
-            self._active.discard(key)
-            self._pending.pop(key, None)
+            return key in self._active and (session is None or self._active[key][0] == session)
+
+    def release(self, key, session=None):
+        with self._lock:
+            if session is None or key in self._active and self._active[key][0] == session:
+                self._active.pop(key, None)
+                self._pending.pop(key, None)
+
+    def confirm(self, did, key, session, msg, name):
+        """Confirm a resume or enroll a separate key. Never persist a cloud seed."""
+        from host_trust import enrollment_key
+        with self._io:
+            with self._lock:
+                lease = self._active.get(key)
+                if not lease or lease[0] != session:
+                    return False
+                scope, check, registry = self._scope, self._check, self._registry
+            resume = bool(lease[1])
+            candidate = key if resume else enrollment_key(did, key, msg)
+            if not candidate:
+                return False
+            confirmed = False
+            try:
+                if not check or not registry or not scope:
+                    return False
+                check()
+                if resume:
+                    confirmed = key in registry.read(scope)
+                    return confirmed
+                with self._lock:
+                    if (self._active.get(key) != lease or candidate in self._active
+                            or candidate in self._pending or candidate in self._trusted):
+                        return False
+                if not registry.enroll(scope, candidate, name):
+                    return False
+                with self._lock:
+                    if self._active.get(key) == lease:
+                        self._active[key] = (session, candidate)
+                        self._trusted.add(candidate)
+                        return True
+                registry.remove(candidate)
+                return False
+            except (UserSyncError, OSError):
+                return False
+            finally:
+                if resume and not confirmed:
+                    self.release(key, session)
 
 
 class _Changed(UserSyncError):
@@ -212,7 +371,7 @@ class Monitor:
                 return
             old.stop.set()
         run = self._run = _Run(login, server) if login else None
-        self.grants.reset(self.epoch)
+        self.grants.reset(self.epoch, service=service)
         if run:
             threading.Thread(target=self._worker, args=(service, run),
                              name="Account-Access", daemon=True).start()
@@ -274,21 +433,35 @@ class Monitor:
 
         session = None
         delay = 0
+        checked = 0
         while not run.stop.wait(delay):
             try:
                 self._ensure_current(service, run)
                 if session is None:
                     session, box = self._open(service, run, pool)
+                    checked = time.monotonic()
+                elif self.grants.trusted_count() and time.monotonic() - checked >= 120:
+                    # Refresh membership in the background, not on a reconnect.
+                    root = session.check(pool)
+                    if root is None:
+                        box.verify_root()
+                    else:
+                        box.verify_root(root)
+                    checked = time.monotonic()
                 session.current()
                 item = box.read(run.tag)
+
+                def check(live=session):
+                    live.current()
+                    self._check_host(run)
+                    self._ensure_current(service, run)
+
                 if item:
-                    def check():
-                        session.current()
-                        self._check_host(run)
-                        self._ensure_current(service, run)
                     run.tag = respond(box, item, run.epoch, self.app.config, self.grants, check,
                                       directory=lambda: session.check(pool))
                 self._ensure_current(service, run)
+                self.grants.publish(run.epoch, run.folder, run.file_id,
+                                    self.app.config.easytier.network_secret, check)
                 run.ready, run.warning = True, ""
                 # A sleeping host delays every controller, including phones.
                 # One conditional GET at a time, at most 30 idle polls/minute.
@@ -300,6 +473,7 @@ class Monitor:
             except Exception as error:
                 # Keep the pinned identity and version across transient failures.
                 # Reopen the MSAL session from the latest local cache before retry.
+                self.grants.pause(run.epoch)
                 session = None
                 safe = isinstance(error, UserSyncError)
                 run.ready = False

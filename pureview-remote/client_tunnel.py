@@ -37,6 +37,7 @@ from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 log = logging.getLogger("pureview.client_tunnel")
 
 MESH_TIMEOUT = 30.0
+RESUME_MESH_TIMEOUT = 12.0
 INITIAL_ROUTE_TIMEOUT = 0.45
 DIRECT_RECHECK_WINDOW = 2.0
 
@@ -50,12 +51,18 @@ def _client_ip(target: str, previous: str = "") -> str:
 
 
 def _launch_viewer(cmd: list[str], auth_code: str, password_mode: bool, device_id: str,
-                   session_handle: int | None = None, *, account_seed: str | None = None) -> subprocess.Popen:
+                   session_handle: int | None = None, *, account_seed: str | None = None,
+                   account_trust: dict[str, str] | None = None, account_resume: bool = False) -> subprocess.Popen:
     """Pass credentials and the optional lifecycle pipe via explicit inherited handles."""
+    access_keys.validate_account_options(account_seed is not None, account_trust, account_resume)
     if account_seed is not None:
         if auth_code or password_mode:
             raise ValueError("账号连接不能混用其他凭据")
         credentials = {"account_seed": account_seed, "device_id": device_id}
+        if account_trust is not None:
+            credentials["account_trust"] = account_trust
+        if account_resume:
+            credentials["account_resume"] = True
     else:
         credentials = {"auth_code": auth_code, "password_mode": password_mode, "device_id": device_id}
     payload = json.dumps(credentials, ensure_ascii=False).encode("utf-8")
@@ -136,8 +143,13 @@ def _probe_udp_hello(host: str, udp_port: int, timeout: float = 1.2) -> bool:
         except (OSError, OverflowError):
             return False
         deadline = time.monotonic() + timeout
+        # The local forwarder often comes up just after our first HELLO.
+        # Probe it promptly, then back off to normal pacing while routing.
+        loopback = host == "127.0.0.1"
+        interval = 0.1 if loopback else 0.4
         while (remaining := deadline - time.monotonic()) > 0:
-            sock.settimeout(min(0.4, remaining))
+            sock.settimeout(min(interval, remaining))
+            interval = 0.2 if loopback else 0.4
             try:
                 sock.send(MAGIC + bytes([C_HELLO]))
                 if sock.recv(64) == MAGIC + bytes([S_HELLO_OK]):
@@ -169,10 +181,15 @@ class EasyTierClientTunnel:
         resolution_override: bool = False,
         account_seed: str | None = None,
         account_mesh: str | None = None,
+        account_trust: dict[str, str] | None = None,
+        account_resume: bool = False,
+        on_account_trusted: Callable[[], None] | None = None,
+        account_started: float | None = None,
     ) -> None:
         self.raw_target = str(device_id or "").strip()
         self.device_id = normalize_device_id(device_id)
         self._account_mode = account_seed is not None or account_mesh is not None
+        access_keys.validate_account_options(self._account_mode, account_trust, account_resume)
         if self._account_mode:
             if (not isinstance(account_seed, str) or not re.fullmatch("[0-9a-f]{64}", account_seed)
                     or not isinstance(account_mesh, str) or not re.fullmatch("[0-9a-f]{24}", account_mesh)
@@ -181,6 +198,11 @@ class EasyTierClientTunnel:
                     or auth_code != "" or password_mode):
                 raise ValueError("同账号连接凭据无效，请从同步设备重新连接。")
         self._account_seed, self._account_mesh = account_seed, account_mesh
+        self._account_trust = dict(account_trust) if account_trust is not None else None
+        self._account_resume = account_resume
+        self._account_started = account_started if self._account_mode else None
+        self._first_frame_label = ""
+        self._on_account_trusted = on_account_trusted if account_trust is not None else None
         self.password_mode = password_mode
         self.dual_stack = dual_stack
         self.resolution_mode = resolution_mode if resolution_mode in RESOLUTION_MODES else "remote"
@@ -267,7 +289,8 @@ class EasyTierClientTunnel:
         finally:
             self.cancel()
             with self._viewer_lock:
-                self._account_seed = self._account_mesh = None
+                self._account_seed = self._account_mesh = self._account_trust = None
+                self._on_account_trusted = None
                 viewer, self._viewer_proc = self._viewer_proc, None
                 pipe, self._session_pipe = self._session_pipe, None
             if pipe is not None:
@@ -341,7 +364,8 @@ class EasyTierClientTunnel:
         try:
             with child:
                 viewer = _launch_viewer(cmd, self.auth_code, self.password_mode, expected_id,
-                                        child.fileno(), account_seed=self._account_seed)
+                                        child.fileno(), account_seed=self._account_seed,
+                                        account_trust=self._account_trust, account_resume=self._account_resume)
                 self._account_seed = None
         except Exception:
             parent.close()
@@ -362,9 +386,31 @@ class EasyTierClientTunnel:
             try:
                 while pipe.poll():
                     data = pipe.recv_bytes(8)
-                    if data == b"A" and not self._auth_reported:
+                    if self._stop_evt.is_set():
+                        return False
+                    if data == b"N" and self._account_resume and not self._auth_reported:
+                        self._emit("account_rejected", "信任已失效，请通过 OneDrive 重新验证。")
+                        self.cancel()
+                        return False
+                    if (data == b"A" or data == b"T" and self._account_trust is not None) and not self._auth_reported:
                         self._auth_reported = True
+                        callback, self._on_account_trusted = self._on_account_trusted, None
+                        self._account_trust = None
+                        if data == b"T" and callback is not None:
+                            try:
+                                callback()
+                            except Exception as exc:
+                                # A local persistence failure must not drop a verified session.
+                                log.warning("Could not save device trust (%s)", type(exc).__name__)
                         self._emit("authenticated", f"已通过远端验证 · {self.link_summary}")
+                    elif self._auth_reported and len(data) == 7 and data[:1] == b"F":
+                        if self._account_started is not None:
+                            elapsed = int.from_bytes(data[1:], "big") - round(self._account_started * 1000)
+                            if 0 <= elapsed <= round((time.perf_counter() - self._account_started) * 1000) + 2:
+                                self._account_started = None
+                                method = "信任快连" if self._account_resume else "同账号"
+                                self._first_frame_label = f"{method} · 连接到首帧 {elapsed} ms"
+                                self._emit("first_frame", f"{self._first_frame_label} · {self.link_summary}")
                     elif exit_code is None and self._auth_reported and self._relays:
                         self._relays.message(data, pipe.send_bytes, time.monotonic())
                 if exit_code is None and self._auth_reported and self._relays:
@@ -438,7 +484,7 @@ class EasyTierClientTunnel:
     def _run(self, auto_open_window: bool) -> None:
         if self._account_mode:
             # LAN broadcast replies don't authenticate a device. Even on the
-            # same subnet use the host's private mesh for this one-time grant.
+            # same subnet use the host's private mesh for every account login.
             if not self._account_seed or not self._account_mesh:
                 self._emit("error", "同账号连接已过期，请从同步设备重新连接。")
                 return
@@ -608,6 +654,7 @@ class EasyTierClientTunnel:
         backup = [peer for peer in peers if peer.lower().startswith("tcp://")]
         profiles = [peers, backup] if backup else [peers]
         start = time.monotonic()
+        budget = RESUME_MESH_TIMEOUT if self._account_resume else MESH_TIMEOUT
         local_ip = ""
         saw_node = saw_host = False
         previous_hint = ""
@@ -620,7 +667,7 @@ class EasyTierClientTunnel:
                 if self._stop_evt.is_set():
                     return
                 self._emit("connecting", "首轮未连通，改用已配置的 TCP 节点重试，仍优先直连…")
-            deadline = start + MESH_TIMEOUT * (index + 1) / len(profiles)
+            deadline = start + budget * (index + 1) / len(profiles)
             local_ip = _client_ip(self.remote_ip, local_ip)
             self._node_aliases = {original: actual for original, actual in zip(self.peers, peers)
                                   if actual in nodes}
@@ -629,7 +676,9 @@ class EasyTierClientTunnel:
             except OSError:
                 self._emit("error", "EasyTier 无法启动，请检查内置组件和本机可用端口。")
                 return
-            next_inspect = 0.0
+            # Don't block HELLO on diagnostic CLI subprocesses in the first
+            # two seconds of a resume. UDP readiness still gates every launch.
+            next_inspect = time.monotonic() + 2.0 if self._account_resume else 0.0
             while not self._stop_evt.is_set() and (left := deadline - time.monotonic()) > 0:
                 if self._proc.poll() is not None:
                     if index + 1 < len(profiles):
@@ -641,10 +690,11 @@ class EasyTierClientTunnel:
                         core, name, secret, local_ip, self.remote_ip, self.remote_udp_port,
                         self.local_udp_port, self.peers, dict(zip(self.peers, peers)),
                     )
-                    self._mesh_ready(auto_open, start + MESH_TIMEOUT)
+                    self._mesh_ready(auto_open, start + budget)
                     return
                 if time.monotonic() >= next_inspect and not self._stop_evt.is_set():
-                    public, found, _, summary = self._inspect_easytier_progress(deadline)
+                    probe_deadline = min(deadline, time.monotonic() + 0.35) if self._account_resume else deadline
+                    public, found, _, summary = self._inspect_easytier_progress(probe_deadline)
                     saw_node |= public
                     saw_host |= found
                     next_inspect = time.monotonic() + 2.0
@@ -654,13 +704,16 @@ class EasyTierClientTunnel:
                         hint = "已接入组网节点，等待被控电脑加入同一网络"
                     else:
                         hint = "正在连接组网节点"
-                    seconds = max(0, round(start + MESH_TIMEOUT - time.monotonic()))
+                    seconds = max(0, round(start + budget - time.monotonic()))
                     hint = f"{'TCP 重试 · ' if index else ''}{hint} · 剩余约 {seconds} 秒"
                     if previous_hint != hint and not self._stop_evt.is_set():
                         self._emit("connecting", hint)
                         previous_hint = hint
-                self._stop_evt.wait(min(0.2, max(0, deadline - time.monotonic())))
+                self._stop_evt.wait(min(0.05 if self._account_resume else 0.2, max(0, deadline - time.monotonic())))
         if self._stop_evt.is_set():
+            return
+        if self._account_resume:
+            self._emit("account_unreachable", "快连未能找到被控电脑，请检查网络或通过 OneDrive 重新验证。")
             return
         if saw_host:
             reason = f"组网已发现对端，但 UDP {self.remote_udp_port} 未响应。请检查被控服务和两端端口设置。"
@@ -768,4 +821,5 @@ class EasyTierClientTunnel:
         self._mode, self.link_summary = mode, summary
         self._channel.publish(mode, self._relay_label if mode == "relay" else "")
         self.connected = True
-        self._emit("connected", f"通道就绪 · {format_device_id(self.device_id)} · {summary}")
+        title = self._first_frame_label or f"通道就绪 · {format_device_id(self.device_id)}"
+        self._emit("connected", f"{title} · {summary}")

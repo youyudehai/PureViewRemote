@@ -442,7 +442,20 @@ final class AccountPanel {
                 && destination(row.id, ui.known(row.id), row.synced.pairing) != Destination.CONFLICT;
     }
 
-    void choose(HomeDevice row, Method choice) {
+    boolean hasTrust(HomeDevice row) { return row.account && login.hasTrust(row.id); }
+
+    void forgetTrust(String did) { login.forgetTrust(did); }
+
+    void trustResult(HomeDevice row, AccountTrust trust) {
+        if (row != null && row.id.equals(trust.deviceId) && current(trust.version) && validOrigin(row))
+            login.trustResult(trust);
+    }
+
+    void choose(HomeDevice row, Method choice) { choose(row, choice, false); }
+
+    void reverify(HomeDevice row) { choose(row, Method.ACCOUNT, true); }
+
+    private void choose(HomeDevice row, Method choice, boolean reverify) {
         if (disposed || open() || !ui.atHome()) return;
         if (busy && (!loading || row.synced != null)) {
             ui.directoryMessage("正在同步设备，请稍后再连接。");
@@ -472,7 +485,7 @@ final class AccountPanel {
                 return;
             }
             connection = new Connection(row, catalogVersion);
-            connection.start();
+            connection.start(reverify);
             return;
         }
         // No Microsoft request on either manual path. An unfamiliar numeric
@@ -485,11 +498,13 @@ final class AccountPanel {
      * Dismissing it must also invalidate late OAuth and Graph callbacks. */
     private final class Connection implements View.OnAttachStateChangeListener {
         private static final String SIGN_IN = "登录状态已更改或过期，请重新登录并刷新设备列表。";
+        private final long startedAt = android.os.SystemClock.elapsedRealtime();
         private final HomeDevice row;
         private final DeviceList.Device device;
         private final Pairing known;
         private final LinearLayout owner = ui.stack(true);
         private final AlertDialog prompt;
+        private final TextView state;
         private final Runnable deadline = () -> finish(null, AccountAccess.TIMEOUT);
         private volatile String version;
         private volatile boolean cancelled;
@@ -510,14 +525,15 @@ final class AccountPanel {
             progress.setIndeterminate(true);
             progress.setIndeterminateTintList(ColorStateList.valueOf(ui.theme().accent));
             ui.add(owner, progress, 9);
-            ui.add(owner, ui.label("正在验证账号…", 14, ui.theme().muted, false), 4);
+            state = ui.label("正在连接…", 14, ui.theme().muted, false);
+            ui.add(owner, state, 4);
             prompt = new AlertDialog.Builder(ui, ui.theme().dialogTheme)
                     .setView(owner).setNegativeButton("取消", null).create();
         }
 
         private boolean active() { return !cancelled && current(version); }
 
-        void start() {
+        void start(boolean reverify) {
             busy = true;
             ui.beginLandscape();
             owner.addOnAttachStateChangeListener(this);
@@ -526,7 +542,18 @@ final class AccountPanel {
             task = worker.submit(() -> {
                 try {
                     MicrosoftLogin.Session session = login.load();
+                    if (!active() || !session.appFolder || !session.matchesProfile()) throw new IOException();
+                    AccountTrust cached = reverify ? null : login.cached(device.id, version);
+                    if (cached != null) {
+                        AccountAccess.Grant grant = login.resume(session, cached, known, device.pairing);
+                        if (grant != null) {
+                            main.post(() -> finish(grant, cached, ""));
+                            return;
+                        }
+                    }
                     main.post(() -> authorizeRequest(session));
+                } catch (AccountAccess.Failure mismatch) {
+                    main.post(() -> finish(null, mismatch.getMessage()));
                 } catch (Exception invalid) {
                     main.post(() -> finish(null, SIGN_IN));
                 }
@@ -535,6 +562,7 @@ final class AccountPanel {
 
         private void authorizeRequest(MicrosoftLogin.Session session) {
             if (!active() || !session.appFolder) { finish(null, SIGN_IN); return; }
+            state.setText("正在通过 OneDrive 验证…");
             try {
                 login.access(session, token -> {
                     if (!active() || token == null) { finish(null, SIGN_IN); return; }
@@ -549,7 +577,7 @@ final class AccountPanel {
             try {
                 if (!active()) { main.post(() -> finish(null, SIGN_IN)); return; }
                 String previous = version;
-                login.save(session); // AppAuth may have rotated the refresh token.
+                login.save(session, previous, false); // AppAuth may have rotated the refresh token.
                 version = login.sessionVersion();
                 main.post(() -> {
                     if (!disposed && previous.equals(catalogVersion) && current(version)) {
@@ -559,7 +587,8 @@ final class AccountPanel {
                 });
                 AccountMailbox box = new AccountMailbox(token, device.id);
                 AccountAccess.Grant grant = AccountAccess.request(box, device.id, known, device.pairing, this::active);
-                main.post(() -> finish(grant, ""));
+                AccountTrust enrollment = login.prepare(session, grant, version);
+                main.post(() -> finish(grant, enrollment, ""));
             } catch (AccountAccess.Failure safe) {
                 main.post(() -> finish(null, safe.getMessage()));
             } catch (Exception unavailable) {
@@ -567,7 +596,9 @@ final class AccountPanel {
             }
         }
 
-        private void finish(AccountAccess.Grant grant, String message) {
+        private void finish(AccountAccess.Grant grant, String message) { finish(grant, null, message); }
+
+        private void finish(AccountAccess.Grant grant, AccountTrust trust, String message) {
             if (cancelled) return;
             stopRequest();
             try {
@@ -579,7 +610,7 @@ final class AccountPanel {
                 } else if (!validOrigin(row)) {
                     ui.directoryMessage("登录状态或电脑证书已更改，请重新核对设备。");
                 } else if (grant == null) ui.accountUnavailable(row, message);
-                else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret);
+                else ui.fromAccount(row, grant.pc, grant.seed, grant.meshSecret, trust, startedAt);
             } finally {
                 ui.endLandscapeIfIdle();
             }
@@ -754,7 +785,7 @@ final class AccountPanel {
         page.begin(Section.REMOVE, online ? "退出微软账号？" : "取消文件关联？", this::show);
         body = page.card();
         if (online) {
-            paragraph("将清除本机保存的微软登录凭据。你可以保留公开客户端 ID 和目录选项，方便下次登录。", theme.muted);
+            paragraph("将清除本机保存的微软登录凭据和设备快连密钥。你可以保留公开客户端 ID 和目录选项，方便下次登录。", theme.muted);
             if (local.enabled()) paragraph("原先选择的本地文件仍可从「我的设备」访问。", theme.muted);
             action("退出并保留公开配置", () -> removeSource(true, true));
             action("退出并清除登录配置", () -> removeSource(true, false));
@@ -825,7 +856,7 @@ final class AccountPanel {
                     // Refresh-token rotation belongs to the current account. A replacement
                     // account must also prove it can read the selected directory first.
                     if (!beforeAccess.equals(login.sessionVersion())) return changed;
-                    if (!signingIn) login.save(session);
+                    if (!signingIn) login.save(session, beforeAccess, false);
                     String beforeRead = login.sessionVersion();
                     List<DeviceList.Device> list;
                     DevicePresence snapshot = new DevicePresence();
@@ -837,7 +868,7 @@ final class AccountPanel {
                         return (Runnable) () -> render(reason == null ? "无法读取设备目录。" : reason);
                     }
                     if (!beforeRead.equals(login.sessionVersion())) return changed;
-                    if (signingIn) login.save(session);
+                    if (signingIn) login.save(session, beforeRead, true);
                     String version = signingIn ? login.sessionVersion() : beforeRead;
                     return (Runnable) () -> {
                         if (!version.equals(login.sessionVersion())) changed.run();

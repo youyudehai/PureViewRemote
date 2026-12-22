@@ -42,6 +42,7 @@ final class MicrosoftLogin {
         Prompt(String value) { this.value = value; }
     }
     private static final String KEY = "PureView.OneDrive.v1";
+    private static final String TRUST = "trusted_v1_";
     private static final String STORE = "AndroidKeyStore";
     private final Activity activity;
     private final SharedPreferences prefs;
@@ -293,18 +294,24 @@ final class MicrosoftLogin {
         return edit;
     }
 
-    private void replace(String id, boolean app, String state, String iv) throws IOException {
+    private void replace(String id, boolean app, String state, String iv, boolean clearTrust) throws IOException {
         // Android updates the in-memory preference map even when its disk commit fails.
         SharedPreferences.Editor previous = record(clientId(), appFolder(),
                 prefs.getString("state", null), prefs.getString("iv", null));
-        if (!record(id, app, state, iv).commit()) {
+        SharedPreferences.Editor next = record(id, app, state, iv);
+        if (clearTrust) {
+            for (String name : prefs.getAll().keySet()) {
+                if (name.startsWith(TRUST)) next.remove(name);
+            }
+        }
+        if (!next.commit()) {
             previous.commit();
             throw new IOException();
         }
     }
 
     // All Android Keystore and storage operations run on the directory worker.
-    void save(Session session) throws Exception {
+    void save(Session session, String expected, boolean signingIn) throws Exception {
         if (!session.matchesProfile()) throw new IOException();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
@@ -312,7 +319,10 @@ final class MicrosoftLogin {
         byte[] bytes = session.state.jsonSerializeString().getBytes(StandardCharsets.UTF_8);
         try {
             String blob = Base64.getEncoder().encodeToString(cipher.doFinal(bytes));
-            replace(session.id, session.appFolder, blob, Base64.getEncoder().encodeToString(cipher.getIV()));
+            synchronized (MicrosoftLogin.class) {
+                if (!expected.equals(sessionVersion())) throw new IOException();
+                replace(session.id, session.appFolder, blob, Base64.getEncoder().encodeToString(cipher.getIV()), signingIn);
+            }
         } finally { Arrays.fill(bytes, (byte)0); }
     }
 
@@ -332,11 +342,66 @@ final class MicrosoftLogin {
     }
 
     void clear(boolean keepConfiguration) throws Exception {
-        cancelPending();
-        replace(keepConfiguration ? clientId() : null, appFolder(), null, null);
-        KeyStore store = KeyStore.getInstance(STORE);
-        store.load(null);
-        store.deleteEntry(KEY);
+        synchronized (MicrosoftLogin.class) {
+            cancelPending();
+            replace(keepConfiguration ? clientId() : null, appFolder(), null, null, true);
+            KeyStore store = KeyStore.getInstance(STORE);
+            store.load(null);
+            store.deleteEntry(KEY);
+        }
+    }
+
+    boolean hasTrust(String did) {
+        return enabled() && appFolder() && prefs.contains(TRUST + did);
+    }
+
+    AccountTrust cached(String did, String version) {
+        String blob = prefs.getString(TRUST + did, null);
+        return blob == null ? null : AccountTrust.resume(did, version, blob);
+    }
+
+    private String binding(Session session, String version) throws IOException {
+        if (!session.matchesProfile() || !session.appFolder || !session.state.isAuthorized()
+                || !version.equals(sessionVersion()) || !appFolder() || !clientId().equals(session.id)
+                || !enabled() || waiting()) throw new IOException();
+        return session.state.getLastAuthorizationResponse().request.state;
+    }
+
+    AccountAccess.Grant resume(Session session, AccountTrust trust, Pairing known, Pairing cloud)
+            throws AccountAccess.Failure {
+        try {
+            return trust.open(session.id, binding(session, trust.version), key(false), known, cloud);
+        } catch (AccountAccess.Failure mismatch) {
+            throw mismatch;
+        } catch (Exception unreadable) {
+            return null;
+        }
+    }
+
+    AccountTrust prepare(Session session, AccountAccess.Grant grant, String version) {
+        try {
+            return AccountTrust.prepare(grant, session.id, binding(session, version), version, key(false));
+        } catch (Exception unavailable) {
+            // Local trust is optional. A valid one-time host grant still works.
+            return null;
+        }
+    }
+
+    // Only called for a pinned WSS enrollment acknowledgement or an explicit
+    // invalid-credential response. No network error invalidates trust.
+    void trustResult(AccountTrust trust) {
+        synchronized (MicrosoftLogin.class) {
+            if (!trust.version.equals(sessionVersion()) || !enabled() || !appFolder() || waiting()) return;
+            String name = TRUST + trust.deviceId;
+            if (!trust.resuming()) prefs.edit().putString(name, trust.sealed).apply();
+            else if (trust.sealed.equals(prefs.getString(name, null))) prefs.edit().remove(name).apply();
+        }
+    }
+
+    void forgetTrust(String did) {
+        synchronized (MicrosoftLogin.class) {
+            prefs.edit().remove(TRUST + did).apply();
+        }
     }
 
     void dispose() {

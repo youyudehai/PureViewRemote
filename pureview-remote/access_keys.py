@@ -39,6 +39,21 @@ def valid_public_key(value: object) -> bool:
             and value not in ("0" * 64, "01" + "00" * 31))
 
 
+def validate_account_options(account_mode: bool, account_trust: dict[str, str] | None = None,
+                             account_resume: bool = False) -> None:
+    """Validate the launcher's enrollment or resume request on both ends of the pipe."""
+    if type(account_resume) is not bool or ((account_resume or account_trust is not None) and not account_mode):
+        raise ValueError("信任设备仅适用于同账号连接。")
+    if account_trust is None:
+        return
+    if (account_resume or not isinstance(account_trust, dict)
+            or set(account_trust) != {"trust_key", "trust_sig"}
+            or not valid_public_key(account_trust["trust_key"])
+            or not isinstance(account_trust["trust_sig"], str)
+            or not re.fullmatch("[0-9a-f]{128}", account_trust["trust_sig"])):
+        raise ValueError("无效的信任设备凭据。")
+
+
 def fingerprint(public_key: str) -> str:
     digest = hashlib.sha256(bytes.fromhex(public_key)).hexdigest()[:16].upper()
     return " ".join(digest[i:i+4] for i in range(0, 16, 4))

@@ -80,6 +80,7 @@ class UdpClient:
     last_quality_id: int = 0
     last_video_id: int = 0
     monitor_count: int | None = None
+    account_trust: bool = False
 
 
 class _UdpPacer:
@@ -463,6 +464,8 @@ class PureViewUdpServer:
             client.monitor_count = len(state.get("monitors", ()))
         if client and client.path and addr[0] == "127.0.0.1":
             state = dict(state, path_key=client.path.key.hex())
+        if client and client.account_trust:
+            state = dict(state, account_trust=True)
         self._send_json(addr, S_AUTH_OK, state)
         self._send_video_config(addr)
 
@@ -668,9 +671,9 @@ class PureViewUdpServer:
             self.parent.on_event("已断开同账号远控连接")
         asyncio.create_task(self.parent._maybe_stop_pipelines_if_idle())
 
-    def _reject_auth(self, addr: tuple[str, int]) -> None:
+    def _reject_auth(self, addr: tuple[str, int], msg: dict | None = None) -> None:
         self.parent._record_auth_fail(addr[0])
-        self._send_json(addr, S_AUTH_FAIL, {"reason": "连接凭据无效或已过期"})
+        self._send_json(addr, S_AUTH_FAIL, self.parent._auth_failure(msg))
 
     def _retry_auth(self, addr: tuple[str, int], msg: dict) -> bool:
         pending = self._pending_auth.get(addr)
@@ -722,7 +725,7 @@ class PureViewUdpServer:
                     or self.parent._auth_hash(msg) != challenge.request_hash):
                 challenge = self.parent._issue_challenge(ip, msg)
                 if challenge is None:
-                    self._reject_auth(addr)
+                    self._reject_auth(addr, msg)
                     return
                 if len(self._challenges) >= _MAX_CHALLENGES and addr not in self._challenges:
                     self._challenges.pop(next(iter(self._challenges)))
@@ -735,7 +738,7 @@ class PureViewUdpServer:
         self._challenges.pop(addr, None)
         grant = self.parent._verify_auth(msg, challenge)
         if grant is None:
-            self._reject_auth(addr)
+            self._reject_auth(addr, msg)
             return
         if len(self._pending_auth) >= _MAX_PENDING:
             self.parent._release_account(grant)
@@ -756,6 +759,12 @@ class PureViewUdpServer:
                         self._denied_until[addr] = time.monotonic() + 2.0
                         self._send_json(addr, S_AUTH_FAIL, {"reason": "远端电脑拒绝了本次控制请求（或确认超时）"})
                     return
+            if grant.resume:
+                if not await self.parent._confirm_account(grant, msg, client_name):
+                    self._reject_auth(addr, msg)
+                    return
+                if self._pending_auth.get(addr) is not grant:
+                    return
             if not self.parent._auth_still_valid(msg, grant):
                 self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
                 return
@@ -770,6 +779,11 @@ class PureViewUdpServer:
                 return
             if self.clients.get(addr) is not client:
                 return
+            client.account_trust = grant.resume
+            if grant.policy == "account" and not grant.resume and "trust_key" in msg:
+                client.account_trust = await self.parent._confirm_account(grant, msg, client_name)
+                if self.clients.get(addr) is not client:
+                    return
             if not self.parent._auth_still_valid(msg, grant):
                 self._send_json(addr, S_AUTH_FAIL, {"reason": "授权已失效，请重新连接"})
                 return

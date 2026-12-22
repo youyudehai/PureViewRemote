@@ -616,9 +616,9 @@ public final class MainActivity extends Activity {
         return devices != null && control == null && resumed && !isFinishing() && !isDestroyed();
     }
 
-    /** Only called for a freshly verified, host-issued grant. Do not put the
-     * credentials in the manual form, preferences or pairing history. */
-    void fromAccount(HomeDevice device, Pairing pc, String seed, String meshSecret) {
+    /** A one-time host grant or locally unsealed trusted credential. Neither
+     * goes into the manual form, preferences or pairing history as plaintext. */
+    void fromAccount(HomeDevice device, Pairing pc, String seed, String meshSecret, AccountTrust trust, long startedAt) {
         if (control != null || isFinishing() || isDestroyed()) return;
         if (!resumed) {
             notice("已停止后台连接，请在「我的设备」重新选择电脑。");
@@ -640,7 +640,11 @@ public final class MainActivity extends Activity {
             return;
         }
         pendingAccount = device;
-        openControl(pc, null, "account", grant);
+        openControl(pc, null, "account", grant, trust, startedAt);
+    }
+
+    void trustResult(AccountTrust trust) {
+        directory.trustResult(pendingAccount, trust);
     }
 
     private void saveRecent() {
@@ -657,9 +661,10 @@ public final class MainActivity extends Activity {
 
     private void remove(Pairing pc) {
         present(new AlertDialog.Builder(this, theme.dialogTheme).setTitle("移除 " + pc.deviceId + "？")
-                .setMessage("仅清除本机保存的地址和证书指纹，已同步的电脑仍会显示。再次连接前请核对电脑身份。")
+                .setMessage("清除本机保存的地址、证书指纹和快连密钥，已同步的电脑仍会显示。再次连接前请核对电脑身份。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("移除", (d, i) -> {
+                    directory.forgetTrust(pc.deviceId);
                     recent.forget(pc.deviceId);
                     saveRecent();
                     home("");
@@ -672,7 +677,7 @@ public final class MainActivity extends Activity {
 
     void accountUnavailable(HomeDevice device, String message) {
         directoryMessage(message);
-        if (device.offers(Method.PIN) && directory.validOrigin(device)) showMethods(device, message);
+        if ((device.account || device.offers(Method.PIN)) && directory.validOrigin(device)) showMethods(device, message);
     }
 
     private void showMethods(HomeDevice device, String error) {
@@ -702,6 +707,13 @@ public final class MainActivity extends Activity {
                 if (!atHome() || !chooser.isShowing() || deviceChooser != chooser) return;
                 chooser.dismiss();
                 directory.choose(device, choice);
+            }), 10);
+        }
+        if (device.account && (retry || directory.hasTrust(device))) {
+            add(options, button("重新验证同账号", theme.tint, theme.accent, () -> {
+                if (!atHome() || !chooser.isShowing() || deviceChooser != chooser) return;
+                chooser.dismiss();
+                directory.reverify(device);
             }), 10);
         }
         Pairing saved = known(device.id);
@@ -750,7 +762,7 @@ public final class MainActivity extends Activity {
             secret.requestFocus();
             secret.setError(secret.getHint()); return;
         }
-        openControl(pc, firstContact, method, value);
+        openControl(pc, firstContact, method, value, null, android.os.SystemClock.elapsedRealtime());
     }
 
     // Keep a single orientation request across account verification and playback.
@@ -767,9 +779,9 @@ public final class MainActivity extends Activity {
         if (!isDestroyed() && !isFinishing()) setRequestedOrientation(previousOrientation);
     }
 
-    private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value) {
+    private void openControl(Pairing pc, DeviceCode firstContact, String authMode, String value, AccountTrust trust, long startedAt) {
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
-        control = new ControlScreen(this, pc, firstContact);
+        control = new ControlScreen(this, pc, firstContact, trust, startedAt);
         clearForm();
         devices = null;
         target = null;
@@ -788,6 +800,13 @@ public final class MainActivity extends Activity {
 
     boolean active(ControlScreen page) { return page == control; }
 
+    void connectionFailed(ControlScreen page, String reason) {
+        if (!active(page)) return;
+        HomeDevice failed = pendingAccount;
+        disconnect(page, reason);
+        if (failed != null && resumed) accountUnavailable(failed, reason);
+    }
+
     void disconnect(ControlScreen page, String reason) {
         if (page == null || !active(page)) return;
         control = null;
@@ -797,12 +816,7 @@ public final class MainActivity extends Activity {
         immersive = null;
         endLandscapeIfIdle();
         root.requestApplyInsets();
-        HomeDevice failed = pendingAccount;
         home(reason);
-        if (failed != null && resumed && reason != null && (reason.startsWith("账号授权无效")
-                || reason.startsWith("同账号验证通过，但跨网连接失败") || reason.startsWith("无法连接电脑"))) {
-            accountUnavailable(failed, reason);
-        }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

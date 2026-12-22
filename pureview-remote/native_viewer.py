@@ -253,6 +253,8 @@ class NativeRemoteViewer(ViewerPath):
         password: str | None = None,
         controller_key: access_keys.Ed25519PrivateKey | None = None,
         account_key: access_keys.Ed25519PrivateKey | None = None,
+        account_trust: dict[str, str] | None = None,
+        account_resume: bool = False,
         resolution_mode: str = "remote",
         resolution_override: bool = False,
     ) -> None:
@@ -260,6 +262,7 @@ class NativeRemoteViewer(ViewerPath):
         self.udp_port = int(udp_port)
         self._password_mode = password is not None
         self._account_mode = account_key is not None
+        access_keys.validate_account_options(self._account_mode, account_trust, account_resume)
         if self._account_mode and (self.host != "127.0.0.1" or not re.fullmatch("[A-Z0-9]{4,32}", device_id)
                                    or pin or self._password_mode or controller_key is not None):
             raise ValueError("同账号连接的目标或凭据无效。")
@@ -268,6 +271,9 @@ class NativeRemoteViewer(ViewerPath):
         self._expected_device_id = device_id
         self._controller_key = controller_key if self.pin else None
         self._account_key = account_key
+        self._account_trust = dict(account_trust) if account_trust is not None else None
+        self._account_resume = account_resume
+        self._resume_rejected = False
         self.client_name = client_name or socket.gethostname()
         self.link_label = link_label
         self._link_target = link_label.partition("·")[0] or self.host
@@ -1201,6 +1207,10 @@ class NativeRemoteViewer(ViewerPath):
         requires_proof = self._password_mode or self._account_mode
         if self._account_mode:
             auth.update(proof_mode="account", public_key=access_keys.public_key_hex(self._account_key))
+            if self._account_trust is not None:
+                # The controller signs the new device key with its one-use
+                # credential. Keep the same request fields on every retry.
+                auth.update(self._account_trust)
         elif self._password_mode:
             auth["proof_mode"] = "password"
         else:
@@ -1390,7 +1400,8 @@ class NativeRemoteViewer(ViewerPath):
                 if self._session_pipe is not None:
                     try:
                         # Only the first accepted AUTH_OK can authorize saving a login.
-                        self._session_pipe.send_bytes(b"A")
+                        enrolled = self._account_trust is not None and st.get("account_trust") is True
+                        self._session_pipe.send_bytes(b"T" if enrolled else b"A")
                     except OSError:
                         pass
                 if self._await_profile:
@@ -1450,6 +1461,14 @@ class NativeRemoteViewer(ViewerPath):
             elif ptype == S_AUTH_FAIL:
                 try:
                     msg = json.loads(body.decode("utf-8"))
+                    # Return a stale credential to the launcher without an SDL
+                    # popup. Rate limits, overload and mid-session revocations
+                    # must never be interpreted as a request to sign in again.
+                    if (self._account_resume and not self.authenticated and self._session_pipe is not None
+                            and msg.get("code") == "invalid_credentials"):
+                        self._session_pipe.send_bytes(b"N")
+                        self._resume_rejected = True
+                        return
                     self.auth_error = msg.get("reason") or "授权验证失败"
                 except Exception:
                     self.auth_error = "授权验证失败"
@@ -1929,11 +1948,12 @@ class NativeRemoteViewer(ViewerPath):
             next_launcher_check = 0.0
             last_present_ts = 0.0
             has_video = False
+            report_first_frame = self._account_mode and self._session_pipe is not None
             last_splash_status = None
             needs_redraw = True
             running = True
 
-            while running:
+            while running and not self._resume_rejected:
                 if self._settings_open:
                     self._pump_settings()
                 # Sync clipboard received from remote host if any
@@ -2236,6 +2256,15 @@ class NativeRemoteViewer(ViewerPath):
                     # indicate progress, even when the decoder keeps receiving data.
                     if uploaded and copied and self._playback_visible:
                         self._last_video_present = time.perf_counter()
+                        if report_first_frame and self.authenticated:
+                            report_first_frame = False
+                            try:
+                                # Windows QPC is shared across processes. Include
+                                # presentation time, not the launcher's next poll.
+                                stamp = round(self._last_video_present * 1000)
+                                self._session_pipe.send_bytes(b"F" + stamp.to_bytes(6, "big"))
+                            except (OSError, OverflowError):
+                                pass
                         self._viewer_stats.presented(self._last_video_present, slot.received_at, slot.decoded_at)
                         if self._measuring_playback():
                             self._playback.presented(self._last_video_present)
@@ -2319,7 +2348,8 @@ class NativeRemoteViewer(ViewerPath):
                     pass
 
 
-def _read_viewer_auth(handle: int) -> tuple[str | access_keys.Ed25519PrivateKey, bool, str]:
+def _read_viewer_auth(handle: int, *, account_options: dict | None = None
+                      ) -> tuple[str | access_keys.Ed25519PrivateKey, bool, str]:
     """Read one bounded message from the launcher's anonymous pipe, including in --windowed."""
     if os.name == "nt":
         import msvcrt
@@ -2330,14 +2360,22 @@ def _read_viewer_auth(handle: int) -> tuple[str | access_keys.Ed25519PrivateKey,
         raise ValueError("连接凭据过长")
     auth = json.loads(data)
     if isinstance(auth, dict) and "account_seed" in auth:
-        if (set(auth) != {"account_seed", "device_id"}
+        options = {k: auth[k] for k in ("account_trust", "account_resume") if k in auth}
+        if (set(auth) - options.keys() != {"account_seed", "device_id"}
                 or not isinstance(auth["device_id"], str) or not re.fullmatch("[A-Z0-9]{4,32}", auth["device_id"])
-                or not isinstance(auth["account_seed"], str) or not re.fullmatch("[0-9a-f]{64}", auth["account_seed"])):
+                or not isinstance(auth["account_seed"], str) or not re.fullmatch("[0-9a-f]{64}", auth["account_seed"])
+                or "account_trust" in options and options["account_trust"] is None
+                or "account_resume" in options and options["account_resume"] is not True
+                or options and account_options is None):
             raise ValueError("无效的同账号连接凭据")
+        if options:
+            access_keys.validate_account_options(True, **options)
+            account_options.update(options)
         # Keep the seed out of all PIN/password handling, including DPAPI.
         key = access_keys.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(auth["account_seed"]))
         return key, False, auth["device_id"]
-    if (not isinstance(auth, dict) or not isinstance(auth.get("auth_code"), str)
+    if (not isinstance(auth, dict) or set(auth) != {"auth_code", "password_mode", "device_id"}
+            or not isinstance(auth.get("auth_code"), str)
             or not isinstance(auth.get("password_mode"), bool)
             or not isinstance(auth.get("device_id"), str)
             or (auth["password_mode"] and not auth["auth_code"])):
@@ -2379,9 +2417,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session-pipe", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     code, password_mode, device_id = args.pin, False, ""
+    account_options = {}
     if args.auth_pipe is not None:
         try:
-            code, password_mode, device_id = _read_viewer_auth(args.auth_pipe)
+            code, password_mode, device_id = _read_viewer_auth(args.auth_pipe, account_options=account_options)
         except (ValueError, OSError, OverflowError, RecursionError):
             log.error("无法读取连接凭据。")
             return 2
@@ -2399,6 +2438,7 @@ def main(argv: list[str] | None = None) -> int:
         device_id=device_id,
         controller_key=access_keys.load_controller_key() if code and not password_mode else None,
         account_key=account_key,
+        **account_options,
         client_name=args.name,
         link_label=args.label,
         is_relay=args.relay,

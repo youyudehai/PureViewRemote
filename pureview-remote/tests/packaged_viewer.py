@@ -161,16 +161,20 @@ class _Windows:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _settings(sock, proc, peer, marker):
-    """Keep actual video and pings running while two F8 windows sit idle."""
+def _test_frame():
     from imageio_ffmpeg import get_ffmpeg_exe
 
     # A single self-contained IDR. No screen capture or hardware encoder required.
-    frame = subprocess.check_output([
+    return subprocess.check_output([
         get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=navy:s=320x192",
         "-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
         "-f", "h264", "pipe:1",
     ], timeout=10)
+
+
+def _settings(sock, proc, peer, marker):
+    """Keep actual video and pings running while two F8 windows sit idle."""
+    frame = _test_frame()
     windows = _Windows()
     frame_id = pings = 0
     sock.settimeout(0.05)
@@ -232,16 +236,20 @@ def _settings(sock, proc, peer, marker):
         print(f"F8 {attempt}/2 passed with the original viewer window and connection", flush=True)
 
 
-def _exercise(sock, proc, control, password, marker=""):
-    # A one-use synthetic password avoids creating a persistent DPAPI identity.
-    challenge = dict(type="auth_challenge", proof_mode="password", device_id=DEVICE, nonce=secrets.token_hex(32))
-    public = access_keys.public_key_hex(access_keys.password_key(password, DEVICE))
+def _exercise(sock, proc, control, password, marker="", *, frame=None, started=None):
+    # Synthetic credentials only. Never create a persistent DPAPI identity.
+    mode = "account" if frame else "password"
+    challenge = dict(type="auth_challenge", proof_mode=mode, device_id=DEVICE, nonce=secrets.token_hex(32))
+    key = (access_keys.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(password)) if frame
+           else access_keys.password_key(password, DEVICE))
+    public = access_keys.public_key_hex(key)
     deadline = time.monotonic() + 45
     peer = None
     while True:
         body, addr = _receive(sock, proc, deadline, C_AUTH, peer)
         auth = json.loads(body)
-        if (auth.get("client_name") != "smoke" or auth.get("proof_mode") != "password"
+        if (auth.get("client_name") != "smoke" or auth.get("proof_mode") != mode
+                or (frame and auth.get("public_key") != public)
                 or "pin" in auth or password.encode() in body):
             raise RuntimeError("Unexpected authentication request")
         if control.poll():
@@ -251,13 +259,27 @@ def _exercise(sock, proc, control, password, marker=""):
             sock.sendto(MAGIC + bytes([S_AUTH_PENDING]) + json.dumps(challenge).encode(), peer)
             continue
         if (peer is None or auth["nonce"] != challenge["nonce"]
-                or not access_keys.verify_signature(public, "password", DEVICE, auth["nonce"], auth.get("signature"))):
-            raise RuntimeError("Invalid synthetic password proof")
+                or not access_keys.verify_signature(public, mode, DEVICE, auth["nonce"], auth.get("signature"))):
+            raise RuntimeError("Invalid synthetic login proof")
         break
 
     sock.sendto(MAGIC + bytes([S_AUTH_OK]) + b'{"monitors":[],"video_config":{}}', peer)
     if not control.poll(5) or control.recv_bytes(1) != b"A":
         raise RuntimeError("Missing authentication notification on the inherited pipe")
+    if frame:
+        for index in range(1, 161):
+            for chunk in pack_video_chunks(frame, index, True, CODEC_H264, 1, 0):
+                sock.sendto(chunk, peer)
+            if control.poll(0.05):
+                signal = control.recv_bytes(8)
+                if len(signal) == 7 and signal.startswith(b"F"):
+                    elapsed = int.from_bytes(signal[1:], "big") - started
+                    if elapsed < 0 or elapsed > round(time.perf_counter() * 1000) - started + 1:
+                        raise RuntimeError("Out of range presentation time")
+                    print(f"Viewer process launch to synthetic first frame on loopback: {elapsed} ms", flush=True)
+                    break
+        else:
+            raise RuntimeError("No first frame from the authenticated account viewer")
     if marker:
         _settings(sock, proc, peer, marker)
     control.send_bytes(b"X")
@@ -275,8 +297,14 @@ def main():
     if args.settings and (source or os.name != "nt"):
         parser.error("--settings requires the packaged Windows build")
     marker = "smoke-" + secrets.token_hex(8) if args.settings else ""
+    _run(source, marker)
+    if not marker:
+        _run(source, marker, frame=_test_frame())
+
+
+def _run(source, marker, frame=None):
     cmd = _command(source)
-    password = secrets.token_hex(16)
+    password = secrets.token_hex(32 if frame else 16)
     with TemporaryDirectory() as work, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((LOCAL, 0))
         sock.settimeout(0.25)
@@ -288,9 +316,14 @@ def main():
         parent, child = Pipe()
         with parent:
             with child, chdir(work), patch.dict(os.environ, env, clear=True):
-                proc = _launch_viewer(cmd, password, True, DEVICE, child.fileno())
+                started = round(time.perf_counter() * 1000)
+                if frame:
+                    proc = _launch_viewer(cmd, "", False, DEVICE, child.fileno(),
+                                          account_seed=password, account_resume=True)
+                else:
+                    proc = _launch_viewer(cmd, password, True, DEVICE, child.fileno())
             try:
-                _exercise(sock, proc, parent, password, marker)
+                _exercise(sock, proc, parent, password, marker, frame=frame, started=started)
             finally:
                 if proc.poll() is None:
                     # A failed one-file bootloader can also own a viewer child.

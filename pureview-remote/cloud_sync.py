@@ -70,6 +70,8 @@ class FolderTransfer:
 class LocalProfile:
     """Bind both the sync key and the optional OAuth cache to the Windows user."""
 
+    namespace = _NAMESPACE
+
     def __init__(self, path=None):
         base = os.environ.get("LOCALAPPDATA")
         self.path = Path(path) if path else (
@@ -117,9 +119,9 @@ class LocalProfile:
             if len(payload) > 4 * 1024 * 1024:
                 raise ValueError
             decoded = _dpapi(payload, protect=False)
-            if not decoded.startswith(_NAMESPACE):
+            if not decoded.startswith(self.namespace):
                 raise ValueError
-            data = json.loads(decoded[len(_NAMESPACE):])
+            data = json.loads(decoded[len(self.namespace):])
             if not isinstance(data, dict):
                 raise ValueError
             return data
@@ -131,7 +133,7 @@ class LocalProfile:
             if not self.path:
                 raise OSError
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-            secured = _dpapi(_NAMESPACE + raw, protect=True)
+            secured = _dpapi(self.namespace + raw, protect=True)
             if not secured or len(secured) > 4 * 1024 * 1024:
                 raise ValueError
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +230,12 @@ class SyncService:
                     raise UserSyncError(_CHANGED)
             else:
                 self._check_current()
+            if self.state.mode == "account_graph" or self.state.recovery:
+                from account_quick import prune
+                prune(self.local)
+                if self.graph_login:
+                    from host_trust import Registry
+                    Registry(self.local.path, self.graph_login).remove()
             self.local.clear()
             self._store = self._login = self._data = None
             self.state = Snapshot()
@@ -264,6 +272,12 @@ class SyncService:
         for key in ("access_host", "access_folder", "access_epoch", "access_file"):
             data.pop(key, None)
         state = self._snapshot(data)
+        if self.graph_login and (removed := self.state.items.keys() - state.items.keys()):
+            from account_quick import prune
+            prune(self.local, self.graph_login, removed)
+            if self.did in removed:
+                from host_trust import Registry
+                Registry(self.local.path, self.graph_login).remove()
         # Avoid rewriting a profile for a timestamp alone.
         if self._data is None or dict(data, checked=self._data["checked"]) != self._data:
             self.local.write(data)

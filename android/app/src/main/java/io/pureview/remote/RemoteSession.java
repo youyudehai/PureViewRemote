@@ -34,6 +34,7 @@ public final class RemoteSession implements AutoCloseable {
     public interface Listener {
         void onStatus(String text);
         void onAuthenticated();
+        default void onTrustResult(AccountTrust result) {}
         default void onInitialVideo(JSONObject config) {}
         default void onVideoState(JSONObject config, JSONObject runtime) {}
         default void onCursor(float x, float y, boolean embedded) {}
@@ -102,9 +103,11 @@ public final class RemoteSession implements AutoCloseable {
         timers.setRemoveOnCancelPolicy(true);
     }
 
-    public synchronized void connect(String mode, String secret) {
+    public void connect(String mode, String secret) { connect(mode, secret, null); }
+
+    synchronized void connect(String mode, String secret, AccountTrust trust) {
         if (phase != Phase.NEW) throw new IllegalStateException("请新建连接");
-        auth = new AuthProof(target, mode, secret);
+        auth = new AuthProof(target, mode, secret, trust);
         phase = Phase.OPENING;
         if (forwarder == null) timeout(15, "连接超时，请检查电脑地址和网络。");
         else timeout(30, "组网超时，请检查电脑端跨网服务、连接凭据和网络。");
@@ -311,6 +314,16 @@ public final class RemoteSession implements AutoCloseable {
         String type = msg.getString("type");
         if ("auth_fail".equals(type)) {
             AuthProof proof = auth;
+            AccountTrust invalid = proof == null ? null : proof.trustResult(msg);
+            if (invalid != null) {
+                listener.onTrustResult(invalid);
+                finish("电脑未接受本机的快连凭据，请重新验证同账号。");
+                return;
+            }
+            if (proof != null && proof.isAccount() && "account_unavailable".equals(msg.opt("code"))) {
+                finish("电脑暂时无法验证同账号连接，请稍后重试。");
+                return;
+            }
             finish(proof != null && proof.isAccount()
                     ? "账号授权无效或已过期。请更新两端，登录同一微软个人账号，并确认电脑的被控服务正在运行。"
                     : "连接未获授权，请检查凭据或在电脑端确认。");
@@ -335,14 +348,17 @@ public final class RemoteSession implements AutoCloseable {
             }
             listener.onStatus("请在被控电脑上确认本次连接。");
         } else if ("auth_ok".equals(type)) {
+            AccountTrust enrolled;
             synchronized (this) {
                 if (phase != Phase.AUTH) throw new GeneralSecurityException();
+                enrolled = auth.trustResult(msg);
                 auth.close();
                 auth = null;
                 phase = Phase.ACTIVE;
                 deadline.cancel(false);
                 timers.scheduleWithFixedDelay(this::ping, 1, 1, TimeUnit.SECONDS);
             }
+            if (enrolled != null) listener.onTrustResult(enrolled);
             JSONObject config = msg.optJSONObject("video_config");
             if (config != null) listener.onInitialVideo(config);
             listener.onAuthenticated();

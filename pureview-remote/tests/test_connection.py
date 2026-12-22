@@ -177,6 +177,41 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(len(self.processes), 1)
         self.processes[0].terminate.assert_called_once()
 
+    def _resume_client(self):
+        c = self.client
+        c._account_mode = c._account_resume = True
+        c.auth_code, c._account_seed, c._account_mesh = "", "a" * 64, "b" * 24
+        return c
+
+    def test_resume_needs_hello_but_no_early_diagnostic_process(self):
+        c = self._resume_client()
+        self.rows = [DIRECT]
+
+        def probe(host, port, timeout):
+            self.assertEqual(host, "127.0.0.1")
+            c._query_cli_json.assert_not_called()
+            if self.now < 1:
+                self.now += timeout
+                return False
+            return True
+
+        self.probe.side_effect = probe
+        c._worker(True)
+        c.open_window.assert_called_once()
+        self.discover.assert_not_called()
+        self.assertEqual(c._mode, "direct")
+        self.assertLess(self.now, 1.1)
+
+    def test_stale_mesh_is_distinct_from_credential_rejection_and_still_retries_tcp(self):
+        c = self._resume_client()
+        c._worker(True)
+        self.assertAlmostEqual(self.now, tunnel.RESUME_MESH_TIMEOUT)
+        self.assertEqual(len(self.processes), 2)
+        self.assertEqual(self.messages[-1][0], "account_unreachable")
+        c.open_window.assert_not_called()
+        for proc in self.processes:
+            proc.terminate.assert_called_once()
+
     def test_relay_is_usable_then_stable_direct_upgrades_without_relaunch(self):
         self.probe.return_value = True
         self.rows = [RELAY, LOCAL]

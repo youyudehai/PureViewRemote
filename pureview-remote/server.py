@@ -86,6 +86,7 @@ class AuthChallenge:
     request_hash: bytes
     nonce: str = field(default_factory=lambda: secrets.token_hex(32))
     expires: float = field(default_factory=lambda: time.monotonic() + _CHALLENGE_TTL)
+    authority: object | None = field(default=None, repr=False)
 
     def payload(self) -> dict:
         return {"type": "auth_challenge", "proof_mode": self.mode,
@@ -101,6 +102,7 @@ class AuthGrant:
     public_key: str
     request_hash: bytes
     response_hash: bytes
+    resume: bool = False
 
 
 @dataclass
@@ -241,10 +243,22 @@ class PureViewServer:
         payload = json.dumps(msg, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("ascii")).digest()
 
+    def _auth_failure(self, msg: dict | None) -> dict:
+        # Only an authoritative miss should evict a cached controller key.
+        # Startup, a Graph outage, another live session or a stale reply may
+        # otherwise cause a valid enrollment to be discarded on both clients.
+        if msg and msg.get("proof_mode") == "account" and valid_public_key(msg.get("public_key")):
+            grants = getattr(self.config, "account_grants", None)
+            if not self._stopping and grants and grants.unknown(msg["public_key"]) is True:
+                return {"code": "invalid_credentials", "reason": "连接凭据无效或已过期"}
+            return {"code": "account_unavailable", "reason": "同账号连接暂不可用，请稍后重试"}
+        return {"reason": "连接凭据无效或已过期"}
+
     def _issue_challenge(self, ip: str, msg: dict) -> AuthChallenge | None:
         if self._stopping or "nonce" in msg or "signature" in msg:
             return None
         mode = msg.get("proof_mode")
+        authority = None
         cfg = self.config
         if mode == "device":
             key = msg.get("public_key")
@@ -259,18 +273,19 @@ class PureViewServer:
             key = cfg.password_public_key
         elif mode == "account":
             # A network claim alone never confers trust. The local host must
-            # already have admitted this one-use key via its account broker.
+            # have admitted this key via its account broker or a trusted enrollment.
             key = msg.get("public_key")
             grants = getattr(cfg, "account_grants", None)
             # Both account controllers use the embedded no-TUN forwarder.
             if (ip != "127.0.0.1" or any(field in msg for field in ("pin", "token", "password"))
-                    or not valid_public_key(key) or grants is None or grants.valid(key) is not True):
+                    or not valid_public_key(key) or grants is None
+                    or (authority := grants.authority(key)) is None):
                 return None
         else:
             return None
         if not self._within_limit(self._issued_challenges, ip, 24, record=True):
             return None
-        return AuthChallenge(mode, cfg.device_id, key, self._auth_hash(msg))
+        return AuthChallenge(mode, cfg.device_id, key, self._auth_hash(msg), authority=authority)
 
     def _verify_auth(self, msg: dict, challenge: AuthChallenge | None) -> AuthGrant | None:
         cfg = self.config
@@ -293,12 +308,15 @@ class PureViewServer:
             key = challenge.public_key
             request_hash = challenge.request_hash
 
+        resume = False
         if challenge and challenge.mode == "account":
             # Concurrent challenges may exist on different sockets. Consume
             # atomically only after the signature and original request match.
             grants = getattr(cfg, "account_grants", None)
-            if self._stopping or grants is None or grants.consume(key) is not True:
+            if (self._stopping or grants is None or challenge.authority is None
+                    or grants.consume(key, response_hash, challenge.authority) is not True):
                 return None
+            resume = grants.resuming(key, response_hash)
             policy = "account"
         elif challenge and challenge.mode == "password":
             policy = "password"
@@ -308,7 +326,7 @@ class PureViewServer:
             policy = "unattended"
         else:
             policy = "approval"
-        grant = AuthGrant(policy, cfg.device_id, key, request_hash, response_hash)
+        grant = AuthGrant(policy, cfg.device_id, key, request_hash, response_hash, resume)
         if self._auth_still_valid(msg, grant):
             return grant
         self._release_account(grant)
@@ -320,7 +338,7 @@ class PureViewServer:
             return False
         if grant.policy == "account":
             grants = getattr(cfg, "account_grants", None)
-            return grants is not None and grants.active(grant.public_key) is True
+            return grants is not None and grants.active(grant.public_key, grant.response_hash) is True
         if grant.policy == "password":
             return cfg.password_active and cfg.password_public_key == grant.public_key
         if not cfg.verify_pin_or_token(pin=msg.get("pin", ""), token=msg.get("token", "")):
@@ -335,7 +353,14 @@ class PureViewServer:
         if grant and grant.policy == "account":
             grants = getattr(self.config, "account_grants", None)
             if grants is not None:
-                grants.release(grant.public_key)
+                grants.release(grant.public_key, grant.response_hash)
+
+    async def _confirm_account(self, grant: AuthGrant, request: dict, name: str) -> bool:
+        grants = getattr(self.config, "account_grants", None)
+        if grant.policy != "account" or grants is None or self._account_revoked(grant):
+            return False
+        return await asyncio.to_thread(grants.confirm, grant.device_id, grant.public_key,
+                                       grant.response_hash, request, name)
 
     def _account_revoked(self, grant: AuthGrant | None) -> bool:
         return bool(grant and grant.policy == "account" and not self._auth_still_valid({}, grant))
@@ -1102,7 +1127,7 @@ class PureViewServer:
         grant = self._verify_auth(auth, challenge) if auth and self._check_rate_limit(ip) else None
         if grant is None:
             self._record_auth_fail(ip)
-            await self._send_json(ws, {"type": "auth_fail", "reason": "连接凭据无效或已过期"})
+            await self._send_json(ws, {"type": "auth_fail", **self._auth_failure(auth)})
             await ws.close(4003, "Invalid credentials")
             return
 
@@ -1152,7 +1177,10 @@ class PureViewServer:
                 state = await asyncio.to_thread(self._build_viewer_state)
             else:
                 state = await self._get_state_payload()
-        if state is None or not self._auth_still_valid(auth, grant):
+        confirmed = False
+        if state is not None and grant.resume:
+            confirmed = await self._confirm_account(grant, auth, client_name)
+        if state is None or not self._auth_still_valid(auth, grant) or grant.resume and not confirmed:
             await self._send_json(ws, {"type": "auth_fail", "reason": "授权已失效，请重新连接"})
             await ws.close(4003, "Authorization expired")
             return
@@ -1174,6 +1202,10 @@ class PureViewServer:
 
         try:
             if grant.policy == "account":
+                if not grant.resume and "trust_key" in auth:
+                    confirmed = await self._confirm_account(grant, auth, client_name)
+                if confirmed:
+                    state = dict(state, account_trust=True)
                 self._watch_account(grant, lambda: self.clients.get(ws) is sess, lambda: self._revoke_account_ws(sess))
                 if self.clients.get(ws) is not sess:
                     return

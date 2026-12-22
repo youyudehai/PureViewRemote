@@ -39,7 +39,7 @@ final class AccountAccess {
         final Pairing pc;
         final String seed, meshSecret;
 
-        private Grant(Pairing pc, String seed, String meshSecret) {
+        Grant(Pairing pc, String seed, String meshSecret) {
             this.pc = pc;
             this.seed = seed;
             this.meshSecret = meshSecret;

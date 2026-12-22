@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import access_keys
 import client_tunnel as tunnel
@@ -17,6 +17,7 @@ SEED = "ab" * 32
 MESH = "cd" * 12
 KEY = access_keys.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(SEED))
 PUBLIC = access_keys.public_key_hex(KEY)
+TRUST = {"trust_key": "cd" * 32, "trust_sig": "ef" * 64}
 
 
 def client(**overrides):
@@ -28,9 +29,13 @@ class AccountTunnelTests(unittest.TestCase):
     def test_invalid_or_mixed_grant_is_rejected_before_launch(self):
         for options in (dict(account_seed=None), dict(account_mesh=None), dict(account_mesh=MESH.upper()),
                         dict(account_seed=SEED + " "), dict(auth_code="1234"), dict(password_mode=True),
+                        dict(account_trust=TRUST, account_resume=True), dict(account_resume=1),
+                        dict(account_trust={**TRUST, "pin": ""}), dict(account_trust={**TRUST, "trust_sig": ""}),
                         dict(device_id="127.0.0.1"), dict(device_id=""), dict(remote_port=65535)):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 client(**options)
+        with self.assertRaises(ValueError):
+            tunnel.EasyTierClientTunnel(DEVICE, "1234", account_trust=TRUST)
 
     def test_private_mesh_is_required_even_if_lan_responds(self):
         c = client()
@@ -84,12 +89,38 @@ class AccountTunnelTests(unittest.TestCase):
 
     def test_malformed_pipe_message_cannot_choose_a_fallback(self):
         for extra in (dict(account_seed="invalid"), dict(device_id=""), dict(password_mode=False),
-                      dict(auth_code="1234"), dict(account_mesh=MESH)):
+                      dict(auth_code="1234"), dict(account_mesh=MESH), dict(account_resume="1"),
+                      dict(account_trust={**TRUST, "public_key": PUBLIC}), dict(account_trust={}),
+                      dict(account_trust=TRUST, account_resume=True)):
             data = json.dumps({**dict(account_seed=SEED, device_id=DEVICE), **extra}).encode()
             with (patch.object(viewer.os, "name", "posix"),
                   patch.object(viewer.os, "fdopen", return_value=io.BytesIO(data)),
                   self.assertRaises(ValueError)):
-                viewer._read_viewer_auth(1)
+                viewer._read_viewer_auth(1, account_options={})
+
+    def test_new_options_only_travel_inside_the_private_inherited_pipe(self):
+        for options in (dict(account_trust=TRUST), dict(account_resume=True)):
+            c = client(**options)
+            c.local_udp_port = TARGET[1]
+            popen = subprocess.Popen
+            check = (
+                "import sys,native_viewer as v; options={}; "
+                "v._read_viewer_auth(int(sys.argv[-1]),account_options=options); "
+                "assert options==({'account_resume':True} if sys.argv[1]=='resume' else "
+                "{'account_trust':{'trust_key':'cd'*32,'trust_sig':'ef'*64}})"
+            )
+
+            def child(cmd, **kwargs):
+                for sensitive in (SEED, MESH, *TRUST.values()):
+                    self.assertNotIn(sensitive, str((cmd, kwargs)))
+                mode = "resume" if "account_resume" in options else "enroll"
+                return popen([sys.executable, "-B", "-c", check, mode, *cmd[-2:]],
+                             cwd=Path(viewer.__file__).parent, **kwargs)
+
+            with self.subTest(options=options.keys()), patch.object(tunnel.subprocess, "Popen", side_effect=child):
+                self.assertTrue(c.open_window())
+                self.addCleanup(c._session_pipe.close)
+                self.assertEqual(c._viewer_proc.wait(timeout=20), 0)
 
     def test_viewer_launcher_keeps_account_key_separate_from_saved_identity(self):
         with (patch.object(viewer.logging, "FileHandler"), patch.object(viewer.logging, "basicConfig"),
@@ -108,14 +139,71 @@ class AccountTunnelTests(unittest.TestCase):
 
 
 class AccountProofTests(unittest.TestCase):
-    def exchange(self, *replies):
+    def exchange(self, *replies, **options):
         with (patch.object(viewer.socket, "socket"), patch.object(viewer, "disable_udp_connreset"),
               patch.object(viewer, "_detect_preferred_hwaccel", return_value=None)):
-            v = viewer.NativeRemoteViewer(*TARGET, "", account_key=KEY, device_id=DEVICE)
+            v = viewer.NativeRemoteViewer(*TARGET, "", account_key=KEY, device_id=DEVICE, **options)
+        self.events = []
+        self.c = client(on_account_trusted=lambda: self.events.append("saved"),
+                        on_status=lambda state, _: self.events.append(state), **options)
+        self.c._viewer_proc = Mock()
+        self.c._viewer_proc.poll.return_value = None
+        self.c._session_pipe, v._session_pipe = tunnel.Pipe()
+        self.addCleanup(self.c._session_pipe.close)
+        self.addCleanup(v._session_pipe.close)
         v.sock.recvfrom.side_effect = [*replies, OSError()]
         v._receive_packets()
+        self.c._viewer_active()
         packets = [call.args[0] for call in v.sock.sendto.call_args_list]
         return v, [json.loads(pkt[3:]) for pkt in packets if pkt[2] == viewer.C_AUTH]
+
+    def test_first_frame_time_uses_actual_presentation_and_is_reported_once(self):
+        v, _ = self.exchange(challenge("account"), response(viewer.S_AUTH_OK), account_resume=True)
+        self.c._account_started = 100
+        messages = []
+        self.c.on_status = lambda state, message: messages.append((state, message))
+        with patch.object(tunnel.time, "perf_counter", return_value=103):
+            for stamp in (99999, 150000, 101234, 102111):
+                v._session_pipe.send_bytes(b"F" + stamp.to_bytes(6, "big"))
+                self.c._viewer_active()
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0][0], "first_frame")
+        self.assertIn("信任快连 · 连接到首帧 1234 ms", messages[0][1])
+
+    def test_enrolls_only_on_first_explicit_confirmation_after_proof(self):
+        ok = response(viewer.S_AUTH_OK, {"account_trust": True})
+        for first, expected in ((ok, ["saved", "authenticated"]),
+                                (response(viewer.S_AUTH_OK), ["authenticated"]),
+                                (response(viewer.S_AUTH_OK, {"account_trust": 1}), ["authenticated"])):
+            _, (initial, proof) = self.exchange(challenge("account"), first, ok, account_trust=TRUST)
+            self.assertEqual(self.events, expected)
+            self.assertEqual({k: initial[k] for k in TRUST}, TRUST)
+            self.assertEqual(proof, dict(initial, nonce=NONCE, signature=proof["signature"]))
+        self.exchange(ok, account_trust=TRUST)
+        self.assertFalse(self.events)
+
+    def test_resume_signs_fresh_challenge_without_reenrolling(self):
+        v, (initial, proof) = self.exchange(challenge("account"), response(viewer.S_AUTH_OK, {"account_trust": True}),
+                                            account_resume=True)
+        self.assertTrue(v.authenticated)
+        self.assertEqual(self.events, ["authenticated"])
+        self.assertFalse({"account_resume", "trust_key", "trust_sig", "pin"} & initial.keys())
+        self.assertTrue(access_keys.verify_signature(PUBLIC, "account", DEVICE, NONCE, proof["signature"]))
+
+    def test_only_rejected_resume_credentials_trigger_a_new_verification_prompt(self):
+        denied = response(viewer.S_AUTH_FAIL, {"code": "invalid_credentials"})
+        v, _ = self.exchange(denied, account_resume=True)
+        self.assertEqual(self.events, ["account_rejected"])
+        self.assertTrue(v._resume_rejected)
+        self.assertFalse(v.auth_error)
+        for packets in ([response(viewer.S_AUTH_FAIL, {"reason": "rate limit"})],
+                        [challenge("account"), response(viewer.S_AUTH_OK), denied]):
+            v, _ = self.exchange(*packets, account_resume=True)
+            self.assertTrue(v.auth_error)
+            self.assertNotIn("account_rejected", self.events)
+        v, _ = self.exchange(denied, account_trust=TRUST)
+        self.assertTrue(v.auth_error)
+        self.assertFalse(self.events)
 
     def test_proves_ownership_once_and_caches_only_the_response_for_retries(self):
         with patch.object(access_keys, "sign_challenge", wraps=access_keys.sign_challenge) as sign:

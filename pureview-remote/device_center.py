@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog
 import webbrowser
 
 import account_host
+import account_quick
 from appearance import apply_theme, color
 from cloud_directory import new_key
 from cloud_errors import UserSyncError
@@ -28,8 +29,9 @@ _OK = "#59dcb1"
 _PRESENCE = {"online": ("●  在线", _OK), "offline": ("○  离线", SECONDARY),
              "unknown": ("○  未知", SECONDARY)}
 _ACCOUNT_NOTICE = ("被控服务运行时，登录同一微软账号的其他设备可直接控制本机。\n"
-                   "暂停服务或退出账号即可停止。")
+                   "首次验证后自动信任，可在「长期授权」撤销。暂停服务或退出账号即可停止。")
 _CONNECT_STAGES = {
+    "quick": "正在连接信任设备",
     "previous": "等待上次请求结束",
     "directory": "1/5  核对设备与账号",
     "verify": "2/5  核验许可文件",
@@ -39,7 +41,15 @@ _CONNECT_STAGES = {
 }
 
 
-def _account_request(gate, service, did, cancel, progress):
+def _account_request(gate, service, did, cancel, progress, *, verify=False):
+    if cancel.is_set():
+        return None
+    login = service.graph_login
+    if login and not verify:
+        cached = account_quick.resume(service, login, did)
+        if cached:
+            progress("quick")
+            return cached
     # A cancelled worker may still be finishing an HTTP PUT. Serialize
     # retries without blocking Tk or queueing already-cancelled attempts.
     if not gate.acquire(blocking=False):
@@ -49,7 +59,9 @@ def _account_request(gate, service, did, cancel, progress):
                 return None
     try:
         if not cancel.is_set():
-            return account_host.connect(service, did, cancel, progress=progress)
+            connection = account_host.connect(service, did, cancel, progress=progress)
+            if not cancel.is_set():
+                return account_quick.prepare(service, login, connection)
     finally:
         gate.release()
 
@@ -79,6 +91,7 @@ class DeviceCenter:
         self._monitor_warning = ""
         self.connecting = None
         self._account_gate = threading.Lock()
+        self._refreshing = False
         self.state = Snapshot()
         self.window = self.timer = self.poll = None
         self.busy = self.stopped = self.started = False
@@ -172,6 +185,7 @@ class DeviceCenter:
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
+        self._refreshing = job == "refresh"
         self.busy, self.progress, self.error = True, progress, ""
         attempt = self.connecting if stages is not None else None
         stage, since = "directory", time.monotonic()
@@ -210,9 +224,12 @@ class DeviceCenter:
                             self.note.configure(text=message)
                 self.poll = self.root.after(90, finish)
                 return
-            self.busy = False
+            self.busy = self._refreshing = False
             previous = self.state
             self.state = self.service.state
+            active = getattr(self.app, "_account_session", None)
+            if active and (active[0] != self.service.graph_login or active[1] not in self.state.items):
+                self.app._disconnect_client()
             self._profile(refresh=job in ("setup", "refresh", "migrate", "transfer"))
             self.monitor.update(self.service)
             self.update_presence()
@@ -786,7 +803,7 @@ class DeviceCenter:
             self.connecting = None
             # An in-flight Graph request may take seconds to unwind. Detach
             # this attempt now so a retry needn't wait for it.
-            if self.poll:
+            if self.poll and not self._refreshing:
                 self.root.after_cancel(self.poll)
                 self.poll = None
                 self.busy = False
@@ -801,7 +818,7 @@ class DeviceCenter:
             self.app._reset_client()
             self.app._account_status("已取消同账号连接。")
 
-    def _connect(self, did):
+    def _connect(self, did, *, verify=False):
         if self.stopped or did == self.did or did not in self.state.items:
             return
         if self.app.client_tunnel is not None:
@@ -811,7 +828,12 @@ class DeviceCenter:
             if self.connecting:
                 return
             if self.busy:
-                self.app._account_status("正在刷新账号列表，请稍后点击连接。")
+                # The periodic refresh can take several seconds at launch.
+                # A local, already paired target need not wait for Graph.
+                if self._refreshing and not verify and self.service.graph_login:
+                    self._during_refresh(did)
+                else:
+                    self.app._account_status("正在刷新账号列表，请稍后点击连接。")
                 return
             self.close()
             cancel = threading.Event()
@@ -819,27 +841,76 @@ class DeviceCenter:
             self.connecting = (did, cancel)
             stages = queue.SimpleQueue()
             self._run("account_connect", partial(_account_request, self._account_gate, self.service,
-                                                  did, cancel, stages.put),
-                      _CONNECT_STAGES["directory"] + " · 0 秒", stages=stages)
+                                                  did, cancel, stages.put, verify=verify),
+                      "正在核对设备与本机信任记录…" if not verify else "正在重新验证账号…", stages=stages)
             return
         self.close()
         self.app._on_recent_select(self._recent(did), connect=True)
+
+    def retry_quick(self, attempt, message, *, rejected):
+        if self.stopped or attempt.login != self.service.graph_login:
+            return
+        if rejected:
+            def forget():
+                try:
+                    attempt.forget(self.service)
+                except UserSyncError:
+                    self.app._log_from_thread("未能清理已失效的快连记录。")
+            threading.Thread(target=forget, name="Forget-Account", daemon=True).start()
+        if (messagebox.askyesno("重新验证同账号", message + "\n\n要现在通过 OneDrive 重新验证吗？",
+                                parent=self.root, default="no")
+                and not self.stopped and self.service.graph_login == attempt.login):
+            self._connect(attempt.connection.did, verify=True)
+
+    def _during_refresh(self, did):
+        self.close()
+        self.app._prepare_account(did)
+        attempt = self.connecting = (did, threading.Event())
+        result = queue.SimpleQueue()
+        lookup = partial(account_quick.resume, self.service, self.service.graph_login, did)
+        threading.Thread(target=_perform, args=(result, lookup), name="Quick-Connect", daemon=True).start()
+
+        def finish():
+            if self.stopped or self.connecting is not attempt:
+                return
+            try:
+                value, error = result.get_nowait()
+            except queue.Empty:
+                self.root.after(20, finish)
+                return
+            if not value and not error:
+                if self._refreshing:
+                    result.put((None, None))
+                    self.root.after(100, finish)
+                    return
+                self.connecting = None
+                self.app._reset_client()
+                self._connect(did)
+                return
+            self._complete_connection(value, error)
+
+        self.root.after(15, finish)
 
     def _complete_connection(self, result, error):
         did, cancel = self.connecting
         self.connecting = None
         self.app._reset_client()
+        attempt = result if isinstance(result, account_quick.Attempt) else None
+        if attempt:
+            result = attempt.connection
         if cancel.is_set():
             self.app._account_status("已取消同账号连接。")
         elif error:
             self.app._account_status(f"{error} 可改选连接密码或授权码。")
-        elif self.state.mode != "account_graph" or did not in self.state.items:
+        elif (self.state.mode != "account_graph" or did not in self.state.items
+              or attempt and self.service.graph_login != attempt.login):
             self.app._account_status("账号或设备列表已更改，请重试。")
         elif result is None:
             self.app._account_status("请确认对方已更新、登录同一账号并运行被控服务。可改选连接密码或授权码。")
         elif result.did == did:
-            self.app._account_progress("账号验证完成，正在建立连接…")
-            self.app._start_tunnel(did, "", False, account=result)
+            self.app._start_tunnel(did, "", False, account=result, attempt=attempt)
+            self.app._account_progress("正在验证信任设备…" if attempt and attempt.resume
+                                       else "账号验证完成，正在建立连接…")
         else:
             self.app._account_status("设备码不匹配，请刷新同步设备后重试。")
 
@@ -881,13 +952,16 @@ class DeviceCenter:
         graph = self.state.mode == "account_graph"
         title = "切换同步方式" if switch else "退出账号" if graph else "断开本机同步"
         warning = "" if self.state.uses_account else "若使用密钥，请先备份同步密钥。"
-        impact = "同账号设备将无法再直接控制本机。" if graph else ""
+        impact = "本机同账号连接将断开，已保存的同账号信任将清除。" if graph else ""
         extra = "之后可重新选择同步方式。两份列表独立保存。" if switch else ""
         if messagebox.askyesno(title, warning + "确认清除本机同步资料、登录缓存和离线列表吗？\n"
                               f"{impact}原目录文件和其他授权保留。" + extra, parent=self.window):
             self.monitor.update()
             self._presence.update()
             self._refresh_presence()
+            if getattr(self.app, "_account_session", None):
+                self.app._disconnect_client()
+
             self._run("switch" if switch else "unlink", self.service.unlink, "正在清除本机同步资料…")
 
     def _show_key(self):
