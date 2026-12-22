@@ -21,7 +21,6 @@ from easytier_mgr import EasyTierManager, find_easytier_binaries  # noqa: E402
 from input_win import DOM_CODE_TO_SCAN, WindowsInputController  # noqa: E402
 from pairing import derive_easytier_credentials, format_device_id, make_connect_token, parse_connect_token  # noqa: E402
 from monitors import detect_gpu_info, list_monitors  # noqa: E402
-from mp4_parser import parse_init_segment, parse_moof_mdat  # noqa: E402
 from network_info import generate_qr_matrix, get_network_info, qr_to_ascii, qr_to_svg  # noqa: E402
 from server import PKT_AUDIO_OPUS, PKT_AUDIO_PCM, PKT_VIDEO_MSE, PKT_VIDEO_WEBCODECS, PureViewServer  # noqa: E402
 from tls_cert import create_ssl_context, ensure_tls_cert  # noqa: E402
@@ -457,12 +456,10 @@ async def test_live_https_and_wss_end_to_end() -> None:
 
 async def test_easytier_zero_admin_tunnel_e2e() -> None:
     """Real Host->Client zero-admin EasyTier tunnel streaming HTTPS + WSS + NVENC video & Opus audio."""
-    import socket
     import subprocess
 
     core, _ = find_easytier_binaries()
     assert core is not None, "easytier-core.exe must be installed"
-    lan_ip = socket.gethostbyname(socket.gethostname())
 
     with tempfile.TemporaryDirectory() as td:
         cfg = AppConfig(
@@ -619,7 +616,6 @@ async def test_native_udp_easytier_pyav_hotswap_e2e() -> None:
         S_CTRL_ACK,
         S_PONG,
         S_VIDEO_CHUNK,
-        S_VIDEO_CONFIG,
         S_VIDEO_FEC,
         FrameReassembler,
         codec_id_to_pyav,

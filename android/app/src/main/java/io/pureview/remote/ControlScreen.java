@@ -391,7 +391,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         if (presetConsidered || socket == null || metadata == null) return;
         presetConsidered = true;
         Mode preferred = defaults.qualityFor(ui, pc.deviceId);
-        if (preferred == Mode.ORIGINAL) return;
+        if (!preferred.needsPreset()) return;
         if (video.runtime.optInt("viewer_count", -1) != 1) {
             Toast.makeText(ui, "未确认独享画面，保留当前画质。", Toast.LENGTH_SHORT).show();
             return;
@@ -437,7 +437,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private String bitrateState() {
-        String name = selected.title.split(" · ")[0];
+        String name = selected.label;
         if (!selected.adaptive()) return name;
         if (!smartAllowed()) return name + " · 调码暂停（需独享 UDP 热调）";
         return name + " · 动态调码中";
@@ -475,10 +475,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         int delay = updates == 0 ? -1 : current.receiveToDecodeMs();
         String decoding = delay < 0 ? "—" : delay + " ms";
         metrics = fps + " FPS · RTT " + latency + "\n丢帧 " + loss + " · 收帧到解码 " + decoding;
-        String summary = sourceTitle() + " · " + fps + " FPS · RTT " + latency
-                + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now);
-        if (defaults.stats) title.setText(summary);
-        refreshHdr();
+        if (defaults.stats) {
+            title.setText(sourceTitle() + " · " + fps + " FPS · RTT " + latency
+                    + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now));
+        }
         if (selected.adaptive()) {
             int rate = adaptive.sample(now, elapsed, count, gaps, updates, socket.adaptiveRttMs(), delay,
                     video.config.optInt("bitrate_mbps"), smartAllowed(), socket.repairedFrames());
@@ -593,9 +593,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void refreshHdr() {
-        deck.selected(hdr, video.converting());
-        hdr.setText(video.converting() ? "HDR→SDR" :
-                video.runtime.optBoolean("hdr_detected") ? "HDR 转换" : "HDR");
+        boolean converting = video.converting();
+        deck.selected(hdr, converting);
+        String label = converting ? "HDR→SDR" : video.runtime.optBoolean("hdr_detected") ? "HDR 转换" : "HDR";
+        if (!label.contentEquals(hdr.getText())) hdr.setText(label);
     }
 
     private void hdrSettings() {

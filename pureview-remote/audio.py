@@ -438,7 +438,6 @@ class AudioStreamer:
 
                 # IAudioClient::Start (index 10)
                 start_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(acv[10])
-                stop_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(acv[11])
                 if start_fn(ac_ptr) != 0:
                     self._stop_evt.wait(1.0)
                     continue

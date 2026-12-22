@@ -11,7 +11,6 @@ if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--viewer-se
     raise SystemExit(run_panel(int(sys.argv[2])))
 
 import asyncio
-import ctypes
 import logging
 import os
 import secrets
@@ -49,7 +48,6 @@ from version_info import PRODUCT_NAME, VERSION
 
 log = logging.getLogger("pureview.gui")
 
-ACCENT_DARK = "#3179ce"
 PRIMARY_HOVER = "#224ccc"
 SUCCESS = "#59dcb1"
 WARN = "#eab963"
@@ -57,19 +55,6 @@ DANGER = "#cf4357"
 
 FONT_FAMILY = "Microsoft YaHei UI"
 MONO_FAMILY = "Consolas"
-
-
-def _apply_windows_dark_titlebar(win: tk.Tk | tk.Toplevel) -> None:
-    if os.name != "nt":
-        return
-    try:
-        win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
-        val = ctypes.c_int(1)
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+ / Win11)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
-    except Exception:
-        pass
 
 
 def _strong_password(value: str) -> bool:
@@ -384,7 +369,6 @@ class PureViewGUI:
         self._changing_access = False
         self._approval_window = None
         self.client_tunnel: EasyTierClientTunnel | None = None
-        self._qr_photo: ImageTk.PhotoImage | None = None
 
         self.root = tk.Tk()
         self.root.title(f"{PRODUCT_NAME} v{VERSION}")
@@ -402,7 +386,6 @@ class PureViewGUI:
                 self.root.iconbitmap(str(ico_path))
             except Exception:
                 pass
-        _apply_windows_dark_titlebar(self.root)
 
         self._build_ui()
         self._devices().start()
@@ -459,7 +442,7 @@ class PureViewGUI:
         pady: int = 6,
     ) -> tk.Button:
         weight = "bold" if bold else "normal"
-        if bg in (PRIMARY, DANGER, ACCENT_DARK):
+        if bg in (PRIMARY, DANGER):
             fg = "white"
         btn = tk.Button(
             parent,
@@ -647,7 +630,7 @@ class PureViewGUI:
 
     def _dispose_images(self, event):
         if event.widget is self.root:
-            self._brand = self._qr_photo = None
+            self._brand = None
 
     def _columns(self, parent):
         """Two equal columns on common sizes, stacked on narrow high-DPI displays."""
@@ -1232,7 +1215,6 @@ class PureViewGUI:
         dlg.title("管理长期授权")
         dlg.transient(self.root)
         dlg.resizable(False, False)
-        _apply_windows_dark_titlebar(dlg)
         tk.Label(dlg, text="已长期授权的控制端", bg=CARD, fg=TEXT,
                  font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=20, pady=(18, 6))
         tk.Label(dlg, text="首次接入时选择「允许并长期授权」。重连仍需有效授权码或配对令牌。\n"
@@ -1299,7 +1281,6 @@ class PureViewGUI:
         dlg.title("无人值守 · 连接密码")
         dlg.transient(self.root)
         dlg.resizable(False, False)
-        _apply_windows_dark_titlebar(dlg)
         tk.Label(dlg, text="设置无人值守连接密码", bg=CARD, fg=TEXT,
                  font=(FONT_FAMILY, 13, "bold")).pack(anchor="w", padx=22, pady=(18, 8))
         tk.Label(dlg, text="持有设备码和密码的人可直接控制本机。请使用独立强密码。\n"

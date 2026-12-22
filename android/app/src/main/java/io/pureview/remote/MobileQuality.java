@@ -3,21 +3,34 @@ package io.pureview.remote;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.Arrays;
+
 /** Temporary encoder choices. Never write a physical display mode or change HDR here. */
 final class MobileQuality {
     enum Mode {
-        ORIGINAL("原画 · 恢复连接时的编码"),
-        SMART("智能 · 优先原分辨率，动态调码"),
-        OFFICE("4K 办公高清 · HEVC / 60 FPS"),
-        ECONOMY("省流 · 720p / 30 FPS"),
-        BALANCED("均衡 · 1080p / 60 FPS"),
-        QHD("2K · 1440p / 60 FPS"),
-        UHD("4K · 2160p / 60 FPS"),
-        COMPATIBLE("兼容 · H.264 720p / 30 FPS"),
-        RESYNC("重新同步画面");
+        ORIGINAL("原画", "恢复连接时的编码"),
+        SMART("智能", "优先原分辨率，动态调码"),
+        OFFICE("4K 办公高清", "HEVC / 60 FPS"),
+        ECONOMY("省流", "720p / 30 FPS"),
+        BALANCED("均衡", "1080p / 60 FPS"),
+        QHD("2K", "1440p / 60 FPS"),
+        UHD("4K", "2160p / 60 FPS"),
+        COMPATIBLE("兼容", "H.264 720p / 30 FPS"),
+        RESYNC("重新同步画面", "");
 
-        final String title;
-        Mode(String title) { this.title = title; }
+        final String label, title;
+
+        Mode(String label, String detail) {
+            this.label = label;
+            this.title = detail.isEmpty() ? label : label + " · " + detail;
+        }
+
+        static Mode[] startupChoices() {
+            return Arrays.stream(values()).filter(Mode::persistable).toArray(Mode[]::new);
+        }
+
+        boolean persistable() { return this != RESYNC; }
+        boolean needsPreset() { return persistable() && this != ORIGINAL; }
         boolean adaptive() { return this == SMART || this == OFFICE; }
     }
 
@@ -54,6 +67,8 @@ final class MobileQuality {
         };
         String first = "h264".equals(preferred) ? "h264" : "hevc";
         String second = "hevc".equals(first) ? "h264" : "hevc";
+        boolean office = mode == Mode.OFFICE;
+        String[] codecs = office ? new String[]{"hevc"} : new String[]{first, second};
         for (int tier : new int[]{2160, 1440, 1080, 720}) {
             if (tier > limit) continue;
             double scale = Math.min(1, Math.min(tier * 16.0 / 9 / Math.max(sourceW, sourceH),
@@ -61,10 +76,9 @@ final class MobileQuality {
             int width = Math.max(2, (int) (sourceW * scale) & ~1);
             int height = Math.max(2, (int) (sourceH * scale) & ~1);
             if (mode == Mode.COMPATIBLE) return new MobileQuality("h264", width, height, 30, 6, false, false);
-            boolean office = mode == Mode.OFFICE;
             int fps = mode == Mode.ECONOMY ? 30 : 60;
             for (; fps >= 30; fps -= 30) {
-                for (String codec : office ? new String[]{"hevc"} : new String[]{first, second}) {
+                for (String codec : codecs) {
                     if (!hardware.supports(codec, width, height, fps)) continue;
                     int pixels = width * height;
                     int rate = pixels > 2560 * 1440 ? 36 : pixels > 1920 * 1080 ? 22

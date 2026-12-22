@@ -144,8 +144,7 @@ final class AppProfile {
         TextView title = ui.label(details.name, 21, 0xffffffff, true);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
-        Drawable pencil = ui.getDrawable(R.drawable.profile_pencil).mutate();
-        pencil.setTint(0xffffffff);
+        Drawable pencil = ui.icon(R.drawable.profile_pencil, 0xffffffff);
         title.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, pencil, null);
         title.setCompoundDrawablePadding(ui.dp(8));
         title.setContentDescription("修改昵称");

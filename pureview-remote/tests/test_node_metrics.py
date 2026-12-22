@@ -12,7 +12,7 @@ from easytier_mgr import EasyTierManager
 import node_diagnostics as diagnostics
 from node_metrics import NodeMetric, connector, measurements, relay_caption
 from tests import destroy_tk_root
-from tests.test_relay_choice import PEERS, TARGET, connection, snapshot
+from tests.test_relay_choice import TARGET, connection, snapshot
 
 UDP, TCP = DEFAULT_EASYTIER_PEERS
 SH = SHANGHAI_RELAY

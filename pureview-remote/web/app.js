@@ -140,10 +140,8 @@
     framesRendered: 0,
     bytesInWindow: 0,
     lastStatTime: performance.now(),
-    clientFps: 0,
     serverFps: 0,
     rttMs: 0,
-    mbps: 0,
     dropped: 0,
     pingTimer: null,
     toolbarIdleTimer: null,
@@ -579,11 +577,14 @@
     els.loginStatus.classList.toggle("err", isErr);
   }
 
+  function closeControlChannel() {
+    if (!state.ctrlWs) return;
+    try { state.ctrlWs.close(); } catch (_) {}
+    state.ctrlWs = null;
+  }
+
   function openControlChannel(sessionId) {
-    if (state.ctrlWs) {
-      try { state.ctrlWs.close(); } catch (_) {}
-      state.ctrlWs = null;
-    }
+    closeControlChannel();
     if (!sessionId) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const cws = new WebSocket(`${proto}//${location.host}/ws/ctrl?sid=${encodeURIComponent(sessionId)}`);
@@ -610,10 +611,7 @@
   async function connect({ pin = "", token = "", clientName = "", password = false } = {}) {
     // A pending local approval belongs to the existing connection.
     if (els.connectBtn.disabled || (state.ws && state.ws.readyState !== WebSocket.CLOSED)) return;
-    if (state.ctrlWs) {
-      try { state.ctrlWs.close(); } catch (_) {}
-      state.ctrlWs = null;
-    }
+    closeControlChannel();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/ws`;
     setLoginBusy(true);
@@ -705,10 +703,7 @@
       setLoginBusy(false);
       state.connected = false;
       state.pairToken = "";
-      if (state.ctrlWs) {
-        try { state.ctrlWs.close(); } catch (_) {}
-        state.ctrlWs = null;
-      }
+      closeControlChannel();
       clearInterval(state.pingTimer);
       state.hdrSeen.clear();
       els.hdrStatus.textContent = "";
@@ -937,17 +932,18 @@
       const now = performance.now();
       const dt = (now - state.lastStatTime) / 1000;
       if (dt >= 0.8) {
-        state.clientFps = Math.round(state.framesRendered / dt);
-        state.mbps = Number(((state.bytesInWindow * 8) / (dt * 1_000_000)).toFixed(1));
+        const clientFps = Math.round(state.framesRendered / dt);
+        const mbps = Number(((state.bytesInWindow * 8) / (dt * 1_000_000)).toFixed(1));
         state.framesRendered = 0;
         state.bytesInWindow = 0;
         state.lastStatTime = now;
 
-        els.miniStats.textContent = `${state.videoWidth}×${state.videoHeight} · ${state.clientFps}fps · ${state.rttMs}ms`;
-        els.hudRes.textContent = `${state.videoWidth}×${state.videoHeight}`;
-        els.hudFps.textContent = `${state.clientFps} / ${state.serverFps} fps`;
+        const resolution = `${state.videoWidth}×${state.videoHeight}`;
+        els.miniStats.textContent = `${resolution} · ${clientFps}fps · ${state.rttMs}ms`;
+        els.hudRes.textContent = resolution;
+        els.hudFps.textContent = `${clientFps} / ${state.serverFps} fps`;
         els.hudRtt.textContent = `${state.rttMs} ms`;
-        els.hudKbps.textContent = `${state.mbps} Mbps`;
+        els.hudKbps.textContent = `${mbps} Mbps`;
         els.hudCodec.textContent = state.videoCodecLabel;
         els.hudDrop.textContent = String(state.dropped);
         els.connDot.className = state.rttMs > 120 ? "dot warn" : "dot";
@@ -1001,14 +997,6 @@
       sendMouseBtn(e.button, true);
     });
 
-    window.addEventListener("mouseup", (e) => {
-      if (!state.authenticated) return;
-      if (state.mouseDownButtons.has(e.button) || e.target === targetEl || state.pointerLocked) {
-        state.mouseDownButtons.delete(e.button);
-        sendMouseBtn(e.button, false);
-      }
-    });
-
     targetEl.addEventListener("wheel", (e) => {
       if (!state.authenticated) return;
       e.preventDefault();
@@ -1020,6 +1008,15 @@
 
   bindDesktopInput(els.canvas);
   bindDesktopInput(els.mseVideo);
+
+  // Both video surfaces share one release handler, including drags ending outside.
+  window.addEventListener("mouseup", (e) => {
+    if (!state.authenticated) return;
+    if (state.mouseDownButtons.delete(e.button) || state.pointerLocked ||
+        e.target === els.canvas || e.target === els.mseVideo) {
+      sendMouseBtn(e.button, false);
+    }
+  });
 
   // Keyboard handling
   function isTypingInUI() {
@@ -1097,7 +1094,6 @@
     startY: 0,
     lastX: 0,
     lastY: 0,
-    lastTapTime: 0,
     twoFingerDist: 0,
     twoFingerMidY: 0,
     twoFingerMidX: 0,
@@ -1154,7 +1150,6 @@
         }
       } else if (e.touches.length === 2) {
         touch.active = false;
-        clearTimeout(touch.longPressTimer);
         const [t1, t2] = [e.touches[0], e.touches[1]];
         touch.twoFingerDist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
         touch.twoFingerMidX = (t1.clientX + t2.clientX) / 2;
@@ -1235,7 +1230,6 @@
           spawnRipple(touch.startX, touch.startY);
           sendMouseBtn(0, true);
           setTimeout(() => sendMouseBtn(0, false), 35);
-          touch.lastTapTime = performance.now();
         } else if (!touch.active && !touch.twoFingerMoved && e.changedTouches.length >= 1) {
           // Two-finger tap -> Right click
           sendMouseBtn(2, true);
@@ -1272,23 +1266,28 @@
     el.addEventListener("mouseup", up);
   });
 
+  const gamepadKeys = [
+    [0, "Space"], [1, "ControlLeft"], [2, "KeyR"], [3, "KeyE"],
+    [4, "KeyQ"], [5, "KeyF"], [9, "Escape"],
+  ];
+  const wantKeys = new Set();
+
   function pollGamepadLoop() {
     if (!els.chkGamepad.checked || !state.authenticated) {
       state.gamepadRaf = null;
       return;
     }
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const gp = pads && [...pads].find((p) => p && p.connected);
+    const pads = navigator.getGamepads?.();
+    const gp = pads && Array.prototype.find.call(pads, (p) => p?.connected);
     if (gp) {
-      const wantKeys = new Set();
+      wantKeys.clear();
       if (gp.axes[1] < -0.35) wantKeys.add("KeyW");
       if (gp.axes[1] > 0.35) wantKeys.add("KeyS");
       if (gp.axes[0] < -0.35) wantKeys.add("KeyA");
       if (gp.axes[0] > 0.35) wantKeys.add("KeyD");
 
-      const btnMap = { 0: "Space", 1: "ControlLeft", 2: "KeyR", 3: "KeyE", 4: "KeyQ", 5: "KeyF", 9: "Escape" };
-      for (const [idxStr, code] of Object.entries(btnMap)) {
-        if (gp.buttons[Number(idxStr)]?.pressed) wantKeys.add(code);
+      for (const [index, code] of gamepadKeys) {
+        if (gp.buttons[index]?.pressed) wantKeys.add(code);
       }
       for (const k of wantKeys) {
         if (!state.gpKeysHeld.has(k)) {
@@ -1296,7 +1295,7 @@
           state.gpKeysHeld.add(k);
         }
       }
-      for (const k of [...state.gpKeysHeld]) {
+      for (const k of state.gpKeysHeld) {
         if (!wantKeys.has(k)) {
           sendJson({ type: "key", code: k, down: false });
           state.gpKeysHeld.delete(k);

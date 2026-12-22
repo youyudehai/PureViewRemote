@@ -24,7 +24,7 @@ final class SessionPreferences {
 
     SessionPreferences(Theme theme, Mode quality, boolean trackpad, boolean awake, boolean stats) {
         this.theme = theme;
-        this.quality = quality == Mode.RESYNC ? Mode.ORIGINAL : quality;
+        this.quality = quality.persistable() ? quality : Mode.ORIGINAL;
         this.trackpad = trackpad;
         this.awake = awake;
         this.stats = stats;
@@ -32,8 +32,6 @@ final class SessionPreferences {
 
     static final SessionPreferences DEFAULTS =
             new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, true, true);
-
-    boolean needsPreset() { return quality != Mode.ORIGINAL; }
 
     boolean light(boolean systemDark) {
         return theme == Theme.LIGHT || (theme == Theme.SYSTEM && !systemDark);
@@ -62,14 +60,14 @@ final class SessionPreferences {
         if (key == null) return quality;
         try {
             Mode saved = Mode.valueOf(storage(ui).getString(key, quality.name()));
-            return saved == Mode.RESYNC ? quality : saved;
+            return saved.persistable() ? saved : quality;
         } catch (IllegalArgumentException | ClassCastException malformed) {
             return quality;
         }
     }
 
     static void rememberQuality(Context ui, String deviceId, Mode choice) {
-        if (choice == null || choice == Mode.RESYNC) return;
+        if (choice == null || !choice.persistable()) return;
         String key = qualityKey(deviceId);
         if (key != null) storage(ui).edit().putString(key, choice.name()).apply();
     }

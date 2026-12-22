@@ -143,6 +143,23 @@ class MobileBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path._pacer.enqueue.call_count, 2)
         self.assertEqual(len(self.messages()), 2)
 
+    async def test_desktop_and_mobile_convert_once_and_packetize_separately(self):
+        path = self.attach()
+        self.video.init_info = self.mp4
+        await self.host._on_video_init(self.mp4, {})
+        await self.confirm(path)
+        await self.host._send_stream(self.sess, self.mp4)
+        self.udp._transport = Mock()
+        self.udp._pacer = Mock()
+        addr = ("192.0.2.10", 8445)
+        self.udp.clients[addr] = server.UdpClient(addr, "viewer")
+        sample = MediaSample(True, 2000, b"\0\0\0\x06\x65hello", b"fragment")
+        with patch.object(self.udp, "video_payload", wraps=self.udp.video_payload) as convert:
+            await self.host._on_video_frame(sample, 790)
+            convert.assert_called_once_with(sample)
+        self.assertIn(b"hello", self.udp._pacer.enqueue.call_args.args[1][0])
+        self.assertNotIn(b"hello", path._pacer.enqueue.call_args.args[1][0])
+
     async def test_single_mobile_keeps_native_path_and_fallback_reuses_authority(self):
         path = self.attach()
         self.video._running = False

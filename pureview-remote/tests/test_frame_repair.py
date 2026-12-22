@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from mp4_parser import MediaSample
 from udp_proto import (
-    CODEC_AV1, C_NACK, MAGIC, REPAIR_WINDOW, S_VIDEO_CHUNK,
+    CODEC_AV1, C_NACK, FEC_GROUP_SIZE, MAGIC, MAX_CHUNK_PAYLOAD, REPAIR_WINDOW, S_VIDEO_CHUNK, S_VIDEO_FEC,
     FrameReassembler, pack_chunk_nack, pack_video_chunks, unpack_chunk_nack,
 )
 from udp_server import PureViewUdpServer, UdpClient
@@ -59,6 +59,19 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(p[2] == S_VIDEO_CHUNK for p in packets))
         self.feed(packets)
         return miss
+
+    def test_single_chunk_tail_overlaps_previous_parity_group(self):
+        payload = b"".join(bytes([i + 1]) * MAX_CHUNK_PAYLOAD for i in range(FEC_GROUP_SIZE)) + b"tail"
+        packets = pack_video_chunks(payload, 1, True, CODEC_AV1, 0, 100)
+        self.assertEqual([p[2] for p in packets],
+                         [S_VIDEO_CHUNK] * FEC_GROUP_SIZE + [S_VIDEO_FEC, S_VIDEO_CHUNK, S_VIDEO_FEC])
+        # Drop the last full chunk and the short tail. Restoring the latter
+        # needs the full chunk recovered by the first parity packet.
+        for packet in packets[:FEC_GROUP_SIZE - 1]:
+            self.assertIsNone(self.rx.feed(packet))
+        self.assertIsNone(self.rx.feed(packets[FEC_GROUP_SIZE]))
+        self.assertEqual(self.rx.feed(packets[-1]).data, payload)
+        self.assertEqual(self.rx.fec_recoveries, 2)
 
     async def test_active_key_recovery_releases_all_dependent_frames_in_order(self):
         self.feed(await self.packets(True))

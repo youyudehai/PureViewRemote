@@ -6,11 +6,9 @@
   --text: #f1f5f9;
   --muted: #94a3b8;
   --accent: #38bdf8;
-  --accent-2: #6366f1;
   --success: #22c55e;
   --warn: #f59e0b;
   --danger: #ef4444;
-  --radius: 14px;
 }
 
 * {
@@ -320,7 +318,7 @@ html, body {
   opacity: 0.35;
 }
 
-#toolbar-wrap:hover, #toolbar-wrap.expanded {
+#toolbar-wrap:hover {
   opacity: 1;
 }
 
@@ -396,11 +394,6 @@ html, body {
   background: rgba(56, 189, 248, 0.22);
   border-color: rgba(56, 189, 248, 0.55);
   color: #7dd3fc;
-}
-
-.tb-btn.danger:hover {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fecaca;
 }
 
 /* ---------------- Stats HUD ---------------- */

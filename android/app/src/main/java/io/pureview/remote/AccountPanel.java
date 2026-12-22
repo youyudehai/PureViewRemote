@@ -179,12 +179,6 @@ final class AccountPanel {
     boolean loading() { return loading; }
     boolean waitingForLogin() { return login.waiting(); }
 
-    String source() {
-        if (login.waiting()) return "等待登录";
-        if (login.enabled()) return "微软账号";
-        return local.enabled() ? "已选文件" : "";
-    }
-
     private boolean validCatalog() {
         if (fileCatalog) return !login.enabled() && local.enabled();
         return !catalogVersion.isEmpty() && login.enabled() && appCatalog == login.appFolder()

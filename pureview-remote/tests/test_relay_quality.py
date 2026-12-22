@@ -358,7 +358,7 @@ class RelayQualityTests(unittest.TestCase):
         self.v.server_fps = 60
         self.start()
         self.run_stats(3)
-        for i in range(2):
+        for _ in range(2):
             self.assertEqual(len(self.requests), 1)
             self.v._reassembler.incomplete_drops += 1
             self.run_stats(1, fps=15, rtts=(5, 7))

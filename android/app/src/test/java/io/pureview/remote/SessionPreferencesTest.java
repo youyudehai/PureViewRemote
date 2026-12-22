@@ -21,7 +21,7 @@ public class SessionPreferencesTest {
     @Test public void originalDefaultsDoNotRequestAnEncoderChange() {
         SessionPreferences defaults = SessionPreferences.DEFAULTS;
         assertEquals(Mode.ORIGINAL, defaults.quality);
-        assertFalse(defaults.needsPreset());
+        assertFalse(defaults.quality.needsPreset());
         assertTrue(defaults.trackpad);
         assertTrue(defaults.stats);
         assertTrue(defaults.awake);
@@ -39,8 +39,16 @@ public class SessionPreferencesTest {
         for (Mode mode : Mode.values()) {
             SessionPreferences p = new SessionPreferences(Theme.DARK, mode, false, false, false);
             assertEquals(mode == Mode.RESYNC ? Mode.ORIGINAL : mode, p.quality);
-            assertEquals(mode != Mode.ORIGINAL && mode != Mode.RESYNC, p.needsPreset());
+            assertEquals(mode != Mode.ORIGINAL && mode != Mode.RESYNC, p.quality.needsPreset());
         }
-        assertFalse(new SessionPreferences(Theme.SYSTEM, Mode.ORIGINAL, true, false, false).needsPreset());
+        assertFalse(Mode.RESYNC.needsPreset());
+    }
+
+    @Test public void defaultQualityPickerUsesSessionOrderWithoutResync() {
+        assertArrayEquals(new Mode[]{Mode.ORIGINAL, Mode.SMART, Mode.OFFICE, Mode.ECONOMY,
+                Mode.BALANCED, Mode.QHD, Mode.UHD, Mode.COMPATIBLE}, Mode.startupChoices());
+        assertEquals("4K 办公高清", Mode.OFFICE.label);
+        assertEquals("4K 办公高清 · HEVC / 60 FPS", Mode.OFFICE.title);
+        assertEquals("重新同步画面", Mode.RESYNC.title);
     }
 }

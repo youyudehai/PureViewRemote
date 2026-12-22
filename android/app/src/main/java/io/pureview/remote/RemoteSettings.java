@@ -43,8 +43,7 @@ final class RemoteSettings {
     private void open() {
         LinearLayout header = ui.stack(false);
         TextView title = ui.label("设置", 22, colors.ink, true);
-        Drawable gear = ui.getDrawable(R.drawable.home_settings).mutate();
-        gear.setTint(colors.accent);
+        Drawable gear = ui.icon(R.drawable.home_settings, colors.accent);
         title.setCompoundDrawablesRelativeWithIntrinsicBounds(gear, null, null, null);
         title.setCompoundDrawablePadding(ui.dp(9));
         title.setPadding(ui.dp(5), 0, 0, 0);
@@ -74,7 +73,7 @@ final class RemoteSettings {
         LinearLayout quality = ui.stack(false);
         quality.setMinimumHeight(ui.dp(52));
         ui.share(quality, ui.label("默认画质", 16, colors.ink, true));
-        TextView value = ui.label(saved.quality.title.split(" · ")[0] + "  ›", 15, colors.accent, true);
+        TextView value = ui.label(saved.quality.label + "  ›", 15, colors.accent, true);
         quality.addView(value);
         quality.setFocusable(true);
         quality.setOnClickListener(v -> chooseQuality());
@@ -150,7 +149,7 @@ final class RemoteSettings {
     }
 
     private void chooseQuality() {
-        Mode[] choices = {Mode.ORIGINAL, Mode.SMART, Mode.OFFICE, Mode.ECONOMY, Mode.BALANCED, Mode.QHD, Mode.UHD, Mode.COMPATIBLE};
+        Mode[] choices = Mode.startupChoices();
         String[] titles = new String[choices.length];
         int selected = 0;
         for (int i = 0; i < choices.length; i++) {

@@ -492,8 +492,9 @@ class RelayAndSettingsTests(unittest.TestCase):
 
         with patch("appearance.read_theme", return_value="dark"), patch.object(tk.Tk, "mainloop", inspect):
             for i in range(12):
-                v._run_settings_tk()
-                self.assertFalse(v._settings_open)
+                with self.subTest(reopen=i):
+                    v._run_settings_tk()
+                    self.assertFalse(v._settings_open)
 
     @unittest.skipUnless(os.name == "nt", "Windows Tk dialog")
     def test_apply_and_reopen_tk_dialog(self):

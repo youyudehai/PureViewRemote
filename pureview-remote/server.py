@@ -111,7 +111,6 @@ class ClientSession:
     ctrl_ws: ServerConnection | None = None
     mode: str = "webcodecs"       # webcodecs | mse
     audio_enabled: bool = True
-    audio_codec: str = "opus"     # opus | pcm
     needs_keyframe: bool = True
     dropped_frames: int = 0
     sent_frames: int = 0
@@ -125,7 +124,6 @@ class ClientSession:
     mobile: MobileVideo | None = field(default=None, repr=False)
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     last_init: StreamInitInfo | None = field(default=None, repr=False)
-    connected_at: float = field(default_factory=time.monotonic)
     grant: AuthGrant | None = field(default=None, repr=False)
 
 
@@ -175,7 +173,6 @@ class PureViewServer:
         self._base_fps: int = self.config.video.fps
         self._last_runtime_meta: dict = {}
         self._ws_server = None
-        self._synthetic_audio = synthetic_audio
 
         self.video = VideoEncoderPipeline(
             config=replace(self.config.video),
@@ -901,9 +898,7 @@ class PureViewServer:
         await self._broadcast_json({"type": "notice", "level": "warn", "message": message})
 
     async def _on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
-        if self.udp.client_count > 0:
-            await self.udp.on_video_frame(sample, capture_ts_ms)
-        elem = None
+        elem = await self.udp.on_video_frame(sample, capture_ts_ms) if self.udp.client_count else None
         for sess in self.clients.values():
             path = sess.mobile
             if not path or not path.ready or sess.last_init is None or sess.last_init is not self.video.init_info:

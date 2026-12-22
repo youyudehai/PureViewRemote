@@ -297,17 +297,13 @@ py -3.12 -m venv .venv
 
 ## 离线回归测试
 
-在 Windows 构建环境中可单独检查 v1.7 的设备目录和 EXE 版本信息。这里使用临时文件和模拟的 Microsoft 服务响应，不要求登录 OneDrive，也不验证实际账户的云端读写。完整测试清单见 [Windows 构建工作流](../.github/workflows/windows.yml) 的 `Offline regression tests` 步骤。
+在本目录安装构建依赖并完成组件自检后，运行与 Windows 构建流程相同的命令。它自动发现 `tests/test_*.py` 中的测试，覆盖账号同步、授权与签名、设置保存、F8 窗口、音视频切换和 UDP 重组，无需登录微软账号或连接其他设备。
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_cloud_directory tests.test_onedrive_folder tests.test_onedrive_auth tests.test_onedrive_graph tests.test_cloud_sync tests.test_sync_modes tests.test_device_center tests.test_exe_metadata
+.\.venv\Scripts\python.exe -X faulthandler -m unittest discover -v -s tests -t .
 ```
 
-安装构建依赖并完成上述组件自检后，可单独检查 v2.2 的手机安全码、配对窗口、安卓视频通道、NVENC 通信接口、HDR 状态、EasyTier 组件目录、解码队列、画面统计和中继画质调节。
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_mobile_pairing tests.test_mobile_cloud tests.test_mobile_video tests.test_mobile_bridge tests.test_native_encode tests.test_viewer_events tests.test_mesh_runtime tests.test_decode_worker tests.test_viewer_stats tests.test_viewer_latency tests.test_playback_integration tests.test_relay_quality
-```
+如需单独检查某个模块，可运行 `.\.venv\Scripts\python.exe -m unittest tests.test_viewer_events`。
 
 安卓视频模块的离线测试使用模拟会话和发送队列，验证授权、握手、地址绑定、重放拒绝、丢片纠错、加密帧重组、关键帧等待、WSS 回退和智能调码条件。真实手机的网络、硬解和触控表现需要另行实测。
 
@@ -322,12 +318,6 @@ py -3.12 -m venv .venv
 
 最长间隔从发出请求前最后解出的帧算起，到新流首帧为止。v1.9 在此期间可继续解出旧流画面，6 次试验中最长间隔的范围为 25.1 至 91.4 ms。预热期间短暂占用两路编码资源，资源不足时可能回退到重启。这里未测量 NVENC、持续帧率或网络 RTT。
 
-在此目录使用虚拟环境的 Python 运行以下命令。测试不需要连接真实设备，覆盖授权与签名验证、SDL 事件队列、配置保存、音视频热切换、UDP 帧重组及合成画面的 FFmpeg 编解码。
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_offline_legacy tests.test_settings_io tests.test_video_settings tests.test_viewer_events tests.test_stream_switch tests.test_access_policy tests.test_background tests.test_tray_icon tests.test_display_hdr tests.test_hdr_pipeline tests.test_hdr_software tests.test_access_keys tests.test_controller_auth tests.test_signed_access tests.test_link_route tests.test_host_mesh tests.test_connection tests.test_route_change tests.test_fast_mux tests.test_pacer tests.test_viewer_latency tests.test_relay_choice tests.test_relay_quality tests.test_device_history tests.test_recent_ui tests.test_viewer_lifecycle tests.test_appearance tests.test_multi_relay tests.test_route_title tests.test_relay_probe tests.test_node_metrics tests.test_frame_repair tests.test_session_path tests.test_manual_path tests.test_relay_settings tests.test_relay_control tests.test_viewer_path tests.test_relay_metrics tests.test_playback_health tests.test_playback_integration tests.test_route_advisor
-```
-
 Windows 上运行 `python -m tests.mesh_loopback` 可使用内置 EasyTier 在本机分别检查双节点直连、三节点中继、四节点选路和故障切换。打包后运行 `python -m tests.packaged_viewer` 可通过临时回环端口检查 EXE 的登录、进程通知和断开流程，无需接入远端设备。
 
-原有的 `tests/test_suite.py` 还包含依赖 Windows 设备、显卡及网络的集成测试，应在专用测试环境中运行。
+依赖 Windows 设备、显卡及网络的集成测试与离线测试分开。仅在专用测试环境中运行 `python -m tests.windows_integration`。

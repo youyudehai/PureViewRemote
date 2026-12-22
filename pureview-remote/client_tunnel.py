@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 import socket
-import ssl
 import subprocess
 import sys
 import threading
@@ -33,7 +32,6 @@ from paths import RESOURCE_DIR, is_frozen
 from relay_control import RelayControl
 from route_channel import RouteChannel
 from stream_size import RESOLUTION_MODES
-from tls_cert import get_der_spki_pin
 from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 
 log = logging.getLogger("pureview.client_tunnel")
@@ -101,21 +99,6 @@ def _find_free_port(start: int, count: int = 80, udp: bool = False, *, listener:
         except OSError:
             continue
     raise OSError("没有可用的本机端口")
-
-
-def _fetch_server_spki_pin(host: str, port: int, timeout: float = 3.0) -> str:
-    try:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((host, port), timeout=timeout) as raw_sock:
-            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
-                der_cert = tls_sock.getpeercert(binary_form=True)
-        if not der_cert:
-            return ""
-        return get_der_spki_pin(der_cert)
-    except Exception:
-        return ""
 
 
 def _parse_direct_address(raw: str, default_port: int = 8443) -> tuple[str, int] | None:
@@ -226,7 +209,6 @@ class EasyTierClientTunnel:
         self.local_tcp_port: int = 0
         self.local_udp_port: int = 0
         self.rpc_port: int = 0
-        self.spki_pin: str = ""
         self.connected: bool = False
         self.link_summary: str = ""
         self.is_direct_lan: bool = False

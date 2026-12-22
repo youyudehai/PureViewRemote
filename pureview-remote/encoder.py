@@ -118,7 +118,6 @@ class VideoEncoderPipeline:
         self.active_encoder: str = ""
         self.active_monitor: MonitorInfo | None = None
         self.frame_count: int = 0
-        self.bytes_sent: int = 0
         self._last_fps_time: float = time.perf_counter()
         self._last_fps_frames: int = 0
         self.measured_fps: float = 0.0
@@ -635,7 +634,6 @@ class VideoEncoderPipeline:
                     got_frame = True
                     consecutive_failures = 0
                     self.frame_count += 1
-                    self.bytes_sent += len(sample.sample_data)
 
                     now = time.perf_counter()
                     dt = now - self._last_fps_time

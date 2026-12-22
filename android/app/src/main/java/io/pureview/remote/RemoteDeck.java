@@ -112,15 +112,13 @@ final class RemoteDeck extends FrameLayout {
     }
 
     private Drawable icon(int id, int size, int color) {
-        Drawable glyph = ui.getDrawable(id).mutate();
-        glyph.setTint(color);
+        Drawable glyph = ui.icon(id, color);
         glyph.setBounds(0, 0, ui.dp(size), ui.dp(size));
         return glyph;
     }
 
     void installPad(QuickPad.Actions actions) {
         quickPad = new QuickPad(ui, actions);
-        quickPad.setMotionEventSplittingEnabled(false);
         quickPad.setVisibility(GONE);
         addView(quickPad, 0, new LayoutParams(FILL, FILL));
     }

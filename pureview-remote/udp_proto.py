@@ -139,7 +139,6 @@ def hvcc_to_annexb_headers(hvcc: bytes) -> tuple[bytes, int]:
     for _ in range(num_arrays):
         if pos + 3 > len(hvcc):
             break
-        _nal_type = hvcc[pos] & 0x3F
         num_nalus = struct.unpack_from(">H", hvcc, pos + 1)[0]
         pos += 3
         for _ in range(num_nalus):
@@ -189,8 +188,7 @@ def _xor_fixed_blocks(blocks: list[bytes], width: int = MAX_CHUNK_PAYLOAD) -> by
     """Fast C-level arbitrary-precision int XOR across fixed-width byte blocks."""
     acc = 0
     for b in blocks:
-        if len(b) < width:
-            b = b + bytes(width - len(b))
+        # Little-endian integer conversion already treats absent high bytes as zero.
         acc ^= int.from_bytes(b, "little")
     return acc.to_bytes(width, "little")
 
@@ -219,35 +217,30 @@ def pack_video_chunks(
     fid_u32 = frame_id & 0xFFFFFFFF
     cap_u32 = capture_ts_ms & 0xFFFFFFFF
 
-    raw_chunks: list[bytes] = [
-        frame_bytes[idx * MAX_CHUNK_PAYLOAD : (idx + 1) * MAX_CHUNK_PAYLOAD]
-        for idx in range(n_chunks)
-    ]
-
     out: list[bytes] = []
-    for grp_start in range(0, n_chunks, FEC_GROUP_SIZE):
-        grp_end = min(n_chunks, grp_start + FEC_GROUP_SIZE)
-        for idx in range(grp_start, grp_end):
-            hdr = VIDEO_CHUNK_HDR.pack(MAGIC, S_VIDEO_CHUNK, flags, gen_b, fid_u32, idx, n_chunks, cap_u32)
-            out.append(hdr + raw_chunks[idx])
+    group: list[bytes] = []
+    for idx, offset in enumerate(range(0, total_len, MAX_CHUNK_PAYLOAD)):
+        chunk = frame_bytes[offset : offset + MAX_CHUNK_PAYLOAD]
+        hdr = VIDEO_CHUNK_HDR.pack(MAGIC, S_VIDEO_CHUNK, flags, gen_b, fid_u32, idx, n_chunks, cap_u32)
+        out.append(hdr + chunk)
+        if not enable_fec or n_chunks == 1:
+            continue
 
-        if enable_fec and n_chunks >= 2:
-            f_start = grp_start
-            grp = raw_chunks[grp_start:grp_end]
-            if len(grp) < 2:
-                if f_start > 0:
-                    f_start -= 1
-                    grp = raw_chunks[f_start : f_start + 2]
-                else:
-                    continue
-            xor_len = 0
-            for c in grp:
-                xor_len ^= len(c)
-            parity = _xor_fixed_blocks(grp, MAX_CHUNK_PAYLOAD)
-            fhdr = VIDEO_FEC_HDR.pack(
-                MAGIC, S_VIDEO_FEC, flags, gen_b, fid_u32, f_start, len(grp), n_chunks, cap_u32, xor_len & 0xFFFF
-            )
-            out.append(fhdr + parity)
+        # Only retain the current parity group, never a second copy of the full frame.
+        group.append(chunk)
+        if len(group) < FEC_GROUP_SIZE and idx + 1 < n_chunks:
+            continue
+        if len(group) == 1:
+            # A single short tail overlaps the previous group's last data chunk.
+            group.insert(0, frame_bytes[offset - MAX_CHUNK_PAYLOAD : offset])
+        xor_len = 0
+        for part in group:
+            xor_len ^= len(part)
+        fhdr = VIDEO_FEC_HDR.pack(
+            MAGIC, S_VIDEO_FEC, flags, gen_b, fid_u32, idx + 1 - len(group), len(group), n_chunks, cap_u32, xor_len
+        )
+        out.append(fhdr + _xor_fixed_blocks(group))
+        group.clear()
     return out
 
 

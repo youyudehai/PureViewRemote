@@ -32,7 +32,6 @@ from udp_proto import (
     C_MOUSE_WHEEL,
     C_NACK,
     C_PING,
-    CODEC_AV1,
     CODEC_H264,
     CODEC_HEVC,
     MAGIC,
@@ -481,13 +480,14 @@ class PureViewUdpServer:
             return mp4_sample_to_annexb(sample.sample_data, self._nal_len_size, header_prefix=prefix)
         return sample.sample_data
 
-    async def on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> None:
+    async def on_video_frame(self, sample: MediaSample, capture_ts_ms: int) -> bytes | None:
+        """Return the elementary stream, if converted, for use by mobile viewers."""
         if not self.clients or self._transport is None:
-            return
+            return None
 
-        targets = [c for c in list(self.clients.values()) if (not c.needs_keyframe) or sample.is_keyframe]
+        targets = [c for c in self.clients.values() if sample.is_keyframe or not c.needs_keyframe]
         if not targets:
-            return
+            return None
 
         elem = self.video_payload(sample)
 
@@ -501,7 +501,7 @@ class PureViewUdpServer:
             capture_ts_ms=capture_ts_ms,
         )
         if not chunks:
-            return
+            return elem
         self._frame_id = fid
 
         # Data chunks are packed in index order with parity interleaved. Keep
@@ -518,6 +518,7 @@ class PureViewUdpServer:
         # Pacing runs outside the event loop that handles input and PING.
         addrs = [c.addr for c in targets]
         self._pacer.enqueue(addrs, chunks, sample.is_keyframe, self.parent.video.config.fps)
+        return elem
 
     def on_audio_packet(self, payload: bytes, ts_ms: int, is_opus: bool) -> None:
         if not self.clients or not payload or len(payload) > 1350:

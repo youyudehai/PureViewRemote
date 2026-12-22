@@ -105,7 +105,6 @@ class WindowsCursorTracker:
         self._std_map: dict[int, int] = {}
         self._cache: dict[int, bytes] = {}
         self._last_key: tuple[int, int] | None = None
-        self._last_payload: CursorShapePayload | None = None
 
         if self._ok:
             try:
@@ -248,7 +247,6 @@ class WindowsCursorTracker:
 
         payload = CursorShapePayload(key=key, body=body)
         self._last_key = key
-        self._last_payload = payload
         return payload
 
 

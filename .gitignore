@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 build/
 dist/
 *.egg-info/
@@ -40,7 +41,6 @@ local.properties
 *.apk
 *.aab
 *.idsig
-*.pem
 signing.properties
 android/app/src/main/jniLibs/
 .idea/
