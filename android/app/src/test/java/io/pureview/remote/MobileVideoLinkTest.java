@@ -47,7 +47,7 @@ public final class MobileVideoLinkTest {
     }
 
     private static final class Peer implements AutoCloseable, MobileVideoLink.Listener {
-        final DatagramSocket server;
+        DatagramSocket server;
         final MobileVideoLink link;
         final LinkedBlockingQueue<Integer> frames = new LinkedBlockingQueue<>();
         final CountDownLatch ready = new CountDownLatch(1), failed = new CountDownLatch(1);
@@ -155,6 +155,53 @@ public final class MobileVideoLinkTest {
             assertArrayEquals(response, peer.read(0x31)); // first confirmation was lost
             assertEquals(1, peer.starts.get());
             assertFalse(peer.locked);
+        }
+    }
+
+    @Test public void meshForwarderMayBindUdpAfterTheFirstProbe() throws Exception {
+        try (Peer peer = new Peer()) {
+            SocketAddress address = peer.server.getLocalSocketAddress();
+            peer.server.close();
+            peer.link.start();
+            // A connected UDP socket may see ICMP port unreachable immediately.
+            assertFalse(peer.failed.await(120, TimeUnit.MILLISECONDS));
+            peer.server = new DatagramSocket(address);
+            peer.server.setSoTimeout(1700);
+            peer.connect();
+            peer.link.configure(1, 0);
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 1, 1));
+            peer.expect(1);
+            assertEquals(1, peer.starts.get());
+            assertEquals(0, peer.failures.get());
+        }
+    }
+
+    @Test public void meshKeepaliveOnlyRefreshesTheForwarderAndNeverCountsAsVideo() throws Exception {
+        try (Peer peer = new Peer(); DatagramSocket source = new DatagramSocket(0, InetAddress.getByName(LOCAL))) {
+            peer.connect();
+            peer.link.configure(1, 0);
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 1, 1));
+            peer.expect(1);
+            long sent = peer.link.keepMeshAlive(source, 10, 30_009);
+            assertEquals(10, sent);
+            sent = peer.link.keepMeshAlive(source, sent, 30_010);
+            assertEquals(30_010, sent);
+            assertEquals(sent, peer.link.keepMeshAlive(source, sent, 60_009));
+            DatagramPacket hello = new DatagramPacket(new byte[128], 128);
+            peer.server.receive(hello);
+            assertArrayEquals(new byte[]{'P', 'V', 0x05}, Arrays.copyOf(hello.getData(), hello.getLength()));
+            peer.send(new byte[]{'P', 'V', (byte)0x87});
+            peer.send(VideoDatagramsTest.deltaPacket(KEY, 1, 2));
+            peer.expect(2);
+            assertEquals(2, peer.link.receivedFrames());
+            assertEquals(0, peer.link.lostFrames());
+            peer.link.close();
+            assertEquals(sent, peer.link.keepMeshAlive(source, sent, 60_010));
+        }
+        try (MobileVideoLink lan = new MobileVideoLink("192.168.1.2", 8443, offer(), null);
+             DatagramSocket closed = new DatagramSocket(null)) {
+            closed.close(); // The LAN path must not attempt a send.
+            assertEquals(10, lan.keepMeshAlive(closed, 10, 60_010));
         }
     }
 

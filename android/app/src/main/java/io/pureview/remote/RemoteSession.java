@@ -72,6 +72,9 @@ public final class RemoteSession implements AutoCloseable {
     private final RoundTrips probes = new RoundTrips();
     private volatile MobileVideoLink mobile;
     private volatile int generation = -1;
+    private volatile boolean nativeWss;
+    private volatile long wssReceived, wssDropped;
+    private volatile String fallbackReason = "";
     private boolean offerSeen;
     private long lastKeyRequest = Long.MIN_VALUE;
 
@@ -293,7 +296,10 @@ public final class RemoteSession implements AutoCloseable {
             if (data.size() > 16 * 1024 * 1024) { finish("视频帧过大，请降低画质后重试。"); return; }
             // ACK the network-order frame number before submitting to the decoder.
             send(new byte[]{0x14, data.getByte(2), data.getByte(3), data.getByte(4), data.getByte(5)});
-            if (phase == Phase.ACTIVE) listener.onVideo(data.toByteArray());
+            if (phase == Phase.ACTIVE) {
+                wssReceived++;
+                listener.onVideo(data.toByteArray());
+            }
         }
 
         @Override public void onClosing(WebSocket ws, int code, String reason) {
@@ -394,17 +400,25 @@ public final class RemoteSession implements AutoCloseable {
             } else if ("mobile_init".equals(type)) {
                 configureVideo(msg);
             } else if ("mobile_wss".equals(type)) {
+                noteFallback();
                 stopVideo();
-                listener.onStatus("UDP 视频不可用，正在切回 WSS…");
+                listener.onStatus(fallbackReason + "，正在切换到 WSS…");
             } else if ("video_init".equals(type)) {
                 stopVideo();
+                JSONObject stream = msg.getJSONObject("stream");
+                nativeWss = stream.optBoolean("annex_b");
                 report(msg);
-                listener.onStream(msg.getJSONObject("stream"));
+                listener.onStream(stream);
             } else if ("config_updated".equals(type)) {
                 report(msg);
             } else if ("pong".equals(type)) {
                 long sent = msg.optLong("t", -1);
                 if (probes.reply(sent, millis())) {
+                    // Cumulative host discards, not TCP packet loss. Ignore
+                    // malformed or backwards counters and unsolicited pongs.
+                    long dropped = msg.optLong("dropped", -1);
+                    if (mobile == null && dropped > wssDropped && dropped <= Integer.MAX_VALUE)
+                        wssDropped = dropped;
                     if (msg.has("runtime")) report(msg);
                 }
             }
@@ -430,6 +444,8 @@ public final class RemoteSession implements AutoCloseable {
     }
 
     public boolean isUdpVideo() { return generation >= 0; }
+    boolean isNativeWss() { return nativeWss && mobile == null; }
+    String fallbackReason() { return fallbackReason; }
     public long rttMs() { return probes.read(millis()); }
     long adaptiveRttMs() { return probes.take(millis()); }
 
@@ -465,11 +481,11 @@ public final class RemoteSession implements AutoCloseable {
     }
     public long lostFrames() {
         MobileVideoLink link = mobile;
-        return link == null ? 0 : link.lostFrames();
+        return link == null ? wssDropped : link.lostFrames();
     }
     public long receivedFrames() {
         MobileVideoLink link = mobile;
-        return link == null ? 0 : link.receivedFrames();
+        return link == null ? wssReceived : link.receivedFrames();
     }
     long repairedFrames() {
         MobileVideoLink link = mobile;
@@ -541,7 +557,14 @@ public final class RemoteSession implements AutoCloseable {
         if (link != null) link.close();
     }
 
+    private void noteFallback() {
+        if (!fallbackReason.isEmpty()) return;
+        fallbackReason = generation < 0 ? "UDP 通道未建立"
+                : receivedFrames() == 0 ? "UDP 未收到完整首帧" : "UDP 画面中断";
+    }
+
     private void fallback() {
+        noteFallback();
         stopVideo();
         if (phase == Phase.ACTIVE && !socket.send("{\"type\":\"mobile_fallback\"}"))
             finish("无法恢复视频连接。");
@@ -576,7 +599,7 @@ public final class RemoteSession implements AutoCloseable {
     public synchronized void requestKeyFrame() {
         long now = millis();
         if (phase != Phase.ACTIVE
-                || (lastKeyRequest != Long.MIN_VALUE && now - lastKeyRequest < 1_500)) return;
+                || (lastKeyRequest != Long.MIN_VALUE && now - lastKeyRequest < 500)) return;
         lastKeyRequest = now;
         if (!socket.send("{\"type\":\"request_keyframe\"}")) finish("网络繁忙，连接已结束。");
     }

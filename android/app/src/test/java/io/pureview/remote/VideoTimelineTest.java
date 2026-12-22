@@ -30,6 +30,28 @@ public class VideoTimelineTest {
         assertEquals(178, video.delayMs());
     }
 
+    @Test public void repairedBurstSkipsIntermediatePicturesEvenWithShortLocalDecodeTime() {
+        for (int i = 1; i <= 5; i++) video.submit(i, 1_000, 1_000 + i);
+        assertTrue(video.render(1, 1_007));
+        assertFalse(video.render(2, 1_009));
+        assertFalse(video.render(3, 1_011));
+        assertFalse(video.render(4, 1_014));
+        assertTrue(video.render(5, 1_015));
+        assertEquals(15, video.delayMs());
+        // Subsequent live traffic has no artificial hold-off.
+        video.submit(6, 1_016, 1_016);
+        assertTrue(video.render(6, 1_018));
+    }
+
+    @Test public void freshPacedFramesSurviveOneSidedJitter() {
+        for (int i = 0; i < 4; i++) video.submit(i, i * 8, i * 8);
+        // Normal 120 Hz input with codec callbacks batched together.
+        for (int i = 0; i < 4; i++) assertTrue(video.render(i, 30 + i));
+        // Bunched input but output paced for a high-refresh panel.
+        for (int i = 4; i < 8; i++) video.submit(i, 100, 100);
+        for (int i = 4; i < 8; i++) assertTrue(video.render(i, 101 + (i - 4) * 7));
+    }
+
     @Test public void steadyPipelineDelayDoesNotThrottleFrameRate() {
         for (int i = 0; i < 20; i++) {
             video.submit(i, i * 16, i * 16 + 2);

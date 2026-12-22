@@ -6,6 +6,8 @@ import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,7 +23,7 @@ import static io.pureview.remote.PadLayout.Box;
 import static io.pureview.remote.RemoteDeck.COBALT;
 import static io.pureview.remote.RemoteDeck.SKY;
 
-/** Optional controls over the movie. Only the seven visible keys own touch targets. */
+/** Pinned shortcuts and optional mouse controls. Only visible keys own touch targets. */
 final class QuickPad extends FrameLayout {
     interface Actions {
         void keyboard();
@@ -37,13 +39,13 @@ final class QuickPad extends FrameLayout {
     private final MainActivity ui;
     private final Actions actions;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final GradientDrawable rail;
     private final Key[] shortcuts;
     private final MouseKey primary, secondary;
     private final Wheel wheel;
-    private boolean right = true;
+    private boolean right = true, mouse = true;
     private int leftInset, topInset, rightInset, bottomInset;
     private int railX, railY, itemW, itemH, columns;
-    private int keysX, keysY, mouseWidth, wheelWidth, keysH, gap;
 
     private final PadLayout saved = new PadLayout();
     private final View[] controls;
@@ -69,11 +71,15 @@ final class QuickPad extends FrameLayout {
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setTypeface(Typeface.DEFAULT_BOLD);
+        rail = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xf21d3356, 0xed101f3b, 0xeb0d192f});
+        rail.setCornerRadius(ui.dp(18));
+        rail.setStroke(ui.dp(1), 0x738eabe0);
         shortcuts = new Key[]{
-                new Key("键盘", 0, actions::keyboard),
-                new Key("桌面", 1, actions::desktop),
-                new Key("任务视图", 2, actions::overview),
-                new Key("收起", 3, () -> { releaseButtons(); actions.hide(); })
+                new Key("键盘", R.drawable.pad_keyboard, actions::keyboard),
+                new Key("桌面", R.drawable.pad_desktop, actions::desktop),
+                new Key("任务视图", R.drawable.pad_overview, actions::overview),
+                new Key("收起", R.drawable.pad_hide, () -> { releaseButtons(); actions.hide(); })
         };
         for (Key key : shortcuts) addView(key);
         addView(primary = new MouseKey("左键", 0));
@@ -83,16 +89,30 @@ final class QuickPad extends FrameLayout {
         readLayout();
     }
 
+    void showMouse(boolean on) {
+        if (mouse == on) return;
+        mouse = on;
+        if (!on) releaseButtons();
+        updateMouseVisibility();
+    }
+
+    private void updateMouseVisibility() {
+        // GONE also removes these targets from hit testing and accessibility traversal.
+        for (View control : controls) control.setVisibility(mouse || editing() ? VISIBLE : GONE);
+    }
+
     /** Called by RemoteDeck just before measuring its children. All insets are pixels. */
     void position(boolean right, int left, int top, int end, int bottom) {
         if (this.right == right && leftInset == left && topInset == top
                 && rightInset == end && bottomInset == bottom) return;
+        if (this.right != right) shortcuts[3].invalidate();
         this.right = right;
         leftInset = left;
         topInset = top;
         rightInset = end;
         bottomInset = bottom;
         forceLayout();
+        invalidate();
     }
 
     private static void measureKey(View key, int width, int height) {
@@ -105,28 +125,32 @@ final class QuickPad extends FrameLayout {
         setMeasuredDimension(width, height);
         int w = Math.max(0, width - leftInset - rightInset);
         int h = Math.max(0, height - topInset - bottomInset - ui.dp(52));
-        gap = Math.min(ui.dp(6), w / 12);
+        int gap = Math.min(ui.dp(6), w / 12);
         // Stack the two groups on phones in portrait. In a short landscape window
         // move the mouse keys beside the rail, clear of the reserved settings handle.
-        boolean beside = h < ui.dp(282) && w >= ui.dp(268);
-        columns = h < ui.dp(174) || (!beside && h < ui.dp(248)) ? 2 : 1;
-        if (h < ui.dp(120) && w >= ui.dp(410)) columns = 4;
+        boolean withMouse = mouse || editing();
+        boolean beside = withMouse && h < ui.dp(282) && w >= ui.dp(268);
+        boolean stacked = withMouse && !beside;
+        columns = h < ui.dp(stacked ? 248 : 192) ? 2 : 1;
+        if (h < ui.dp(96) && w >= ui.dp(withMouse ? 410 : 208)) columns = 4;
         int rows = 4 / columns;
-        itemW = Math.min(ui.dp(60), w / columns);
+        itemW = Math.min(ui.dp(52), w / columns);
         int railW = itemW * columns;
-        int available = beside ? w - railW - gap : w;
-        int keyW = Math.max(0, Math.min(ui.dp(188), available) - 2 * gap);
-        wheelWidth = Math.min(ui.dp(48), keyW / 3);
-        mouseWidth = (keyW - wheelWidth) / 2;
-        keysH = Math.min(ui.dp(70), beside ? h : h / (rows + 1));
-        itemH = Math.max(0, Math.min(ui.dp(54), (beside ? h : h - keysH - gap) / rows));
+        int keysH = !withMouse ? 0 : Math.min(ui.dp(70), beside ? h : h / (rows + 1));
+        itemH = Math.max(0, Math.min(ui.dp(51), (stacked ? h - keysH - gap : h) / rows));
         railX = right ? width - rightInset - railW : leftInset;
         railY = topInset + ui.dp(52);
+        for (Key key : shortcuts) measureKey(key, itemW, itemH);
+        if (!withMouse) return;
+
+        int available = beside ? w - railW - gap : w;
+        int keyW = Math.max(0, Math.min(ui.dp(188), available) - 2 * gap);
+        int wheelWidth = Math.min(ui.dp(48), keyW / 3);
+        int mouseWidth = (keyW - wheelWidth) / 2;
         int recess = beside ? railW + gap : 0;
         int rowW = 2 * (mouseWidth + gap) + wheelWidth;
-        keysX = right ? width - rightInset - rowW - recess : leftInset + recess;
-        keysY = height - bottomInset - keysH;
-        for (Key key : shortcuts) measureKey(key, itemW, itemH);
+        int keysX = right ? width - rightInset - rowW - recess : leftInset + recess;
+        int keysY = height - bottomInset - keysH;
         this.width = w;
         this.height = Math.max(0, height - topInset - bottomInset);
         tray = new Box(railX - leftInset, 0, railW, ui.dp(52) + itemH * rows);
@@ -148,10 +172,12 @@ final class QuickPad extends FrameLayout {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         if (changed) releaseButtons();
+        rail.setBounds(railX, railY, railX + columns * itemW, railY + itemH * (4 / columns));
         for (int i = 0; i < shortcuts.length; i++) {
             int x = railX + i % columns * itemW, y = railY + i / columns * itemH;
             shortcuts[i].layout(x, y, x + itemW, y + itemH);
         }
+        if (!mouse && !editing()) return;
         for (int i = 0; i < controls.length; i++) {
             Box box = placed[i];
             int x = leftInset + box.x, y = topInset + box.y;
@@ -228,6 +254,7 @@ final class QuickPad extends FrameLayout {
         this.onCancelled = onCancelled;
         draft = new PadLayout();
         draft.copy(saved);
+        updateMouseVisibility();
         moving = -1;
         modified = false;
         opposite = false;
@@ -384,6 +411,7 @@ final class QuickPad extends FrameLayout {
         Runnable callback = save ? onSaved : onCancelled;
         onSaved = onCancelled = null;
         draft = null;
+        updateMouseVisibility();
         moving = -1;
         removeView(editor);
         editor = null;
@@ -409,7 +437,14 @@ final class QuickPad extends FrameLayout {
 
     @Override protected void onDraw(Canvas c) {
         if (!editing()) {
-            capsule(c, railX, railY, itemW * columns, itemH * (4 / columns), 0xe6101d38);
+            rail.draw(c);
+            if (columns == 1) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(ui.dp(1));
+                paint.setColor(0x3f97b5e7);
+                float y = railY + itemH * 3;
+                c.drawLine(railX + itemW * .24f, y, railX + itemW * .76f, y, paint);
+            }
             return;
         }
         c.drawColor(0x59040b19);
@@ -432,13 +467,16 @@ final class QuickPad extends FrameLayout {
     }
 
     private class Key extends View {
-        final String text;
         final int icon;
+        private final String text;
+        private final Drawable glyph;
+        private float unit;
 
         Key(String text, int icon, Runnable onTap) {
             super(ui);
             this.text = text;
             this.icon = icon;
+            glyph = ui.getDrawable(icon).mutate();
             setFocusable(true);
             setContentDescription(text);
             if (onTap != null) setOnClickListener(v -> { if (!editing()) onTap.run(); });
@@ -451,66 +489,41 @@ final class QuickPad extends FrameLayout {
             invalidate();
         }
 
+        boolean mirrorIcon() { return icon == R.drawable.pad_hide && !right; }
+
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            boolean button = icon == R.drawable.pad_mouse;
+            unit = button ? Math.min(w / 64f, h / 70f)
+                    : Math.min(Math.min(w / 50f, h / 49f), getResources().getDisplayMetrics().density);
+            int size = Math.round((button ? 29 : 22) * unit);
+            int x = (w - size) / 2;
+            int y = Math.round((h - size) / 2f - (button ? 8.5f : 7f) * unit);
+            glyph.setBounds(x, y, x + size, y + size);
+        }
+
         @Override protected void onDraw(Canvas c) {
+            if (unit <= 0) return;
             int w = getWidth(), h = getHeight();
             boolean active = isPressed() || isFocused();
-            if (icon >= 4 || active) capsule(c, 0, 0, w, h, active ? COBALT : 0xe61a3057);
-            float unit = icon >= 4 ? Math.min(w / 64f, h / 70f)
-                    : Math.min(Math.min(w / 54f, h / 47f), ui.dp(24) / 24f);
-            if (unit <= 0) return;
-            c.save();
-            c.translate(w / 2f, h / 2f);
-            c.scale(unit, unit);
-            paint.setStrokeWidth(1.8f);
-            paint.setColor(active ? INK : SKY);
-            paint.setStyle(Paint.Style.STROKE);
-            c.save();
-            c.translate(-12, -19);
-            switch (icon) {
-                case 0 -> {
-                    c.drawRoundRect(1, 4, 23, 20, 3, 3, paint);
-                    for (int x = 6; x <= 18; x += 4) {
-                        c.drawPoint(x, 9, paint);
-                        c.drawPoint(x, 12, paint);
-                    }
-                    c.drawLine(8, 16, 16, 16, paint);
-                }
-                case 1 -> {
-                    c.drawRoundRect(2, 3, 22, 17, 2, 2, paint);
-                    c.drawLine(12, 17, 12, 21, paint);
-                    c.drawLine(7, 21, 17, 21, paint);
-                    paint.setColor(MINT);
-                    c.drawLine(6, 13, 11, 13, paint);
-                }
-                case 2 -> {
-                    c.drawRoundRect(1, 4, 13, 20, 2, 2, paint);
-                    c.drawRoundRect(17, 4, 23, 10, 1, 1, paint);
-                    paint.setColor(MINT);
-                    c.drawRoundRect(17, 14, 23, 20, 1, 1, paint);
-                }
-                case 3 -> {
-                    if (!right) c.scale(-1, 1, 12, 12);
-                    c.drawLine(6, 6, 12, 12, paint);
-                    c.drawLine(12, 12, 6, 18, paint);
-                    paint.setColor(MINT);
-                    c.drawLine(18, 5, 18, 19, paint);
-                }
-                default -> {
-                    c.drawRoundRect(4, 1, 20, 23, 7, 7, paint);
-                    c.drawLine(4, 11, 20, 11, paint);
-                    c.drawLine(12, 2, 12, 11, paint);
-                    paint.setColor(MINT);
-                    paint.setStyle(Paint.Style.FILL);
-                    c.drawCircle(icon == 4 ? 8 : 16, 7, 2.4f, paint);
-                }
+            boolean button = icon == R.drawable.pad_mouse;
+            if (button) {
+                capsule(c, 0, 0, w, h, active ? COBALT : 0xdf162c4e);
+            } else if (icon == R.drawable.pad_keyboard || active) {
+                float inset = 4 * unit, radius = 13 * unit;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(active ? 0xff2444b6 : COBALT);
+                c.drawRoundRect(inset, inset, w - inset, h - inset, radius, radius, paint);
             }
+
+            c.save();
+            if (mirrorIcon()) c.scale(-1f, 1f, w / 2f, h / 2f);
+            glyph.draw(c);
             c.restore();
             paint.setStyle(Paint.Style.FILL);
             paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(icon >= 4 ? 13 : 11.5f);
-            paint.setColor(INK);
-            c.drawText(text, 0, 17, paint);
-            c.restore();
+            paint.setTextSize((button ? 13f : 10.5f) * unit);
+            paint.setColor(!active && icon == R.drawable.pad_hide ? 0xffb9cbea : INK);
+            c.drawText(text, w / 2f, h / 2f + (button ? 20 : 15.5f) * unit, paint);
         }
     }
 
@@ -520,7 +533,7 @@ final class QuickPad extends FrameLayout {
         int owner = -1, motion = -1;
 
         MouseKey(String text, int id) {
-            super(text, id == 0 ? 4 : 5, null);
+            super(text, R.drawable.pad_mouse, null);
             this.id = id;
             setContentDescription("鼠标" + text);
             setOnClickListener(v -> {
@@ -531,6 +544,8 @@ final class QuickPad extends FrameLayout {
                 }
             });
         }
+
+        @Override boolean mirrorIcon() { return id == 2; }
 
         void release() {
             if (!held) return;
@@ -584,6 +599,7 @@ final class QuickPad extends FrameLayout {
     }
 
     private final class Wheel extends View {
+        private final Drawable glyph = ui.getDrawable(R.drawable.pad_wheel).mutate();
         private final int slop = ViewConfiguration.get(ui).getScaledTouchSlop();
         private float start, previous;
         private boolean touching, dragging;
@@ -657,21 +673,15 @@ final class QuickPad extends FrameLayout {
             return true;
         }
 
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            float unit = Math.min(w / 48f, h / 70f);
+            int halfW = Math.round(12 * unit), halfH = Math.round(25 * unit);
+            glyph.setBounds(w / 2 - halfW, h / 2 - halfH, w / 2 + halfW, h / 2 + halfH);
+        }
+
         @Override protected void onDraw(Canvas c) {
-            int w = getWidth(), h = getHeight();
-            capsule(c, 0, 0, w, h, touching || isFocused() ? COBALT : 0xe6101d38);
-            float x = w / 2f, u = Math.min(w / 42f, h / 60f);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(2*u);
-            paint.setColor(INK);
-            for (int sign = -1; sign <= 1; sign += 2) {
-                float y = h / 2f + sign * 18*u;
-                c.drawLine(x - 5*u, y, x, y + sign*4*u, paint);
-                c.drawLine(x, y + sign*4*u, x + 5*u, y, paint);
-            }
-            paint.setColor(MINT);
-            for (int i = -1; i <= 1; i++)
-                c.drawLine(x - 7*u, h / 2f + i*4*u, x + 7*u, h / 2f + i*4*u, paint);
+            capsule(c, 0, 0, getWidth(), getHeight(), touching || isFocused() ? COBALT : 0xe110203c);
+            glyph.draw(c);
         }
     }
 }

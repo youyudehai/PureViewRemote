@@ -181,6 +181,46 @@ public class MobileQualityTest {
         }
     }
 
+    @Test public void rememberedHdrDoesNotFollowAReusedMonitorIndex() throws Exception {
+        MobileVideoState state = new MobileVideoState();
+        assertNull(state.displayKey());
+        JSONObject monitor = new JSONObject().put("index", 0).put("device", "screen-1");
+        state.update(null, new JSONObject().put("monitor", monitor));
+        String key = state.displayKey();
+        assertNotNull(key);
+        monitor.put("width", 1920);
+        assertEquals(key, state.displayKey());
+        monitor.put("device", "screen-2");
+        assertNotEquals(key, state.displayKey());
+    }
+
+    @Test public void hdrPreferenceRequiresLiveSupportOnTheSameSoloDisplay() throws Exception {
+        MobileVideoState state = new MobileVideoState();
+        JSONObject runtime = new JSONObject().put("viewer_count", 1).put("hdr_detected", true)
+                .put("monitor", new JSONObject().put("index", 2));
+        state.update(new JSONObject().put("hdr_mode", "off"), runtime);
+        assertFalse(state.canRestoreHdr());
+        state.update(null, new JSONObject().put("mobile_hdr_restore", true));
+        assertTrue(state.canRestoreHdr());
+        assertEquals(2, state.monitor());
+        for (JSONObject change : new JSONObject[]{new JSONObject().put("viewer_count", 2),
+                new JSONObject().put("hdr_detected", false), new JSONObject().put("hdr_fallback", true),
+                new JSONObject().put("monitor", new JSONObject())}) {
+            state.update(null, runtime.put("hdr_fallback", false));
+            state.update(null, change);
+            assertFalse(state.canRestoreHdr());
+        }
+    }
+
+    @Test public void repeatedSevereGapsAreNotMistakenForAnIdleDesktop() {
+        MobileBitrate b = new MobileBitrate();
+        b.reset(0, 20);
+        assertEquals(0, b.sample(1000, 1000, 2, 3, 2, 45, 8, 20, true, 0));
+        assertEquals(14, b.sample(2000, 1000, 2, 3, 2, 45, 8, 20, true, 0));
+        for (int i = 3; i <= 15; ++i)
+            assertEquals(0, b.sample(i * 1000L, 1000, 2, 0, 2, 45, 8, 14, true, 0));
+    }
+
     @Test public void usesMeasuredRttInflationOrSlowDecodeRatherThanAbsoluteRtt() {
         for (boolean network : new boolean[]{false, true}) {
             MobileBitrate b = new MobileBitrate();

@@ -1,12 +1,13 @@
 """Regression tests for desktop settings I/O and safe replacement of config.json."""
 import asyncio
+import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from config import AppConfig
+from config import AppConfig, LauncherPreferences
 from tests import desktop_imports
 
 with desktop_imports():
@@ -35,6 +36,22 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             self.config.save(self.path)
         self.assertEqual(previous, self.path.read_bytes())
         self.assertEqual([self.path], list(self.path.parent.iterdir()))
+
+    def test_launcher_rejects_unknown_fields_and_bad_values_without_replacing_identity(self):
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw.pop("launcher")
+        self.path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(AppConfig.load(self.path).launcher, LauncherPreferences())
+        raw["launcher"] = {"tab": "synced", "method": ["password"], "resolution": "oversize",
+                           "secret": "not-a-setting", "remember": True, "require_approval": False}
+        self.path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded = AppConfig.load(self.path)
+        self.assertEqual(loaded.launcher, LauncherPreferences(tab="synced"))
+        self.assertEqual(loaded.device_id, self.config.device_id)
+        self.assertTrue(loaded.require_approval)
+        loaded.save(self.path)
+        prefs = json.loads(self.path.read_text(encoding="utf-8"))["launcher"]
+        self.assertEqual(prefs, {"method": "code", "resolution": "last", "tab": "synced"})
 
     async def test_save_and_network_probes_dont_block_gui_or_host_loop(self):
         called_on = []

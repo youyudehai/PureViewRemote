@@ -36,6 +36,7 @@ class RestoreHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1] for call in send.call_args_list], [S_AUTH_OK, S_VIDEO_CONFIG])
         self.assertEqual(set(send.call_args_list[0].args[2]), {"monitors", "video_config", "hot_bitrate"})
         self.assertIs(send.call_args_list[1].args[2]["quality_restore"], True)
+        self.assertIs(send.call_args_list[1].args[2]["hdr_restore"], True)
 
         async def restart(vc):
             self.assertTrue(self.host._pipeline_lock.locked())
@@ -83,6 +84,21 @@ class RestoreHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.video.config.monitor_index, 1)
         self.assertEqual(self.video.config.hdr_mode, "off")
         self.assertEqual(self.host.config.video.monitor_index, 0)
+
+    async def test_hdr_restore_requires_current_live_hdr_display_and_remains_temporary(self):
+        self.video.config.hdr_mode = "off"
+        runtime = dict(monitor={"index": 0}, hdr_detected=True, hdr_fallback=False)
+        for seq, bad in enumerate((dict(monitor={"index": 1}), dict(hdr_fallback=True),
+                                   dict(hdr_detected=False), dict(monitor={})), 1):
+            self.host._last_runtime_meta = dict(runtime, **bad)
+            await self.restore(seq, hdr_mode="sdr")
+        self.host._last_runtime_meta = runtime
+        await self.restore(5, hdr_mode="software", monitor_index=1)
+        self.video.restart.assert_not_awaited()
+        await self.restore(6, hdr_mode="sdr", monitor_index=0)
+        self.video.restart.assert_awaited_once()
+        self.assertEqual(self.video.config.hdr_mode, "sdr")
+        self.assertEqual(self.host.config.video.hdr_mode, "off")
 
     async def test_reject_invalid_patch_as_a_unit_and_non_udp_replay(self):
         for seq, invalid in enumerate((

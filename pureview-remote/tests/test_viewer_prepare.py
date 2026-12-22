@@ -54,13 +54,16 @@ class StandbyProcessTests(unittest.TestCase):
 
     def test_trusted_activation_attaches_original_pipe_and_viewer_settings(self):
         self.create.return_value.run.return_value = 0
-        self.assertEqual(self.dispatch(json.dumps(request()).encode()), 0)
+        data = request()
+        data["args"] += ["--relay-enabled", "1"]
+        self.assertEqual(self.dispatch(json.dumps(data).encode()), 0)
         args = self.create.call_args.kwargs
         self.assertEqual(args["device_id"], DEVICE)
         self.assertEqual(args["account_key"].private_bytes_raw().hex(), SEED)
         self.assertTrue(args["is_relay"] and args["resolution_override"] and args["account_resume"])
         self.assertIs(self.create.return_value._session_pipe, self.control)
         self.assertEqual(self.create.return_value._relay_options, ("Node",))
+        self.assertEqual(self.create.return_value._relay_enabled, 1)
         self.create.return_value.run.assert_called_once_with()
 
 

@@ -2,9 +2,18 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.1/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.1](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.1/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.8.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.2/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.8.2 · 安卓远控和视频恢复
+
+- **直接双指缩放** 在桌面上张开或捏合两指，松手后即可操作。双指同向上下滑动仍可滚屏。点「画面 → 平移」用一根手指查看边缘，「复位」回到初始比例。
+- **固定快捷栏** 键盘、桌面和任务视图默认留在画面边缘。点「收起」隐藏，点「操作 → 固定快捷栏」恢复。按键页可发送电脑端的全选、复制、粘贴和撤销。
+- **移动网络** 增加内置组网接收突发视频的容量，重试启动时暂时未就绪的转发端口。解码赶进度时保留参考帧，跳过部分中间画面的显示。
+- **WSS 回退** 双端升级后，H.264 和 HEVC 在支持的电脑上可沿用原生 NVENC，减少重复启动编码器。拥堵缓解后会请求新的关键帧。点「画面 → 画面详情」可看回退阶段和丢帧估计。
+- **记住设置** Windows 记住手动验证方式、设备列表选项卡和每台电脑的远控偏好。安卓记住快捷栏、侧栏页面、操作模式、指针、手动连接方式和端口，按设备保存画质和手势调整后的视图。
+- **HDR** 首次仍由你决定是否转换。两端更新后，你选择的 HDR 转 SDR 会在单独连接同一台电脑、同一显示器仍开启 HDR 时尝试恢复。临时降码率不会覆盖画质偏好。
 
 ## v2.8.1 · 独立文件传输、拖放和断点续传
 
@@ -99,7 +108,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 - 手机进入远控后固定横屏。系统仍给出竖向窗口时，画面、触控和侧边菜单会一起旋转。点右上角齿轮或远控侧边菜单的「指针大小」，可选小、中、大。手机记住上次选择。
 - 已配对手机跨网重连时省去一次重复的 TLS 握手。Windows 加快同账号请求检查，精简手机登录时的网络探测。首次配对仍要核对安全码。两端更新后生效，实际等待时间取决于 OneDrive、网络和电脑唤醒状态。
 
-- **自定义控件**。点侧边按钮 →「编辑布局」，分别拖动鼠标左键、右键和滚轮，单独调整大小与不透明度。保存后自动启用「快捷操作」。下次连接会恢复操作方式、布局和侧边按钮位置。[使用说明](android/README.md#编辑布局)
+- **自定义控件**。点侧边按钮 →「操作 → 编辑布局」，分别拖动鼠标左键、右键和滚轮，单独调整大小与不透明度。保存后自动启用「快捷操作」。下次连接会恢复操作方式、布局和侧边按钮位置。[使用说明](android/README.md#编辑布局)
 - **昵称和头像**。两端更新后，在 PureView 内登录同一微软个人账号，使用同一应用专属目录。点 Windows 左上角的头像或安卓「账号信息」即可编辑。要同步旧版的本机昵称和头像，先在保留这份资料的设备点「使用本机资料」，再点「保存并同步」。[同步范围与隐私](pureview-remote/ONEDRIVE.md#昵称和头像)
 
 ![编辑左键布局，示例桌面](android/screenshots/layout-editor.png)
@@ -114,7 +123,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ![Windows 设备侧栏，示例数据](pureview-remote/screenshots/home-light.png)
 
-**手机单手操作**。点侧边按钮，选「快捷操作」即可使用浮动鼠标、滚轮、键盘、桌面和任务视图。拖动侧边按钮可换到另一侧。点「收起」恢复之前的操作方式。[查看完整操作说明](android/README.md#操作电脑)
+**手机单手操作**。点侧边按钮，选「操作 → 快捷操作」即可使用浮动鼠标、滚轮、键盘、桌面和任务视图。拖动侧边按钮可换到另一侧。点「收起」恢复之前的操作方式。[查看完整操作说明](android/README.md#操作电脑)
 
 ![安卓快捷操作，示例画面](android/screenshots/quickpad.png)
 
@@ -123,7 +132,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑和安卓手机也更新到 v2.8.1，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
+2. 另一台电脑和安卓手机也更新到 v2.8.2，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 首次验证和重新验证时，软件通过微软返回的账号身份核对请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -162,7 +171,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.1 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.2 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -178,10 +187,10 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 | 你想做什么 | 在手机远控画面中操作 |
 | --- | --- |
-| 查看视频通道和卡顿原因 | 点 **详情**。UDP 表示视频已走加密数据报，WSS 表示视频走加密 WebSocket。两种方式都通过 WSS 验证身份和发送操作。 |
-| 尽量保留原画质 | 先用默认的「原画」。若流量网络不稳，试 **画质 → 智能**。手机是唯一观看端、视频走 UDP 且电脑支持动态调码率时，程序会根据丢帧、网络波动和解码表现调整码率。 |
+| 查看视频通道和卡顿原因 | 点 **画面 → 画面详情**。UDP 表示视频已走加密数据报，WSS 表示视频走加密 WebSocket。两种方式都通过 WSS 验证身份和发送操作。 |
+| 尽量保留原画质 | 先用默认的「原画」。若流量网络不稳，试 **画质 → 智能**。手机是唯一观看端、视频走 UDP 或新版原生 WSS 且电脑支持动态调码率时，程序会根据丢帧、网络波动和解码表现调整码率。 |
 | 修正过曝 | 被控电脑可保持 Windows HDR 开启。检测到 HDR 只会提示。画面发白时点 **HDR → 转为 SDR**，等面板或详情显示「HDR→SDR」。 |
-| 看清桌面小字 | 点 **缩放**，双指放大、单指平移，再点 **完成缩放** 继续操作。**复位** 恢复当前显示模式的初始比例。这些操作只影响手机显示。 |
+| 看清桌面小字 | 直接双指张开或捏合。要单指查看边缘，点 **画面 → 平移**，再点 **结束平移** 继续操作。**复位** 恢复当前显示模式的初始比例。这些操作只影响手机显示。 |
 
 [手机画质档位与实测步骤](android/README.md#画面流畅度与恢复) · [电脑端原生 NVENC 的使用条件](pureview-remote/README.md#确认动态调码率是否可用) · [Windows HDR 转换与回退](pureview-remote/README.md#hdr-画面发白或过曝)
 
@@ -265,13 +274,13 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 在本页顶部更新版本说明和下载链接。发布流程会自动链接到对应标签下的说明，无需为每个版本修改工作流。
 
-更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.2`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.2`，再点击 **Run workflow**。留空只做构建检查。
+更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.3`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.3`，再点击 **Run workflow**。留空只做构建检查。
 
 也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
 
 ```bash
-git tag v2.8.2
-git push origin refs/tags/v2.8.2
+git tag v2.8.3
+git push origin refs/tags/v2.8.3
 ```
 
 普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立作业用 EXE 的 SHA-256 生成 GitHub 构建证明。证明成功后，发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。

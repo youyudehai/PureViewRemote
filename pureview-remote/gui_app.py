@@ -882,7 +882,7 @@ class PureViewGUI:
         self._method_bar = methods = Surface(credentials, fill=INPUT_BG, radius=9, edge=None)
         methods.grid(row=0, column=0, sticky="w")
         methods.columnconfigure((0, 1), weight=1, uniform="method")
-        self.var_method = tk.StringVar(value="code")
+        self.var_method = tk.StringVar(value=self.config.launcher.method)
         self._methods = {}
         for i, (key, label) in enumerate((("password", "连接密码"), ("code", "授权码"))):
             btn = self._action(methods, label, lambda mode=key: self._select_method(mode), pixels=28, padx=10, bold=True)
@@ -927,7 +927,7 @@ class PureViewGUI:
             option = self._action(choices, label, lambda mode=key: self._select_resolution(mode), pixels=38, padx=4, radius=9)
             option.grid(row=0, column=i, padx=p(3), pady=p(3), sticky="nsew")
             self._resolution_buttons[key] = option
-        self._select_resolution("last", notify=False)
+        self._select_resolution(self.config.launcher.resolution, notify=False)
 
         actions = tk.Frame(launch, bg=CARD)
         actions.pack(fill="both", expand=True, pady=(p(11), 0))
@@ -966,11 +966,19 @@ class PureViewGUI:
         else:
             self.chk_remember.grid(row=0, column=1, columnspan=1, sticky="e", pady=0)
 
+    def _remember_launcher(self, **changes):
+        prefs = replace(self.config.launcher, **changes)
+        if prefs != self.config.launcher:
+            self.config.launcher = prefs
+            # The host serializes atomic config writes off Tk without restarting the network.
+            self.host.save_settings()
+
     def _select_resolution(self, mode, *, notify=True):
         # A fresh click, even on the same option, is for the next launch.
         self._resolution_submitted = False
         self._resolution_override = mode != "last"
         self.resolution_mode = mode if self._resolution_override else "remote"
+        self._remember_launcher(resolution=mode)
         for key, option in self._resolution_buttons.items():
             selected = key == mode
             option.style(fill="#2a3e65" if selected else INPUT_BG, fg=ACCENT if selected else MUTED)
@@ -1042,7 +1050,7 @@ class PureViewGUI:
         history = Surface(pad, fill=INPUT_BG, radius=10, edge=None)
         history.pack(fill="x", pady=(0, p(12)))
         history.columnconfigure((0, 1), weight=1, uniform="tabs")
-        self._home_choice = None
+        self._home_choice = self.config.launcher.tab
         self._synced_page = 0
         self._page_rows = 5
         self._home_tabs = {}
@@ -1441,7 +1449,9 @@ class PureViewGUI:
         self.root.after(80, finish)
 
     # ---------------- Client Actions ----------------
-    def _select_method(self, mode):
+    def _select_method(self, mode, *, remember=True):
+        if remember:
+            self._remember_launcher(method=mode)
         center = getattr(self, "_device_center", None)
         if mode != self.var_method.get() or (center and center.connecting):
             self.var_method.set(mode)
@@ -1499,7 +1509,7 @@ class PureViewGUI:
         if not parsed:
             return False
         did, code = parsed
-        self._select_method("code")
+        self._select_method("code", remember=False)
         self.var_target_id.set(format_device_id(did))
         self.var_target_pin.set(code)
         return True
@@ -1522,6 +1532,7 @@ class PureViewGUI:
 
     def _home_select(self, mode):
         self._home_choice = mode
+        self._remember_launcher(tab=mode)
         self._refresh_recent_list()
 
     def _page(self, step: int):

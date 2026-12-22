@@ -414,6 +414,8 @@ class EasyTierClientTunnel:
                     base_args.append("--no-alternate")
                 for caption in self._relays.captions:
                     base_args += ["--relay-option", caption]
+                if self._relays.enabled_mask:
+                    base_args += ["--relay-enabled", str(self._relays.enabled_mask)]
         if self._mode == "relay":
             base_args.append("--relay")
         if is_frozen():

@@ -52,6 +52,15 @@ final class InputPackets {
         return message("combo", "codes", new JSONArray().put("MetaLeft").put("Tab"));
     }
 
+    enum EditKey {
+        SELECT_ALL("全选", "KeyA"), COPY("复制", "KeyC"), PASTE("粘贴", "KeyV"), UNDO("撤销", "KeyZ");
+        final String label, code;
+        EditKey(String label, String code) { this.label = label; this.code = code; }
+        JSONObject packet() {
+            return message("combo", "codes", new JSONArray().put("ControlLeft").put(code));
+        }
+    }
+
     private static JSONObject message(String type, Object... fields) {
         try {
             JSONObject msg = new JSONObject().put("type", type);

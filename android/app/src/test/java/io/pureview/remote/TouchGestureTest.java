@@ -58,19 +58,98 @@ public final class TouchGestureTest {
     }
 
     @Test public void multiTouchEndsDragAndScrollsWithoutAnExtraClick() {
+        TouchZoom zoom = new TouchZoom();
+        zoom.resize(1001, 401, 1001, 401);
         begin();
         gesture.move(550, 200);
-        gesture.beginScroll(200);
-        gesture.scroll(184);
-        gesture.scroll(168);
-        gesture.scroll(200);
-        gesture.cancel();
+        gesture.beginPair(zoom, 550, 200, 750, 200, 8);
+        assertFalse(gesture.movePair(550, 184, 750, 184));
+        assertFalse(gesture.movePair(550, 168, 750, 168));
+        assertFalse(gesture.movePair(550, 200, 750, 200));
+        gesture.endPair();
         gesture.move(0, 0);
         gesture.end(0, 0);
         assertEquals(6, packets.size());
         assertArrayEquals(new byte[]{0x12, 0, 0}, packets.get(3));
         assertArrayEquals(new byte[]{0x13, 0, 0, 0, 120}, packets.get(4));
         assertArrayEquals(new byte[]{0x13, 0, 0, -1, -120}, packets.get(5));
+    }
+
+    @Test public void ordinaryPinchIsContinuousLocalAndKeepsTheOffCentreFocusInBothModes() {
+        for (boolean pad : new boolean[]{false, true}) {
+            TouchZoom zoom = new TouchZoom();
+            zoom.resize(1000, 500, 1000, 500);
+            gesture.setTrackpad(pad);
+            gesture.begin(200, 150, 1000, 500, 8, 1);
+            gesture.beginPair(zoom, 200, 150, 400, 150, 8);
+            gesture.hold();
+            assertFalse(gesture.movePair(197, 151, 403, 151));
+            assertEquals(1f, zoom.scale(), .001f);
+            assertTrue(gesture.movePair(177, 150, 423, 150));
+            assertEquals(1.23f, zoom.scale(), .001f);
+            assertEquals(300f, zoom.cursorX(300f / 999), .001f);
+            assertEquals(150f, zoom.cursorY(150f / 499), .001f);
+            // Stationary fingers map back to the initial points through the new View matrix.
+            assertTrue(gesture.movePair(400, 150, 200, 150));
+            assertEquals(1.23f, zoom.scale(), .001f);
+            assertFalse(zoom.follow(1, 1, 20));
+            // Once pinching, translating both fingers pans locally, even beyond a wheel tick.
+            assertTrue(gesture.movePair(200, 110, 400, 110));
+            assertEquals(100.8f, zoom.cursorY(150f / 499), .001f);
+            gesture.endPair();
+            gesture.move(700, 250);
+            gesture.end(720, 260);
+            assertTrue(packets.isEmpty());
+            assertTrue(zoom.follow(1, 1, 20));
+        }
+    }
+
+    @Test public void stationaryPivotAllowsRepeatedPinchesAndCancellationStopsLateEvents() {
+        TouchZoom zoom = new TouchZoom();
+        zoom.resize(1001, 401, 1001, 401);
+        begin();
+        gesture.beginPair(zoom, 500, 200, 500, 300, 8);
+        assertTrue(gesture.movePair(500, 200, 500, 390));
+        assertEquals(1.9f, zoom.scale(), .001f);
+        gesture.endPair();
+        gesture.beginPair(zoom, 500, 200, 500, 300, 8);
+        assertTrue(gesture.movePair(500, 200, 500, 275));
+        assertEquals(1.425f, zoom.scale(), .001f);
+        gesture.cancel();
+        assertFalse(gesture.movePair(500, 200, 500, 330));
+        gesture.endPair();
+        gesture.end(500, 200);
+        assertTrue(packets.isEmpty());
+    }
+
+    @Test public void magnifiedParallelTravelScrollsByPhysicalDistanceAndLocksOutPinching() {
+        TouchZoom zoom = new TouchZoom();
+        zoom.resize(1000, 500, 1250, 500, 1.25f);
+        gesture.setTrackpad(true);
+        gesture.begin(200, 200, 1000, 500, 6, 1);
+        gesture.beginPair(zoom, 200, 200, 400, 200, 8);
+        assertFalse(gesture.movePair(195, 172, 405, 174));
+        assertFalse(gesture.movePair(120, 200, 480, 200));
+        gesture.endPair();
+        gesture.end(120, 200);
+        assertEquals(1.25f, zoom.scale(), .001f);
+        assertEquals(2, packets.size());
+        assertArrayEquals(InputPackets.wheel(120), packets.get(0));
+        assertArrayEquals(InputPackets.wheel(-120), packets.get(1));
+    }
+
+    @Test public void diagonalPinchWithOneFingerStillDoesNotAccidentallyScroll() {
+        TouchZoom zoom = new TouchZoom();
+        zoom.resize(1001, 401, 1001, 401);
+        begin();
+        gesture.beginPair(zoom, 500, 200, 900, 200, 8);
+        // The midpoint moves more than a wheel tick before the span crosses slop.
+        assertFalse(gesture.movePair(900, 270, 500, 200));
+        assertTrue(gesture.movePair(500, 200, 910, 290));
+        assertEquals((float) Math.hypot(410, 90) / 400, zoom.scale(), .001f);
+        gesture.endPair();
+        gesture.end(500, 200);
+        assertTrue(packets.isEmpty());
     }
 
     @Test public void trackpadMovesRelativeWithoutDraggingOrTeleporting() {

@@ -4,13 +4,15 @@ import java.util.function.Consumer;
 
 /** Gesture state is confined to the UI thread. Delay single-finger clicks until release. */
 final class TouchGesture {
-    private enum State { IDLE, PRESS, DRAG, MOVE, HOLD, SCROLL }
+    private enum State { IDLE, PRESS, DRAG, MOVE, HOLD, PAIR, PINCH, SCROLL, REMAINING }
 
     private final Consumer<byte[]> send;
     private State state = State.IDLE;
     private boolean trackpad;
     private int width, height, slop;
     private float x0, y0, lastX, lastY, remainderX, remainderY, scrollStep;
+    private TouchZoom pairZoom;
+    private float initialSpan, initialHalfGapY;
 
     TouchGesture(Consumer<byte[]> send) {
         this.send = send;
@@ -73,21 +75,54 @@ final class TouchGesture {
         lastY = y;
     }
 
-    void beginScroll(float midpointY) {
+    void beginPair(TouchZoom zoom, float x1, float y1, float x2, float y2, int physicalSlop) {
         if (state == State.IDLE) return;
+        // Release an existing drag immediately. Never send a pending tap or hold.
         cancel();
-        state = State.SCROLL;
-        lastY = midpointY;
+        state = State.PAIR;
+        pairZoom = zoom;
+        zoom.begin(x1, y1);
+        zoom.addFinger(x1, y1, x2, y2);
+        initialSpan = zoom.span(x1, y1, x2, y2);
+        initialHalfGapY = Math.abs(y1 - y2) * .5f * zoom.scale();
+        slop = Math.max(1, physicalSlop);
+        lastY = (y1 + y2) * .5f * zoom.scale();
     }
 
-    void scroll(float midpointY) {
-        if (state != State.SCROLL) return;
+    /** Returns true only for a local viewport transform. Intent locks until a finger lifts. */
+    boolean movePair(float x1, float y1, float x2, float y2) {
+        if (pairZoom == null) return false;
+        // Follow is suspended while paired. Compare physical travel, independent of zoom.
+        float midpointY = (y1 + y2) * .5f * pairZoom.scale();
+        if (state == State.PAIR) {
+            float spread = Math.abs(pairZoom.span(x1, y1, x2, y2) - initialSpan);
+            float travel = Math.abs(midpointY - lastY);
+            // Only scroll if both fingers travelled vertically in the same direction.
+            // Using their separation handles swapped indices and a stationary pivot.
+            float halfGapY = Math.abs(y1 - y2) * .5f * pairZoom.scale();
+            boolean parallel = travel - Math.abs(halfGapY - initialHalfGapY) >= slop;
+            if (spread >= slop && (!parallel || spread > travel)) state = State.PINCH;
+            else if (parallel && travel >= scrollStep) state = State.SCROLL;
+            else return false;
+        }
+        if (state == State.PINCH) {
+            pairZoom.pinch(x1, y1, x2, y2);
+            return true;
+        }
         // Finger up means content moves up. Host expects browser deltaY, not native Win32 sign.
         int steps = (int) ((lastY - midpointY) / scrollStep);
         if (steps != 0) {
             send.accept(InputPackets.wheel(steps * 120));
             lastY -= steps * scrollStep;
         }
+        return false;
+    }
+
+    void endPair() {
+        if (pairZoom == null) return;
+        cancel();
+        // A second finger may land again. The remaining finger alone cannot click or drag.
+        state = State.REMAINING;
     }
 
     void end(float x, float y) {
@@ -108,6 +143,10 @@ final class TouchGesture {
 
     void cancel() {
         if (state == State.DRAG) send.accept(InputPackets.button(0, false));
+        if (pairZoom != null) {
+            pairZoom.cancel();
+            pairZoom = null;
+        }
         state = State.IDLE;
     }
 }

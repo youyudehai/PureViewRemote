@@ -60,6 +60,8 @@ class RelayControlTests(unittest.TestCase):
                                 "udp://host:2/path", "bad", None],
                                {**ALIASES, OTHER: OTHER, SHANGHAI_RELAY: "tcp://injected.example:11010"})
         self.assertEqual(control.captions, ("relay.example:11010", "上海电信 225284.xyz:11010"))
+        self.assertEqual(control.enabled_mask, 0b01)
+        self.assertEqual(self.manager([TCP, SHANGHAI_RELAY], ALIASES).enabled_mask, 0b11)
         control.tick(self.sent.append, 100)
         self.assertEqual(control.node_metrics(), {})
         self.create.assert_not_called()

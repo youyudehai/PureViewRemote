@@ -17,6 +17,20 @@ public final class TouchControllerTest implements TouchController.Listener {
     @Override public void send(byte[] data) { packets.add(data); }
     @Override public void sendJson(JSONObject message) { messages.add(message); }
 
+    @Test public void editShortcutsOnlySendAWindowsChord() throws Exception {
+        String[] codes = {"KeyA", "KeyC", "KeyV", "KeyZ"};
+        assertEquals(codes.length, InputPackets.EditKey.values().length);
+        for (InputPackets.EditKey key : InputPackets.EditKey.values()) {
+            JSONObject command = key.packet();
+            assertEquals("combo", command.getString("type"));
+            assertEquals(2, command.length());
+            JSONArray combo = command.getJSONArray("codes");
+            assertEquals(2, combo.length());
+            assertEquals("ControlLeft", combo.getString(0));
+            assertEquals(codes[key.ordinal()], combo.getString(1));
+        }
+    }
+
     @Test public void onlyButtonsOwnThePressAcrossRepeatedSwipesAndShortTaps() {
         TouchController.Pad pad = new TouchController.Pad(this::send);
         pad.button(0, true);

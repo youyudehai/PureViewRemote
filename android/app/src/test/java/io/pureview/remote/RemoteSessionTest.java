@@ -224,6 +224,7 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
     @Test public void invalidOfferFallsBackOnceWithoutReauthOrArbitraryUdp() throws Exception {
         begin("token", target.token);
         assertEquals(1, new JSONObject(ws.text.get(0)).getInt("mobile_video"));
+        assertTrue(new JSONObject(ws.text.get(0)).getBoolean("mobile_annex_b"));
         String invalid = "{\"type\":\"mobile_offer\",\"id\":\"invalid\",\"host\":\"invalid.invalid\"}";
         ws.receive.onMessage(ws, invalid);
         assertEquals(1, ws.text.size());
@@ -242,7 +243,28 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         assertEquals(1, authenticated);
         assertEquals(0, closures);
         assertEquals(0, session.lostFrames());
-        assertEquals(0, session.receivedFrames());
+        assertEquals(1, session.receivedFrames());
+        assertFalse(session.isNativeWss());
+        assertEquals("UDP 通道未建立", session.fallbackReason());
+    }
+
+    @Test public void nativeWssUsesTheExistingAuthenticatedSocketAndResetsWithMp4() throws Exception {
+        begin("pin", "123456");
+        ws.receive.onMessage(ws, OK);
+        ws.receive.onMessage(ws, "{\"type\":\"mobile_wss\"}");
+        JSONObject init = new JSONObject(STREAM);
+        init.getJSONObject("stream").put("annex_b", true).put("codec", "hvc1");
+        ws.receive.onMessage(ws, init.toString());
+        assertTrue(session.isNativeWss());
+        assertFalse(session.isUdpVideo());
+        ws.receive.onMessage(ws, FRAME);
+        ws.receive.onMessage(ws, "{\"type\":\"pong\",\"t\":-1,\"dropped\":500}");
+        assertEquals(0, session.lostFrames());
+        assertEquals(1, session.receivedFrames());
+        ws.receive.onMessage(ws, STREAM);
+        assertFalse(session.isNativeWss());
+        assertEquals(1, authenticated);
+        assertEquals(0, closures);
     }
 
     @Test public void streamAndChangesExposeOnlyVideoState() throws Exception {

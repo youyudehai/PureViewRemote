@@ -201,6 +201,25 @@ class AudioConfig:
         return self
 
 
+@dataclass(frozen=True)
+class LauncherPreferences:
+    """Only deliberate UI selections. Never restore a target, credential or consent."""
+    method: str = "code"
+    resolution: str = "last"
+    tab: str | None = None  # Until explicitly selected, follow the first available sync snapshot.
+
+    @classmethod
+    def parse(cls, raw) -> "LauncherPreferences":
+        if not isinstance(raw, dict):
+            return cls()
+        method, resolution, tab = raw.get("method"), raw.get("resolution"), raw.get("tab")
+        return cls(
+            method if method in ("code", "password") else "code",
+            resolution if resolution in ("remote", "controller", "last") else "last",
+            tab if tab in ("recent", "synced") else None,
+        )
+
+
 @dataclass
 class AppConfig:
     host: str = "0.0.0.0"
@@ -223,6 +242,7 @@ class AppConfig:
     recent_devices: list[dict[str, str]] = field(default_factory=list, repr=False)
     preconnect: bool = True
     file_transfer_enabled: bool = True
+    launcher: LauncherPreferences = field(default_factory=LauncherPreferences)
 
     @property
     def password_active(self) -> bool:
@@ -338,6 +358,7 @@ class AppConfig:
             # Also enforce the allowlist on unrelated settings writes. Old or
             # manually constructed entries must never reintroduce cleartext.
             profile["recent_devices"] = device_history.sanitize(self.recent_devices)
+            profile["launcher"] = asdict(LauncherPreferences.parse(profile["launcher"]))
             profile["video"].pop("hdr_mode", None)  # Never turn on conversion for a future viewer.
             data = json.dumps(profile, indent=2, ensure_ascii=False)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -450,6 +471,7 @@ class AppConfig:
                     recent_devices=recent,
                     preconnect=raw.get("preconnect", True) is True,
                     file_transfer_enabled=raw.get("file_transfer_enabled", True) is True,
+                    launcher=LauncherPreferences.parse(raw.get("launcher")),
                 )
                 need_save = cfg.ensure_secrets() or recent != recent_raw
                 if (raw.get("require_approval") is not cfg.require_approval

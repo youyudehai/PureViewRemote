@@ -5,6 +5,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
@@ -28,8 +29,11 @@ final class MobileVideoLink implements AutoCloseable {
     }
 
     private static final int RETRY_MS = 350;
+    private static final int KEEPALIVE_MS = 30_000;
+    private static final byte[] C_HELLO = {'P', 'V', 0x05};
     private static final int MAX_PACKET = 1200;
     private final InetSocketAddress destination;
+    private final boolean mesh;
     private final byte[] id, key, proof;
     private final Listener listener;
     private boolean started;
@@ -62,6 +66,7 @@ final class MobileVideoLink implements AutoCloseable {
             InetAddress address = InetAddress.getByAddress(ip);
             if (!address.isSiteLocalAddress() && !"127.0.0.1".equals(host)) throw new JSONException("视频地址无效");
             destination = new InetSocketAddress(address, port);
+            mesh = address.isLoopbackAddress(); // Only our mesh forwarder uses loopback.
         } catch (UnknownHostException invalid) {
             throw new JSONException("视频地址无效");
         }
@@ -138,6 +143,15 @@ final class MobileVideoLink implements AutoCloseable {
         link.send(new DatagramPacket(packet, packet.length, destination));
     }
 
+    // Video travels mostly inbound. Keep the forwarder's outbound UDP mapping
+    // alive without replaying a proof, starting another timer or extending the
+    // video deadline. The three-byte S_HELLO_OK is never accepted as a frame.
+    long keepMeshAlive(DatagramSocket link, long lastSent, long now) throws IOException {
+        if (!mesh || closed || now - lastSent < KEEPALIVE_MS) return lastSent;
+        send(link, C_HELLO);
+        return now;
+    }
+
     private byte[] handshake(DatagramSocket link, DatagramPacket packet)
             throws IOException, GeneralSecurityException {
         Mac mac = Mac.getInstance("HmacSHA256");
@@ -151,30 +165,36 @@ final class MobileVideoLink implements AutoCloseable {
         link.setSoTimeout(50);
         long retry = millis(), deadline = retry + 2000;
         while (!closed && millis() < deadline) {
-            if (millis() >= retry) {
-                random.nextBytes(nonce);
-                System.arraycopy(nonce, 0, hello, 11, nonce.length);
-                mac.update(hello, 0, 27);
-                mac.doFinal(hello, 27);
-                send(link, hello);
-                probes.add(Arrays.copyOfRange(hello, 3, 27));
-                retry = millis() + RETRY_MS;
+            try {
+                if (millis() >= retry) {
+                    retry = millis() + RETRY_MS;
+                    random.nextBytes(nonce);
+                    System.arraycopy(nonce, 0, hello, 11, nonce.length);
+                    mac.update(hello, 0, 27);
+                    mac.doFinal(hello, 27);
+                    send(link, hello);
+                    probes.add(Arrays.copyOfRange(hello, 3, 27));
+                }
+                if (receive(link, packet) != 75 || closed || millis() >= deadline) continue;
+                byte[] challenge = packet.getData();
+                if (challenge[0] != 'P' || challenge[1] != 'V' || challenge[2] != (byte)0xb0) continue;
+                byte[] echo = Arrays.copyOfRange(challenge, 3, 27);
+                boolean known = false;
+                for (byte[] probe : probes) if (Arrays.equals(probe, echo)) known = true;
+                if (!known) continue;
+                mac.update(challenge, 0, 43);
+                if (!MessageDigest.isEqual(mac.doFinal(), Arrays.copyOfRange(challenge, 43, 75))) continue;
+                byte[] confirm = Arrays.copyOf(challenge, 75);
+                confirm[2] = 0x31;
+                mac.update(confirm, 0, 43);
+                mac.doFinal(confirm, 43);
+                send(link, confirm);
+                return confirm;
+            } catch (PortUnreachableException starting) {
+                // TCP may be listening before EasyTier binds its UDP port.
+                // Retry on the existing cadence within the original deadline.
+                if (!mesh) throw starting;
             }
-            if (receive(link, packet) != 75 || closed || millis() >= deadline) continue;
-            byte[] challenge = packet.getData();
-            if (challenge[0] != 'P' || challenge[1] != 'V' || challenge[2] != (byte)0xb0) continue;
-            byte[] echo = Arrays.copyOfRange(challenge, 3, 27);
-            boolean known = false;
-            for (byte[] probe : probes) if (Arrays.equals(probe, echo)) known = true;
-            if (!known) continue;
-            mac.update(challenge, 0, 43);
-            if (!MessageDigest.isEqual(mac.doFinal(), Arrays.copyOfRange(challenge, 43, 75))) continue;
-            byte[] confirm = Arrays.copyOf(challenge, 75);
-            confirm[2] = 0x31;
-            mac.update(confirm, 0, 43);
-            mac.doFinal(confirm, 43);
-            send(link, confirm);
-            return confirm;
         }
         return null;
     }
@@ -182,7 +202,7 @@ final class MobileVideoLink implements AutoCloseable {
     private void stream(DatagramSocket link, DatagramPacket packet, byte[] confirm, VideoDatagrams video)
             throws IOException {
         long sent = millis(), retry = sent + RETRY_MS, deadline = sent + 6000;
-        long nextKey = sent;
+        long nextKey = sent, lastSent = sent;
         Config active = null;
         listener.ready();
         while (!closed && millis() < deadline) {
@@ -198,6 +218,7 @@ final class MobileVideoLink implements AutoCloseable {
             Config latest = requested;
             if (closed || now >= deadline) return;
             if (latest == null) continue;
+            lastSent = keepMeshAlive(link, lastSent, now);
             if (active != latest) {
                 if (active == null) {
                     link.setSoTimeout(15);

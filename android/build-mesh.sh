@@ -48,6 +48,16 @@ sed -i '/^async fn main() -> std::process::ExitCode {$/r parent-watcher.rs' "$ma
 printf '%s  %s\n' d25cb3e58bdb2c172ee72b770ae91c12cc1c06e0da3975d90239347a55fca6ce \
     "$main" | sha256sum --check
 
+# smoltcp's default 8 KiB UDP receive ring holds just six 1200-byte video
+# datagrams. Absorb a short relay burst before the localhost forwarder runs.
+# Keep the change local to the forwarding stack, with no extra playout delay.
+forward=easytier/src/gateway/socks5.rs
+sed -i '/^                    tcp_tx_size: 1024 \* 128,$/a\
+                    udp_rx_size: 128 * 1024,\
+                    udp_rx_meta_size: 128,' "$forward"
+printf '%s  %s\n' df13b5bf3d0628196c110a93df8f278d806f6e9f7d78e89279ed545ea89b3913 \
+    "$forward" | sha256sum --check
+
 download https://github.com/protocolbuffers/protobuf/releases/download/v31.1/protoc-31.1-linux-x86_64.zip protoc.zip \
     96553041f1a91ea0efee963cb16f462f5985b4d65365f3907414c360044d8065
 unzip -q protoc.zip -d protoc

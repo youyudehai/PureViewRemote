@@ -18,6 +18,7 @@ public final class TouchController implements View.OnTouchListener {
     public interface Listener {
         void send(byte[] packet);
         void sendJson(JSONObject message);
+        default void onViewport(String viewport) {}
     }
 
     private final Listener listener;
@@ -26,7 +27,7 @@ public final class TouchController implements View.OnTouchListener {
     private final TouchZoom zoom = new TouchZoom();
     private final CursorState cursor = new CursorState();
     private int cursorSize = CursorSize.DEFAULT;
-    private boolean zoomMode, playing, trackpad, touching;
+    private boolean zoomMode, playing, trackpad, touching, viewportChanged;
     private int mode = AUTO, sourceWidth, sourceHeight, desktopWidth, desktopHeight;
     private FrameLayout stage;
     private CursorOverlay pointer;
@@ -75,6 +76,15 @@ public final class TouchController implements View.OnTouchListener {
     }
 
     public int fitMode() { return mode; }
+
+    void restoreViewport(String saved) {
+        if (zoom.restore(saved, mode)) applyZoom();
+    }
+
+    private void finishViewport() {
+        if (viewportChanged) listener.onViewport(zoom.viewport(mode));
+        viewportChanged = false;
+    }
 
     void setCursorSize(int size) {
         cursorSize = CursorSize.valid(size) ? size : CursorSize.DEFAULT;
@@ -141,6 +151,7 @@ public final class TouchController implements View.OnTouchListener {
     public boolean onTouch(View view, MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            viewportChanged = false;
             if (view.getWidth() < 1 || view.getHeight() < 1) return false;
             if (video != view) {
                 if (video != null) video.removeOnLayoutChangeListener(layout);
@@ -165,20 +176,29 @@ public final class TouchController implements View.OnTouchListener {
                 view.postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
-                if (event.getPointerCount() == 2) gesture.beginScroll(midpointY(event));
-                else gesture.cancel();
+                if (event.getPointerCount() == 2) {
+                    gesture.beginPair(zoom, event.getX(0), event.getY(0), event.getX(1), event.getY(1),
+                            ViewConfiguration.get(view.getContext()).getScaledTouchSlop());
+                } else gesture.cancel();
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (event.getPointerCount() == 1) gesture.move(inputX(event), inputY(event));
-                else if (event.getPointerCount() == 2) gesture.scroll(midpointY(event));
+                else if (event.getPointerCount() == 2 && gesture.movePair(
+                        event.getX(0), event.getY(0), event.getX(1), event.getY(1))) {
+                    viewportChanged = true;
+                    applyZoom();
+                }
                 break;
             case MotionEvent.ACTION_UP:
                 gesture.end(inputX(event), inputY(event));
+                finishViewport();
                 touching = false;
                 break;
             case MotionEvent.ACTION_POINTER_UP:
+                gesture.endPair();
+                finishViewport();
+                break;
             case MotionEvent.ACTION_CANCEL:
-                // No click from the remaining finger after a scroll.
                 gesture.cancel();
                 touching = false;
                 break;
@@ -201,11 +221,6 @@ public final class TouchController implements View.OnTouchListener {
 
     private float inputY(MotionEvent e) {
         return e.getY() + (trackpad || pad.held() ? zoom.translationY() / zoom.scale() : 0f);
-    }
-
-    private float midpointY(MotionEvent e) {
-        // Wheel scrolling uses physical finger travel, not desktop coordinates.
-        return (e.getY(0) + e.getY(1)) * zoom.scale() / 2f + zoom.translationY();
     }
 
     private void resize(View view) {
@@ -245,6 +260,7 @@ public final class TouchController implements View.OnTouchListener {
             case MotionEvent.ACTION_MOVE:
                 if (count == 1) zoom.pan(event.getX(), event.getY());
                 else zoom.pinch(event.getX(0), event.getY(0), event.getX(1), event.getY(1));
+                viewportChanged = true;
                 applyZoom();
                 break;
             case MotionEvent.ACTION_POINTER_UP:
@@ -252,6 +268,9 @@ public final class TouchController implements View.OnTouchListener {
                 zoom.liftFinger(event.getX(remaining), event.getY(remaining));
                 break;
             case MotionEvent.ACTION_UP:
+                finishViewport();
+                zoom.cancel();
+                break;
             case MotionEvent.ACTION_CANCEL:
                 zoom.cancel();
                 break;
@@ -259,6 +278,7 @@ public final class TouchController implements View.OnTouchListener {
     }
 
     private void cancelGesture() {
+        viewportChanged = false;
         touching = false;
         if (video != null) video.removeCallbacks(hold);
         gesture.cancel();

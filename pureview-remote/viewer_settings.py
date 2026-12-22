@@ -155,7 +155,7 @@ def build_settings(win, initial, status, submit) -> None:
     _section(form, "画面设置")
     live = tk.Frame(session, bg=PAPER, padx=px(14), pady=px(12))
     live.pack(fill="x")
-    live_heading = _section(live, "HDR 转换", "仅本次连接")
+    live_heading = _section(live, "HDR 转换", "检测到 HDR 时恢复偏好")
 
     # This selector commits independently of the video/audio form.
     relay_box = tk.Frame(live, name="relay_settings", bg=PAPER)
@@ -199,7 +199,8 @@ def build_settings(win, initial, status, submit) -> None:
     relay_hint = tk.Label(relay_box, name="relay_hint", bg=PAPER, fg=MUTED, justify="left",
                           anchor="w", wraplength=wrap, font=small,
                           text="优先直连，按延迟、丢包和流畅度选择中继。\n"
-                               "手动切换仅本次连接有效，双方需 v1.5.2 及以上。\n"
+                               "中继连接后会尝试上次选定且仍启用的节点。\n"
+                               "切换需双方 v1.5.2 及以上，未启用的节点仅本次连接有效。\n"
                                "上海电信公共节点需在被控端启用。")
     relay_hint.grid(row=2, column=0, columnspan=2, sticky="ew")
     relay_hint.grid_remove()

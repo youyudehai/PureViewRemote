@@ -26,6 +26,19 @@ public final class TouchZoomTest {
         check(2, 200, 100);
     }
 
+    @Test public void savedViewSurvivesNewWindowSizeButNotInvalidDataOrOtherFitModes() {
+        magnify();
+        String view = zoom.viewport(TouchZoom.FIT);
+        zoom.resize(500, 250, 500, 250);
+        zoom.reset();
+        for (String invalid : new String[]{null, "1,NaN,0,0", "1,1,Infinity,0", "1,2,.1,9",
+                "1,6,0,0", "1,2,0", "1,bad,0,0"}) assertFalse(zoom.restore(invalid, TouchZoom.FIT));
+        assertFalse(zoom.restore(view, TouchZoom.FILL));
+        check(1, 0, 0);
+        assertTrue(zoom.restore(view, TouchZoom.FIT));
+        check(2, 100, 50);
+    }
+
     private TouchZoom.Layout layout(int width, int height, int mode) {
         TouchZoom.Layout fit = new TouchZoom.Layout(3840, 2160, width, height, mode);
         zoom.resize(fit.width, fit.height, width, height, fit.base);
@@ -63,6 +76,27 @@ public final class TouchZoomTest {
         layout(2400, 1080, TouchZoom.AUTO);
         check(1.25f, 0, 0);
         assertThrows(IllegalArgumentException.class, () -> layout(0, 0, TouchZoom.AUTO));
+    }
+
+    @Test public void pinchingInCanRevealTheFullDesktopWithoutChangingTheChosenFitMode() {
+        for (int mode : new int[]{TouchZoom.FILL, TouchZoom.AUTO}) {
+            layout(2400, 1080, mode);
+            zoom.reset();
+            check(1.25f, 0, 0);
+            zoom.begin(860, 540);
+            zoom.addFinger(860, 540, 1060, 540);
+            zoom.pinch(870, 540, 1050, 540);
+            check(1.125f, 0, 0);
+            zoom.pinch(900, 540, 1020, 540);
+            check(1, 0, 0);
+            zoom.reset();
+            check(1.25f, 0, 0);
+            zoom.begin(860, 540);
+            zoom.addFinger(860, 540, 1060, 540);
+            zoom.pinch(900, 540, 1020, 540);
+            layout(1920, 1080, mode);
+            check(1, 0, 0);
+        }
     }
 
     @Test public void followReachesEveryCornerWithoutMovingTheCursorDuringManualPan() {

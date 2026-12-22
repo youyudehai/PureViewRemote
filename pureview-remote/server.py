@@ -65,7 +65,7 @@ _AUTH_MAX_IPS = 1024
 _MOBILE_PRESET_FIELDS = ("codec", "chroma", "preset", "width", "height", "fps", "bitrate_mbps",
                          "draw_mouse", "gop_seconds", "auto_bitrate")
 _RESTORE_FIELDS = {"codec", "chroma", "width", "height", "fps", "bitrate_mbps",
-                   "draw_mouse", "preset", "monitor_index"}
+                   "draw_mouse", "preset", "monitor_index", "hdr_mode"}
 
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -128,6 +128,9 @@ class ClientSession:
     last_media_drop: float = 0.0
     sending_video: bool = False
     mobile: MobileVideo | None = field(default=None, repr=False)
+    # A negotiated WSS capability, independent of whether UDP is reachable.
+    mobile_annex_b: bool = False
+    next_mobile_idr: float = 0.0
     mobile_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     last_init: StreamInitInfo | None = field(default=None, repr=False)
     grant: AuthGrant | None = field(default=None, repr=False)
@@ -547,7 +550,7 @@ class PureViewServer:
                 if self._direct_timer is not None:
                     self._cancel_direct_timer()
                     await self.video.set_temporary_rate(self.video.config.bitrate_mbps)
-                needs_mp4 = any(s.mobile is None for s in self.clients.values())
+                needs_mp4 = any(s.mobile is None and not s.mobile_annex_b for s in self.clients.values())
                 if not self.video.is_running:
                     # Native viewers use individual access units. A browser may
                     # require MSE init + fragment boxes for this same stream.
@@ -592,6 +595,16 @@ class PureViewServer:
                 self._abr_last_change = 0.0
                 await self.audio.stop()
 
+    def _can_restore_hdr(self, monitor_index: int) -> bool:
+        """Only use detection for the current live display, never a previous capture."""
+        runtime = self._last_runtime_meta
+        monitor = runtime.get("monitor")
+        return (self.video.is_running and self.video.init_info is not None
+                and self.video.config.hdr_mode == "off" and type(monitor_index) is int
+                and self.video.config.monitor_index == monitor_index
+                and isinstance(monitor, dict) and monitor.get("index") == monitor_index
+                and runtime.get("hdr_detected") is True and not runtime.get("hdr_fallback"))
+
     def _restore_patch(self, updates: dict, client: UdpClient, seq: int) -> dict | None:
         """Check a startup preference under the pipeline lock, after any queued F8 edits."""
         generation = updates.get("restore_gen")
@@ -607,6 +620,9 @@ class PureViewServer:
                 or any(type(v) is not type(getattr(current, k)) for k, v in patch.items())
                 or ("monitor_index" in patch and not 0 <= patch["monitor_index"] < client.monitor_count)
                 or ("width" in patch) != ("height" in patch)):
+            return None
+        if "hdr_mode" in patch and (patch["hdr_mode"] not in ("sdr", "software")
+                                    or not self._can_restore_hdr(patch.get("monitor_index", current.monitor_index))):
             return None
         if "width" in patch:
             w, h = patch["width"], patch["height"]
@@ -659,9 +675,11 @@ class PureViewServer:
                 if "hdr_mode" not in updates and persist:
                     updates = dict(updates, auto_bitrate=False)
             if mobile_auto is not None:
-                if (self.clients.get(mobile_auto.ws) is not mobile_auto or not mobile_auto.mobile
-                        or not mobile_auto.mobile.ready or len(self.clients) + self.udp.client_count != 1
-                        or not self.video.hot_bitrate):
+                active = (mobile_auto.mobile.ready if mobile_auto.mobile is not None
+                          else mobile_auto.mobile_annex_b and mobile_auto.last_init is not None)
+                if (self.clients.get(mobile_auto.ws) is not mobile_auto or not active
+                        or len(self.clients) + self.udp.client_count != 1
+                        or self._account_revoked(mobile_auto.grant) or not self.video.hot_bitrate):
                     return self.video.config
                 persist = False
                 updates = {"bitrate_mbps": updates.get("bitrate_mbps")}
@@ -673,8 +691,12 @@ class PureViewServer:
                         or self._account_revoked(mobile_preset.grant)):
                     return self.video.config
                 persist = False
+                restore_hdr = (mobile_preset.mobile_annex_b
+                               and self._can_restore_hdr(updates.get("restore_hdr_monitor")))
                 updates = {key: updates[key] for key in _MOBILE_PRESET_FIELDS
                            if key in updates and type(updates[key]) is type(getattr(self.video.config, key))}
+                if restore_hdr:
+                    updates["hdr_mode"] = "sdr"
                 # Only the explicit Office plan restores an encoder preset.
                 if not (updates.get("preset") == "hq" and updates.get("codec") == "hevc"
                         and updates.get("chroma") == "420" and updates.get("fps") == 60):
@@ -784,7 +806,7 @@ class PureViewServer:
                 total_drops = 0
                 max_rtt = 0.0
                 for sess in list(self.clients.values()):
-                    if sess.mobile is not None:
+                    if sess.mobile is not None or sess.mobile_annex_b:
                         continue
                     total_sent += sess.window_sent
                     total_drops += sess.window_drops
@@ -903,6 +925,13 @@ class PureViewServer:
         if self.video.init_info is not None:
             await self._send_stream(sess, self.video.init_info)
 
+    def _recover_mobile(self, sess: ClientSession, now: float) -> None:
+        # No encoder restart. Once TCP drains, request a fresh reference rather
+        # than waiting a full GOP. Keep repeated requests from flooding NVENC.
+        if now >= sess.next_mobile_idr:
+            sess.next_mobile_idr = now + 0.5
+            self.video.request_idr()
+
     def _mobile_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._stopping:
             return
@@ -931,27 +960,31 @@ class PureViewServer:
                 or self.video.init_info is not None and self.video.init_info is not info):
             return
         path = sess.mobile
-        if path is not None:
-            if not path.ready:
+        if path is not None or (sess.mobile_annex_b and not info.init_segment):
+            if path is not None and not path.ready:
                 return
             codec = self.udp._codec_id
             if codec not in (CODEC_H264, CODEC_HEVC):
                 # Avoid awaiting a pipeline restart inside its init callback.
-                asyncio.create_task(self._fallback_mobile(sess, path))
+                if path is not None:
+                    asyncio.create_task(self._fallback_mobile(sess, path))
                 return
-            msg = {"type": "mobile_init", "generation": self.udp._stream_gen, "codec_id": codec,
-                   "stream": {"codec": "hvc1" if codec == CODEC_HEVC else "avc1",
-                              "width": info.width, "height": info.height,
-                              "annex_b": True, "description_b64": ""}}
+            msg = {"type": "video_init", "stream": {
+                "codec": "hvc1" if codec == CODEC_HEVC else "avc1",
+                "width": info.width, "height": info.height, "annex_b": True, "description_b64": ""}}
+            if path is not None:
+                msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec)
         elif info.init_segment:
             msg = {"type": "video_init", "stream": info.to_meta_dict()}
         else:
             return
         sess.last_init = info
         sess.needs_keyframe = True
-        await self._send_json(sess.ws, {**msg, "video_config": asdict(self.video.config),
-                                        "runtime": {**self._last_runtime_meta, **self._viewer_status()}})
-        if path is not None and sess.mobile is path:
+        runtime = {**self._last_runtime_meta, **self._viewer_status()}
+        if sess.mobile_annex_b:
+            runtime["mobile_hdr_restore"] = True
+        await self._send_json(sess.ws, {**msg, "video_config": asdict(self.video.config), "runtime": runtime})
+        if sess.mobile is path and (path is not None or sess.mobile_annex_b):
             self.video.request_idr()
 
     async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
@@ -984,7 +1017,8 @@ class PureViewServer:
             except Exception:
                 path.close()
                 asyncio.create_task(self._fallback_mobile(sess, path))
-        if not self.clients or not sample.raw_fragment:
+        if not any(s.mobile is None and (sample.raw_fragment or s.mobile_annex_b)
+                   for s in self.clients.values()):
             return
 
         flags = 1 if sample.is_keyframe else 0
@@ -999,6 +1033,12 @@ class PureViewServer:
         for ws, sess in list(self.clients.items()):
             if sess.mobile is not None:
                 continue
+            if sess.mobile_annex_b:
+                # A new WSS decoder must see its description before the IDR.
+                if sess.last_init is None or sess.last_init is not self.video.init_info:
+                    continue
+            elif not sample.raw_fragment:
+                continue
             # Check socket backpressure (tight 192KB ceiling prevents multi-second TCP bufferbloat!)
             buf_size = 0
             try:
@@ -1010,6 +1050,10 @@ class PureViewServer:
             # End-to-end Frame-ACK sliding window (hard cap on in-flight unacknowledged frames)
             in_flight = max(0, sess.last_sent_seq - sess.last_acked_seq)
             max_in_flight = max(3, min(8, int(sess.rtt_ms / frame_ms) + 2))
+            if sess.mobile_annex_b:
+                # Allow a full measured round trip plus a small jitter margin.
+                # The write-buffer cap and single outstanding send still apply.
+                max_in_flight = max(4, min(12, int(sess.rtt_ms / frame_ms) + 3))
             window_full = (
                 sess.last_acked_seq > 0
                 and in_flight >= max_in_flight
@@ -1024,6 +1068,8 @@ class PureViewServer:
                 continue
 
             if sess.needs_keyframe and not sample.is_keyframe:
+                if sess.mobile_annex_b:
+                    self._recover_mobile(sess, now)
                 continue
 
             if sample.is_keyframe:
@@ -1036,7 +1082,12 @@ class PureViewServer:
             if sess.mode == "mse":
                 pkt = struct.pack(">BBII", PKT_VIDEO_MSE, flags, seq, capture_ts_ms) + sample.raw_fragment
             else:
-                pkt = struct.pack(">BBIIQ", PKT_VIDEO_WEBCODECS, flags, seq, capture_ts_ms, sample.timestamp_us) + sample.sample_data
+                payload = sample.sample_data
+                if sess.mobile_annex_b and not sess.last_init.init_segment:
+                    if elem is None:
+                        elem = self.udp.video_payload(sample)
+                    payload = elem
+                pkt = struct.pack(">BBIIQ", PKT_VIDEO_WEBCODECS, flags, seq, capture_ts_ms, sample.timestamp_us) + payload
 
             sess.sending_video = True
             asyncio.create_task(self._deliver_video(sess, pkt))
@@ -1285,6 +1336,10 @@ class PureViewServer:
             return
         audio_en = bool(auth.get("audio", True))
         sess = ClientSession(ws=ws, remote_ip=ip, mode=mode, audio_enabled=audio_en, grant=grant)
+        if mobile_viewer and auth.get("mobile_annex_b") is True:
+            sess.mobile_annex_b = True
+            # Conservative initial window until the phone reports a real RTT.
+            sess.rtt_ms = 90.0
         pointer_task = None
         wants_pointer = mobile_viewer and auth.get("mobile_cursor") == 1
         if self._can_offer_mobile(sess, auth):
@@ -1493,8 +1548,8 @@ class PureViewServer:
             await self._send_json(sess.ws, {"type": "notice", "level": "info", "message": message})
         elif mtype == "request_keyframe":
             sess.needs_keyframe = True
-            if sess.mobile is not None:
-                self.video.request_idr()
+            if sess.mobile is not None or sess.mobile_annex_b:
+                self._recover_mobile(sess, time.monotonic())
                 return
             # Fast IDR restart if requested explicitly after decoder reset
             if msg.get("force_restart"):

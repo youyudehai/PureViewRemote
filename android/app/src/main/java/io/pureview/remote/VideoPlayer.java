@@ -127,7 +127,10 @@ public final class VideoPlayer implements AutoCloseable {
             long now = millis();
             if (s.lastPacketMs == Long.MIN_VALUE || now - s.lastPacketMs > 400) s.receivingSince = now;
             s.lastPacketMs = now;
-            if (!s.frames.offer(packet, now) || pumpPosted) return;
+            // A rejected delta may have invalidated the entire reference chain.
+            // Wake the same coalesced worker even when there is nothing to decode.
+            s.frames.offer(packet, now);
+            if (pumpPosted) return;
             pumpPosted = true;
             worker.post(feed);
         }
@@ -142,16 +145,23 @@ public final class VideoPlayer implements AutoCloseable {
 
     // An IDR request makes the host withhold deltas. Request only when our
     // reference chain was actually broken or the local decoder had to reset.
+    private void recoverIfBroken(Stream s) {
+        synchronized (gate) {
+            if (s != current || s.lastPacketMs == Long.MIN_VALUE
+                    || millis() - s.lastPacketMs > 400 || !s.frames.takeRecovery()) return;
+        }
+        // Never call the session while holding the queue lock. An arriving key
+        // cancels a queued recovery, and further deltas cannot repeat it.
+        listener.onMissingKeyFrame();
+    }
+
     private void checkPlayback() {
         Stream s = active;
         if (s == null || s != current || decoder == null) return;
-        boolean broken;
         VideoTimeline.Recovery action;
         synchronized (gate) {
             long now = millis();
             action = s.timing.check(now, s.lastPacketMs, s.receivingSince);
-            broken = action == VideoTimeline.Recovery.NONE && s.lastPacketMs != Long.MIN_VALUE
-                    && now - s.lastPacketMs <= 400 && s.frames.takeRecovery();
             if (action == VideoTimeline.Recovery.RESET) {
                 s.frames.discard();
                 s.timing.clear();
@@ -168,7 +178,7 @@ public final class VideoPlayer implements AutoCloseable {
             start();
             return;
         }
-        if (broken && s == current) listener.onMissingKeyFrame();
+        recoverIfBroken(s);
         if (s == current) worker.postDelayed(watchdog, 200);
     }
 
@@ -234,7 +244,7 @@ public final class VideoPlayer implements AutoCloseable {
                     if (current != s) return;
                     frame = s.frames.poll(millis());
                 }
-                if (frame == null) return;
+                if (frame == null) break;
                 byte[] packet = frame.packet;
                 int index = inputs.removeFirst();
                 ByteBuffer target = decoder.getInputBuffer(index);
@@ -251,7 +261,11 @@ public final class VideoPlayer implements AutoCloseable {
             }
         } catch (RuntimeException e) {
             fail(s, DECODE_ERROR);
+            return;
         }
+        // A full queue can break on offer, a stale queue on poll. Recover on
+        // either event without waiting for the next 200 ms watchdog tick.
+        recoverIfBroken(s);
     }
 
     private final MediaCodec.Callback events = new MediaCodec.Callback() {

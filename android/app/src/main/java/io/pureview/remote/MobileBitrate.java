@@ -16,8 +16,8 @@ final class MobileBitrate {
         framePressure = queuePressure = clean = 0;
     }
 
-    static boolean eligible(boolean udp, boolean hot, int viewers) {
-        return udp && hot && viewers == 1;
+    static boolean eligible(boolean supportedTransport, boolean hot, int viewers) {
+        return supportedTransport && hot && viewers == 1;
     }
 
     int sample(long now, long elapsed, long received, long lost, int shown, long rtt,
@@ -26,8 +26,10 @@ final class MobileBitrate {
         repairedAtTick = repairedTotal;
         // Never stack adjustments on an unconfirmed rate, another viewer's
         // settings, an idle desktop or a long pause of the UI thread.
+        boolean sparse = (received + lost) * 1000 < 8 * elapsed;
+        boolean severe = lost >= 2 && lost * 4 >= received + lost;
         if (!allowed || ceiling < 2 || rate != target || elapsed < 700 || elapsed > 2000
-                || (received + lost) * 1000 < 8 * elapsed) {
+                || (sparse && !severe)) {
             framePressure = queuePressure = clean = 0;
             if (!allowed || elapsed > 2000) {
                 minRtt = Long.MAX_VALUE;
@@ -56,7 +58,7 @@ final class MobileBitrate {
                 && decodeMs >= 0 && decodeMs < 40;
         clean = healthy ? clean + 1 : 0;
         int next = rate;
-        if ((framePressure >= 2 || queuePressure >= 2) && now - changedAt >= 5_000) {
+        if ((framePressure >= 2 || queuePressure >= 2) && now - changedAt >= (severe ? 2_000 : 5_000)) {
             int floor = Math.min(ceiling, Math.max(3, ceiling / 3));
             next = Math.min(rate, Math.max(floor, rate * (loss >= .10 ? 70 : 82) / 100));
             if (inflated) reducedRtt = rtt;

@@ -7,6 +7,7 @@ import struct
 
 from route_advisor import Reason
 from session_path import Transfer
+from quality_preferences import fingerprint
 
 
 _WHY = {
@@ -23,6 +24,10 @@ class ViewerPath:
 
     def _init_path(self):
         self._relay_options: tuple[str, ...] = ()
+        self._relay_enabled = 0
+        self._confirmed_relay = False
+        self._restore_relay = True
+        self._save_relay = None
         self._no_alternate = False
         self._await_video = None
         self._relay_selected = 0
@@ -45,11 +50,13 @@ class ViewerPath:
             self._path_key = bytes.fromhex(key)
             self._relay_available = True
 
-    def _choose_relay(self, index):
+    def _choose_relay(self, index, *, automatic=False):
         if (not self._relay_available or self._relay_pending or not self.authenticated
                 or type(index) is not int or not 0 <= index <= len(self._relay_options)
                 or (index == self._relay_selected and not (index == 0 and self._path_active))):
             return
+        self._restore_relay = False
+        self._save_relay = None if automatic else index
         self._relay_pending = True
         self._relay_status = "正在验证新线路，原线路继续使用…"
         self._path_queue.put(b"R" + bytes([index]))
@@ -68,7 +75,10 @@ class ViewerPath:
             self.target = self._candidate
             self._path_active = index
             self._relay_selected = 0 if self._path_reason else index
-            self._await_video = now if self._path_reason and index and self._ever_decoded else None
+            self._await_video = now if index and self._ever_decoded else None
+            if self._save_relay == index and not self._path_reason:
+                value = fingerprint(self._relay_options[index - 1]) if index else fingerprint("")
+                self._remember_local(relay=value)
             # A new relay can have a different capacity even when the route
             # type did not change. Keep the codec and exact current profile.
             with self._frame_lock:
@@ -81,6 +91,7 @@ class ViewerPath:
         command = b"D" if ok else b"F"
         self._report_path(command.lower() if self._path_reason else command, index)
         self._path_reason = None
+        self._save_relay = None
         self._transfer = self._candidate = self._path_index = None
         self._rollback = False
         self._relay_status = status
@@ -162,6 +173,16 @@ class ViewerPath:
     def _path_tick(self, now):
         if not self._relay_available:
             return
+        # Start on the normal route. Only try an enabled, unambiguous saved
+        # relay once the first frame has arrived on a confirmed relay path.
+        if self._restore_relay and self._ever_decoded:
+            self._restore_relay = False
+            saved = self._choice.local.get("relay")
+            if (saved and self.is_relay and self._confirmed_relay
+                    and not self._relay_pending and not self._path_active):
+                matches = [i for i, label in enumerate(self._relay_options) if label and fingerprint(label) == saved]
+                if len(matches) == 1 and self._relay_enabled & (1 << matches[0]):
+                    self._choose_relay(matches[0] + 1, automatic=True)
         # A relay may pass small heartbeats but never deliver a decodable
         # frame. In that case regular presentation reports cannot even start.
         if self._await_video is not None and self._last_decoded_ts >= self._await_video:
@@ -171,7 +192,7 @@ class ViewerPath:
         if (self._path_active and not self._relay_pending and now >= self._fallback_after
                 and (now - self._path_last_live > 2.0 or no_video)):
             self._fallback_after = now + 8.0
-            self._choose_relay(0)
+            self._choose_relay(0, automatic=True)
             self._relay_status = "新线路未收到画面，正在回切…" if no_video else "当前中继未响应，正在尝试恢复自动选择…"
         while not self._path_queue.empty():
             self._path_event(self._path_queue.get_nowait(), now)

@@ -57,8 +57,16 @@ final class VideoTimeline {
         // A codec may rewrite PTS. Display without claiming a measured latency.
         receiveToDecodeMs = sample == null ? -1 : (int) Math.min(Integer.MAX_VALUE,
                 Math.max(0, now - sample.receivedMs));
-        if (burst && receiveToDecodeMs > LATE_MS && !submitted.isEmpty()
-                && lastRender != Long.MIN_VALUE && now - lastRender < MIN_PROGRESS_MS) return false;
+        // UDP repair or a TCP read may release several frames at once. Their
+        // local receive-to-decode time is short even after a long network wait.
+        // Coalesce only intermediate pictures when both input and output are
+        // bunched, or when the decoder is catching up on an aged backlog.
+        Stamp next = submitted.peekFirst();
+        if (burst && sample != null && next != null && lastRender != Long.MIN_VALUE
+                && now - lastRender < MIN_PROGRESS_MS
+                && (receiveToDecodeMs > LATE_MS || next.receivedMs - sample.receivedMs < BURST_GAP_MS)) {
+            return false;
+        }
         lastRender = now;
         return true;
     }

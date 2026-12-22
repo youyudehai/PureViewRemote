@@ -105,6 +105,9 @@ final class RemoteSettings {
             }));
         }
         ui.add(session, sizes, 10);
+        line(session);
+        toggle(session, "固定远控快捷栏", SessionPreferences.pinnedKeys(ui))
+                .setOnCheckedChangeListener((v, on) -> SessionPreferences.rememberPinnedKeys(ui, on));
 
         LinearLayout routing = section(body, "智能预连接");
         Switch warm = toggle(routing, "预连接最近的信任设备", SessionPreferences.preconnect(ui));
@@ -185,11 +188,12 @@ final class RemoteSettings {
     private void reset() {
         dialog.dismiss();
         ui.present(new AlertDialog.Builder(ui, colors.dialogTheme).setTitle("恢复默认设置？")
-                .setMessage("重置本页偏好、每台电脑的画质、鼠标布局和显示方式。账号、设备和配对记录都会保留。")
+                .setMessage("重置画质、HDR 转换、缩放、鼠标布局、手动连接方式和端口等偏好。账号、设备和配对记录都会保留。")
                 .setPositiveButton("恢复", (d, i) -> {
                     SessionPreferences.resetDisplay(ui);
                     SessionPreferences.resetQuality(ui);
                     SessionPreferences.resetInput(ui);
+                    ui.resetManualPreferences();
                     SessionPreferences.rememberPreconnect(ui, true, false);
                     replace(SessionPreferences.DEFAULTS);
                 })

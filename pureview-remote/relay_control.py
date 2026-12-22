@@ -82,6 +82,10 @@ class RelayControl:
         # The F8 list also contains an optional, manual-only Shanghai entry.
         # Automatic selection must never opt the user into a public connector.
         self._configured = tuple({k: v for k, v in group.items() if k in peers} for group in self._urls)
+        # Manual handoff may also list a disabled public node. Never reconnect
+        # to it automatically, including a mixed group sharing its endpoint.
+        self.enabled_mask = sum(1 << i for i, group in enumerate(self._configured)
+                                if group and group == self._urls[i])
         self.adaptive = sum(bool(group) for group in self._configured) >= 2
         self._advisor = RouteAdvisor()
         self._new_snapshot = False

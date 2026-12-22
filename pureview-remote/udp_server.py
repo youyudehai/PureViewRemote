@@ -453,6 +453,7 @@ class PureViewUdpServer:
             "video_revision": self._video_revision,
             "direct_quality": True,
             "quality_restore": True,
+            "hdr_restore": True,
             "width": info.width,
             "height": info.height,
             "extradata_b64": base64.b64encode(info.description).decode("ascii") if info.description else "",

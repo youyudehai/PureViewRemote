@@ -51,8 +51,11 @@ public final class MainActivity extends Activity {
     static final int FILL = -1, WRAP = -2;
     private static final String LAST = "paired";
     private static final String RECENT = "recentPairings";
+    private static final String MANUAL_PASSWORD_MODE = "manual_password_mode";
+    private static final String MANUAL_PORT = "manual_port";
     private RecentPairings recent;
     private EditText deviceIdField, portField;
+    private boolean plainManual;
     private String draftId = "", draftPort = "", draftMethod = "pin";
     private Pairing target;
     private String method;
@@ -204,7 +207,7 @@ public final class MainActivity extends Activity {
             char[] text = new char[secret.length()];
             secret.getText().getChars(0, text.length, text, 0);
             try {
-                manual();
+                manual(plainManual);
                 secret.setText(text, 0, text.length);
             } finally {
                 java.util.Arrays.fill(text, (char)0);
@@ -290,6 +293,8 @@ public final class MainActivity extends Activity {
     }
 
     private void clearForm() {
+        rememberManualPort();
+        plainManual = false;
         if (secret != null) secret.setText("");
         if (deviceIdField != null) deviceIdField.setText("");
         secret = deviceIdField = portField = null;
@@ -388,8 +393,11 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void manual() {
+    // Only the empty manual entry point has reusable defaults. A QR target,
+    // pasted token or device row supplies independent connection parameters.
+    private void manual(boolean plain) {
         clearForm();
+        plainManual = plain;
         devices = null;
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
@@ -413,6 +421,15 @@ public final class MainActivity extends Activity {
             portField = field("电脑端口，默认 8443", false, 5);
             portField.setSingleLine(true);
             portField.setInputType(InputType.TYPE_CLASS_NUMBER);
+            // Reject a long paste as a whole. Never remember the first five
+            // digits of a device code or credential as a valid port.
+            portField.setFilters(new InputFilter[]{(source, start, end, dest, from, to) -> {
+                if (dest.length() - (to - from) + end - start > 5) return dest.subSequence(from, to);
+                for (int i = start; i < end; i++) {
+                    if (source.charAt(i) < '0' || source.charAt(i) > '9') return dest.subSequence(from, to);
+                }
+                return null;
+            }});
             portField.setText(draftPort);
             portField.setVisibility(draftPort.isEmpty() ? View.GONE : View.VISIBLE);
             TextView portButton = button(draftPort.isEmpty() ? "端口设置" : "使用默认", theme.paper, theme.accent, null);
@@ -423,6 +440,7 @@ public final class MainActivity extends Activity {
                 if (visible) {
                     portField.setText("");
                     portField.setError(null);
+                    rememberManualPort();
                 }
                 portField.setVisibility(visible ? View.GONE : View.VISIBLE);
                 if (!visible) portField.requestFocus();
@@ -512,6 +530,9 @@ public final class MainActivity extends Activity {
         TextView v = button(title, active ? theme.paper : theme.background, active ? theme.accent : theme.muted,
                 () -> {
                     if (key.equals(method)) return;
+                    if (plainManual && ("pin".equals(key) || "password".equals(key))) {
+                        preferences.edit().putBoolean(MANUAL_PASSWORD_MODE, "password".equals(key)).apply();
+                    }
                     status.setVisibility(View.GONE);
                     showModes(row, key);
                 });
@@ -572,6 +593,32 @@ public final class MainActivity extends Activity {
 
     Pairing known(String id) { return recent.known(id); }
 
+    // Commit the finished edit on navigation or pause, never partial digits
+    // while typing. An invalid edit leaves the previous valid choice intact.
+    private void rememberManualPort() {
+        if (!plainManual || portField == null) return;
+        String value = portField.getText().toString();
+        if (value.isEmpty()) {
+            preferences.edit().remove(MANUAL_PORT).apply();
+        } else if (value.matches("[1-9][0-9]{0,4}")) {
+            int port = Integer.parseInt(value);
+            if (port <= 65535) preferences.edit().putInt(MANUAL_PORT, port).apply();
+        }
+    }
+
+    void resetManualPreferences() {
+        preferences.edit().remove(MANUAL_PASSWORD_MODE).remove(MANUAL_PORT).apply();
+        if (plainManual && deviceIdField != null) {
+            // Keep the visible destination but never reinterpret a password
+            // as a PIN, or write the old port back when leaving this form.
+            draftId = deviceIdField.getText().toString();
+            draftPort = "";
+            draftMethod = "pin";
+            plainManual = false;
+            manual(true);
+        }
+    }
+
     void fromDeviceId(String id) {
         if (control != null) return;
         manualOrigin = null;
@@ -579,7 +626,16 @@ public final class MainActivity extends Activity {
         draftId = id;
         draftPort = "";
         draftMethod = "pin";
-        manual();
+        if (id.isEmpty()) {
+            try {
+                if (preferences.getBoolean(MANUAL_PASSWORD_MODE, false)) draftMethod = "password";
+            } catch (ClassCastException malformed) { /* Use the PIN form. */ }
+            try {
+                int port = preferences.getInt(MANUAL_PORT, 0);
+                if (port >= 1 && port <= 65535) draftPort = Integer.toString(port);
+            } catch (ClassCastException malformed) { /* Use the configured device port. */ }
+        }
+        manual(id.isEmpty());
     }
 
     void fromDirectory(Pairing pc) {
@@ -592,7 +648,7 @@ public final class MainActivity extends Activity {
         manualOrigin = null;
         target = pc;
         draftMethod = pc.token.isEmpty() ? "password" : "token";
-        manual();
+        manual(false);
     }
 
     void prepareManual(HomeDevice device, Method choice, Pairing verified) {
@@ -602,7 +658,7 @@ public final class MainActivity extends Activity {
         draftId = device.id;
         draftPort = verified == null ? device.suggestedPort() : "";
         draftMethod = choice.form();
-        manual();
+        manual(false);
         secret.requestFocus();
     }
 
@@ -905,6 +961,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        rememberManualPort();
         directory.preconnect.stop();
         if (control != null) control.releaseInput();
         super.onPause();

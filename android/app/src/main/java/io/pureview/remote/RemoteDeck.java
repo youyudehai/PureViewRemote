@@ -27,11 +27,15 @@ import static io.pureview.remote.MainActivity.*;
 /** In-app overlay only. Outside the handle, a closed deck never consumes desktop touches. */
 final class RemoteDeck extends FrameLayout {
     static final int COBALT = 0xff315be9, SKY = 0xff8dabff, INK = 0xff101d38;
-    private static final int KEY = 0xff23365a, TRACK = 0xff0b1730;
+    private static final int KEY = 0xff1e3252, TRACK = 0xff09152b;
     private final MainActivity ui;
     private final DockAnchor anchor = new DockAnchor();
     private final Handle handle;
     private final LinearLayout panel, tools;
+    private final LinearLayout tabs;
+    private final FrameLayout pageHost;
+    private final ArrayList<LinearLayout> pages = new ArrayList<>();
+    private LinearLayout page;
     private final ScrollView scroll;
     private final Runnable onOpen;
     private final int panelWidth;
@@ -48,22 +52,23 @@ final class RemoteDeck extends FrameLayout {
         this.ui = ui;
         SessionPreferences.loadAnchor(ui, anchor);
         this.onOpen = onOpen;
-        panelWidth = ui.dp(352);
+        panelWidth = ui.dp(368);
         setMotionEventSplittingEnabled(false);
         handle = new Handle();
         addView(handle, ui.dp(48), ui.dp(48));
         panel = ui.stack(true);
         panel.setClickable(true);
-        panel.setPadding(ui.dp(14), ui.dp(5), ui.dp(14), ui.dp(6));
+        panel.setPadding(ui.dp(14), ui.dp(6), ui.dp(14), ui.dp(12));
+        panel.setElevation(ui.dp(12));
         panel.setBackground(surface(ui));
         panel.setVisibility(GONE);
         addView(panel, new LayoutParams(panelWidth, WRAP, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
 
         LinearLayout header = ui.stack(false);
-        TextView name = ui.label("远程控制", 17, WHITE, true);
+        TextView name = ui.label("远程控制", 16, WHITE, true);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setCompoundDrawablesRelative(icon(R.drawable.home_devices, 23, SKY), null, null, null);
+        name.setCompoundDrawablesRelative(icon(R.drawable.home_devices, 21, MINT), null, null, null);
         name.setCompoundDrawablePadding(ui.dp(8));
         name.setPadding(ui.dp(5), 0, 0, 0);
         ui.share(header, name);
@@ -97,14 +102,20 @@ final class RemoteDeck extends FrameLayout {
         LinearLayout body = ui.stack(true);
         scroll.addView(body, FILL, WRAP);
         ui.add(panel, scroll, 0);
-        summary = ui.label("", 13, 0xffb8cbef, false);
+        summary = ui.label("", 12, 0xffc5d9fa, false);
         summary.setIncludeFontPadding(false);
-        summary.setPadding(ui.dp(5), 0, 0, ui.dp(3));
+        summary.setPadding(ui.dp(5), ui.dp(2), ui.dp(5), ui.dp(3));
         summary.setFontFeatureSettings("tnum");
         ui.add(body, summary, 0);
         tools = ui.stack(true);
         tools.setVisibility(GONE);
         ui.add(body, tools, 0);
+        tabs = ui.stack(false);
+        tabs.setBackground(ui.shape(TRACK, 15));
+        tabs.setBaselineAligned(false);
+        ui.add(tools, tabs, 6);
+        pageHost = new FrameLayout(ui);
+        ui.add(tools, pageHost, 1);
 
         setOnClickListener(v -> dismiss());
         setClickable(false);
@@ -119,7 +130,7 @@ final class RemoteDeck extends FrameLayout {
 
     static GradientDrawable surface(MainActivity ui) {
         GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xff1a2f57, INK, 0xff0f1a30});
+                new int[]{0xff1a3260, INK, 0xff0b162b});
         shade.setCornerRadius(ui.dp(22));
         shade.setStroke(ui.dp(1), 0xff3a5278);
         return shade;
@@ -141,10 +152,12 @@ final class RemoteDeck extends FrameLayout {
         if (quickPad != null) quickPad.releaseButtons();
     }
 
-    void showPad(boolean on) {
-        shortcuts = on;
-        if (!on) releaseButtons();
+    void showPad(boolean mouse, boolean pinned) {
+        shortcuts = mouse || pinned;
+        quickPad.showMouse(mouse);
+        if (!mouse) releaseButtons();
         redrawPad();
+        requestLayout();
     }
 
     boolean editing() { return quickPad != null && quickPad.editing(); }
@@ -279,8 +292,48 @@ final class RemoteDeck extends FrameLayout {
     LinearLayout row() {
         LinearLayout row = ui.stack(false);
         row.setBaselineAligned(false);
-        ui.add(tools, row, 6);
+        ui.add(page, row, 7);
         return row;
+    }
+
+    void section(String title, int drawable) {
+        int index = pages.size();
+        TextView tab = ui.button(title, 0, 0xffa3b9dc, () -> {
+            selectPage(index);
+            SessionPreferences.rememberDeckTab(ui, index);
+        });
+        tab.setCompoundDrawablesRelative(icon(drawable, 17, SKY), null, null, null);
+        tab.setCompoundDrawablePadding(ui.dp(6));
+        tab.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        tab.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> alignTab(tab));
+        tab.setTextSize(14);
+        tab.setMinHeight(ui.dp(44));
+        ui.share(tabs, tab);
+        page = ui.stack(true);
+        pages.add(page);
+        // Reserve the tallest page so tab switches do not shift the header.
+        page.setVisibility(index == 0 ? VISIBLE : INVISIBLE);
+        pageHost.addView(page, FILL, WRAP);
+        if (index == 0 || index == SessionPreferences.deckTab(ui)) selectPage(index);
+    }
+
+    private void alignTab(TextView tab) {
+        int label = (int) Math.ceil(tab.getPaint().measureText(tab.getText().toString()));
+        int left = Math.max(ui.dp(3), (tab.getWidth() - ui.dp(23) - label) / 2);
+        tab.setPaddingRelative(left, ui.dp(3), ui.dp(3), ui.dp(3));
+    }
+
+    private void selectPage(int index) {
+        for (int i = 0; i < pages.size(); i++) {
+            boolean active = i == index;
+            TextView tab = (TextView) tabs.getChildAt(i);
+            selected(tab, active);
+            tab.setTextColor(active ? WHITE : 0xffa3b9dc);
+            tab.getCompoundDrawablesRelative()[0].setTint(active ? WHITE : SKY);
+            alignTab(tab);
+            pages.get(i).setVisibility(active ? VISIBLE : INVISIBLE);
+        }
+        scroll.scrollTo(0, 0);
     }
 
     LinearLayout choices() {
@@ -293,11 +346,11 @@ final class RemoteDeck extends FrameLayout {
         TextView caption = ui.label(text, 12, SKY, true);
         caption.setPadding(ui.dp(5), 0, 0, 0);
         labels.add(caption);
-        ui.add(tools, caption, 10);
+        ui.add(page, caption, 11);
     }
 
     TextView button(LinearLayout row, String label, Runnable action) {
-        TextView button = ui.button(label, row.getBackground() == null ? KEY : 0, WHITE, () -> {
+        TextView button = ui.button(label, row.getBackground() == null ? KEY : 0, WHITE, action == null ? null : () -> {
             if (dismiss()) action.run();
         });
         button.setTextSize(14);
@@ -327,6 +380,7 @@ final class RemoteDeck extends FrameLayout {
         boolean grouped = ((View) button.getParent()).getBackground() != null;
         GradientDrawable fill = ui.shape(active ? COBALT : grouped ? 0 : KEY, 11);
         if (active) fill.setStroke(ui.dp(1), 0xff597eff);
+        else if (!grouped) fill.setStroke(ui.dp(1), 0xff2b4265);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
                 grouped ? new InsetDrawable(fill, ui.dp(3)) : fill, null));
     }

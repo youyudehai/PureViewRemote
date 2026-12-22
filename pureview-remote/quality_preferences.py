@@ -19,11 +19,45 @@ _writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quality-save")
 log = logging.getLogger("pureview.viewer")
 
 
+def fingerprint(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def display_key(monitor: dict) -> str:
+    # An index alone can point at a different monitor after a hardware change.
+    if (not isinstance(monitor, dict) or type(monitor.get("index")) is not int
+            or not isinstance(monitor.get("device"), str) or not monitor["device"]):
+        return ""
+    return fingerprint(json.dumps([monitor["index"], monitor["device"], monitor.get("name")]))
+
+
+def _local_settings(obj) -> dict:
+    flags = {"audio", "fullscreen", "locked", "maximized"}
+    if not isinstance(obj, dict) or obj.keys() - flags - {"window", "relay", "hdr"}:
+        raise ValueError
+    if any(type(obj[k]) is not bool for k in flags & obj.keys()):
+        raise ValueError
+    if "window" in obj:
+        size = obj["window"]
+        if (not isinstance(size, list) or len(size) != 2
+                or any(type(n) is not int or not 120 <= n <= 32768 for n in size)):
+            raise ValueError
+    if "relay" in obj and not re.fullmatch("[0-9a-f]{64}", obj["relay"]):
+        raise ValueError
+    hdr = obj.get("hdr", {})
+    if (not isinstance(hdr, dict) or len(hdr) > 8 or
+            any(not re.fullmatch("[0-9a-f]{64}", key) or mode not in ("sdr", "software", "off")
+                for key, mode in hdr.items())):
+        raise ValueError
+    return dict(obj)
+
+
 @dataclass(frozen=True)
 class Choice:
     mode: str = "remote"
     # No explicit encoder settings means prefer Office on capable 4K direct links.
     values: dict = field(default_factory=dict)
+    local: dict = field(default_factory=dict)
 
     @property
     def automatic(self):
@@ -33,7 +67,7 @@ class Choice:
         values = dict(self.values)
         if not self.automatic:
             values.update(width=0, height=0)
-        return Choice(mode, values)
+        return Choice(mode, values, self.local)
 
     def desired(self, current: dict, monitors: list, controller: tuple, office: bool) -> dict:
         changes = self.values.copy()
@@ -56,7 +90,8 @@ class Choice:
 
     @classmethod
     def parse(cls, obj) -> Choice:
-        if not isinstance(obj, dict) or set(obj) != {"mode", "values"} or obj["mode"] not in RESOLUTION_MODES:
+        if (not isinstance(obj, dict) or set(obj) - {"local"} != {"mode", "values"}
+                or obj["mode"] not in RESOLUTION_MODES):
             raise ValueError
         video = obj["values"]
         if not isinstance(video, dict) or not (video.keys() <= {"monitor_index"} or video.keys() == FIELDS):
@@ -68,7 +103,7 @@ class Choice:
         if (any(getattr(clean, k) != v for k, v in video.items()) or clean.monitor_index >= 64
                 or ((clean.width or clean.height) and (clean.width < 320 or clean.height < 240))):
             raise ValueError
-        return cls(obj["mode"], dict(video))
+        return cls(obj["mode"], dict(video), _local_settings(obj.get("local", {})))
 
 
 def for_device(root: Path, device_id: str) -> Path | None:
@@ -113,5 +148,7 @@ def save(path: Path, choice: Choice):
     # Serialize a snapshot before queueing. A single worker preserves click
     # order and drains on normal process exit without blocking SDL or UDP.
     data = {"mode": choice.mode, "values": choice.values}
+    if choice.local:
+        data["local"] = choice.local
     Choice.parse(data)
     return _writer.submit(_write, path, json.dumps(data, separators=(",", ":")))

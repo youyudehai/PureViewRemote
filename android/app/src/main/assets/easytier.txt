@@ -4,9 +4,10 @@ GNU Lesser General Public License v3.0 (LGPLv3)
 
 本应用从 EasyTier 官方源码为 Android ARM64 编译了独立的 easytier-core 可执行程序，文件名为 libeasytier_core.so。该程序只在跨网会话中提供内置组网和本机端口转发，不接管手机的系统网络。纯局域网连接无需此程序。
 
-PureView 对上游代码的修改（2026 年 12 月 20 日）
-移除了 easytier/src/core.rs 启动本机管理 RPC 服务的代码及相应导入。在 easytier/src/easytier-core.rs 加入可选的父进程管道监测。设置 PUREVIEW_PARENT_PIPE=1 后，若安卓应用被系统终止，组网子进程也会在管道关闭时退出。
-保留了组网、加密和 TCP 转发功能。运行时使用 --no-tun。完整修改和编译参数见下方构建脚本。用户可按许可证条款获取、修改并重新构建此组件。
+PureView 对上游代码的修改
+2026 年 12 月 20 日，移除了 easytier/src/core.rs 启动本机管理 RPC 服务的代码及相应导入。在 easytier/src/easytier-core.rs 加入可选的父进程管道监测。设置 PUREVIEW_PARENT_PIPE=1 后，若安卓应用被系统终止，组网子进程也会在管道关闭时退出。
+2026 年 12 月 22 日，在 easytier/src/gateway/socks5.rs 中将端口转发使用的 smoltcp UDP 接收缓冲区从 8 KiB 扩至 128 KiB，数据包元数据槽位从 32 个增至 128 个，用于接收突发视频数据。
+保留了组网、加密和 TCP、UDP 转发功能。运行时使用 --no-tun。完整修改和编译参数见下方构建脚本。用户可按许可证条款获取、修改并重新构建此组件。
 
 EasyTier v2.6.4 对应源码
 https://github.com/EasyTier/EasyTier/tree/8428a89d2dabc94c97d370ec607c6ca142473626

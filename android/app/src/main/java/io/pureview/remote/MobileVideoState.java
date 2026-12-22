@@ -36,12 +36,28 @@ final class MobileVideoState {
         merge(runtime, details);
     }
 
-    private int monitor() {
+    int monitor() {
         JSONObject display = runtime.optJSONObject("monitor");
         return display == null ? config.optInt("monitor_index") : display.optInt("index");
     }
 
     boolean converting() { return runtime.optString("backend").startsWith("hdr_"); }
+
+    String displayKey() {
+        JSONObject display = runtime.optJSONObject("monitor");
+        if (display == null || display.optInt("index", -1) < 0 || display.optString("device").isEmpty())
+            return null;
+        return SessionPreferences.digest(display.optInt("index") + "\n" + display.optString("device")
+                + "\n" + display.optString("name"));
+    }
+
+    boolean canRestoreHdr() {
+        JSONObject display = runtime.optJSONObject("monitor");
+        return runtime.optBoolean("mobile_hdr_restore") && runtime.optInt("viewer_count") == 1
+                && display != null && display.optInt("index", -1) >= 0
+                && runtime.optBoolean("hdr_detected") && !runtime.optBoolean("hdr_fallback")
+                && "off".equals(config.optString("hdr_mode")) && !converting();
+    }
 
     boolean hint() {
         if (converting() || runtime.optBoolean("hdr_fallback") || !"off".equals(config.optString("hdr_mode", "off"))) {

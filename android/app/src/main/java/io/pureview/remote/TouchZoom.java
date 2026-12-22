@@ -20,6 +20,34 @@ final class TouchZoom {
     float translationX() { return tx; }
     float translationY() { return ty; }
 
+    // Keep a relative scale and centre. Pixel offsets would drift when the
+    // controller changes its window size or the host renegotiates resolution.
+    String viewport(int mode) {
+        if (width <= 0 || height <= 0) return null;
+        return mode + "," + (scale / base) + "," + tx / (width * scale) + "," + ty / (height * scale);
+    }
+
+    boolean restore(String saved, int mode) {
+        if (saved == null || saved.length() > 96 || width <= 0 || height <= 0) return false;
+        String[] parts = saved.split(",", -1);
+        if (parts.length != 4) return false;
+        try {
+            if (Integer.parseInt(parts[0]) != mode) return false;
+            float factor = Float.parseFloat(parts[1]);
+            float x = Float.parseFloat(parts[2]), y = Float.parseFloat(parts[3]);
+            if (!(factor > 0 && factor <= MAX_SCALE + .0001f && Math.abs(x) <= .5f && Math.abs(y) <= .5f))
+                return false;
+            cancel();
+            scale = Math.max(1f, base * Math.min(factor, MAX_SCALE));
+            tx = x * width * scale;
+            ty = y * height * scale;
+            clamp();
+            return true;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
     // Keep the TextureView itself no larger than the stage. Its uniform view
     // transform crops the fitted image, even on an unusually wide desktop.
     static final class Layout {
@@ -57,7 +85,7 @@ final class TouchZoom {
         if (w == width && h == height && stageW == stageWidth && stageH == stageHeight
                 && base == newBase) return false;
         cancel();
-        float next = newBase * (scale / base);
+        float next = Math.max(1f, newBase * (scale / base));
         if (width > 0 && height > 0) {
             tx *= (w * next) / (width * scale);
             ty *= (h * next) / (height * scale);
@@ -127,9 +155,12 @@ final class TouchZoom {
         if (fingers == 2) pair(x1, y1, x2, y2, true);
     }
 
+    float span(float x1, float y1, float x2, float y2) {
+        return scale * (float) Math.hypot(x2 - x1, y2 - y1);
+    }
+
     private void pair(float x1, float y1, float x2, float y2, boolean moving) {
-        float span = scale * (float) Math.hypot(x2 - x1, y2 - y1);
-        update((x1 + x2) / 2f, (y1 + y2) / 2f, span, moving);
+        update((x1 + x2) / 2f, (y1 + y2) / 2f, span(x1, y1, x2, y2), moving);
     }
 
     private void update(float localX, float localY, float span, boolean moving) {
@@ -142,7 +173,8 @@ final class TouchZoom {
         if (moving) {
             float next = scale;
             if (lastSpan >= MIN_SPAN && span >= MIN_SPAN) {
-                next = Math.max(base, Math.min(base * MAX_SCALE, scale * span / lastSpan));
+                // Fill is a starting crop, not a limit. Pinching in reveals the full desktop.
+                next = Math.max(1f, Math.min(base * MAX_SCALE, scale * span / lastSpan));
             }
             // Keep the desktop pixel under the previous midpoint at the new midpoint.
             tx = x - (lastX - tx) * (next / scale);

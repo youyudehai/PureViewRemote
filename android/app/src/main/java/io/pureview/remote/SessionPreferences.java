@@ -47,9 +47,13 @@ final class SessionPreferences {
     // lookup key for the canonical ID, independent of the route or login.
     static String qualityKey(String deviceId) {
         if (deviceId == null || !deviceId.matches("[A-Z0-9]{4,32}")) return null;
+        return DEVICE_QUALITY + digest(deviceId);
+    }
+
+    static String digest(String value) {
         try {
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(deviceId.getBytes(StandardCharsets.US_ASCII));
-            return DEVICE_QUALITY + Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
@@ -83,7 +87,35 @@ final class SessionPreferences {
         changes.apply();
     }
 
-    // Remember only an explicit display choice, never gesture zoom or pan offsets.
+    private static String viewportKey(String deviceId, boolean landscape) {
+        String key = qualityKey(deviceId);
+        return key == null ? null : key + "." + fitKey(landscape);
+    }
+
+    static String viewport(Context context, String deviceId, boolean landscape) {
+        String key = viewportKey(deviceId, landscape);
+        try { return key == null ? null : storage(context).getString(key, null); }
+        catch (ClassCastException malformed) { return null; }
+    }
+
+    static void rememberViewport(Context context, String deviceId, boolean landscape, String value) {
+        String key = viewportKey(deviceId, landscape);
+        if (key != null) storage(context).edit().putString(key, value).apply();
+    }
+
+    static boolean convertHdr(Context context, String deviceId, String monitor) {
+        String key = qualityKey(deviceId);
+        if (key == null || monitor == null) return false;
+        try { return storage(context).getBoolean(key + ".hdr." + monitor, false); }
+        catch (ClassCastException malformed) { return false; }
+    }
+
+    static void rememberHdr(Context context, String deviceId, String monitor, boolean on) {
+        String key = qualityKey(deviceId);
+        if (key != null && monitor != null)
+            storage(context).edit().putBoolean(key + ".hdr." + monitor, on).apply();
+    }
+
     private static String fitKey(boolean landscape) {
         return landscape ? "fit_landscape" : "fit_portrait";
     }
@@ -127,6 +159,28 @@ final class SessionPreferences {
         storage(ui).edit().putBoolean("relative_input", pad).putBoolean("quick", quick).apply();
     }
 
+    static int deckTab(Context ui) {
+        try { return storage(ui).getInt("deck_tab", 0); }
+        catch (ClassCastException malformed) { return 0; }
+    }
+
+    static void rememberDeckTab(Context ui, int tab) {
+        storage(ui).edit().putInt("deck_tab", tab).apply();
+    }
+
+    static boolean pinnedKeys(Context ui) {
+        try { return storage(ui).getBoolean("pinned_keys", true); }
+        catch (ClassCastException malformed) { return true; }
+    }
+
+    static void rememberPinnedKeys(Context ui, boolean visible) {
+        storage(ui).edit().putBoolean("pinned_keys", visible).apply();
+    }
+
+    static void rememberAwake(Context ui, boolean awake) {
+        storage(ui).edit().putBoolean("awake", awake).apply();
+    }
+
     static void loadAnchor(Context ui, DockAnchor anchor) {
         SharedPreferences prefs = storage(ui);
         try { anchor.restore(prefs.getBoolean("dock_right", true), prefs.getFloat("dock_height", .35f)); }
@@ -155,7 +209,8 @@ final class SessionPreferences {
 
     static void resetInput(Context ui) {
         storage(ui).edit().remove("dock_right").remove("dock_height")
-                .remove("quick").remove("relative_input").remove("trackpad").apply();
+                .remove("quick").remove("pinned_keys").remove("deck_tab")
+                .remove("relative_input").remove("trackpad").apply();
         QuickPad.resetLayout(ui);
     }
 

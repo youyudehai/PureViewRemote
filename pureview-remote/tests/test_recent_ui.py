@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import Future
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -45,12 +46,18 @@ class RecentDeviceTests(unittest.TestCase):
         self.tunnel = self.enterContext(patch.object(gui_app, "EasyTierClientTunnel",
                                                     side_effect=lambda **kw: Mock()))
         self.enterContext(patch.object(gui_app.messagebox, "showwarning"))
+        config = AppConfig(device_id="11112222")
+        config.ensure_secrets()
+        config.save(self.path)
+        self.open_launcher(config)
+
+    def open_launcher(self, config):
+        gui_app = self.module
         self.gui = gui = gui_app.PureViewGUI.__new__(gui_app.PureViewGUI)
-        gui.config = AppConfig(device_id="11112222")
-        gui.config.ensure_secrets()
-        gui.config.save(self.path)
+        gui.config = config
         gui.root = gui_app.tk.Tk()
-        self.addCleanup(destroy_tk_root, gui.root)
+        self.window = self.enterContext(ExitStack())
+        self.window.callback(destroy_tk_root, gui.root)
         gui.root.withdraw()
         gui.show_pin = gui._exiting = gui._changing_access = False
         gui.client_tunnel = gui._approval_window = None
@@ -93,6 +100,36 @@ class RecentDeviceTests(unittest.TestCase):
         self.tunnel.call_args.kwargs["on_status"](state, "offline test")
         self.gui.root.update()
 
+    def test_reopen_restores_explicit_choices_but_no_target_secret_or_auto_connection(self):
+        g = self.gui
+        g.host.save_settings.side_effect = lambda: g.config.save(self.path)
+        g.host.save_settings.assert_not_called()
+        g._methods["password"].invoke()
+        g.var_target_id.set(OTHER)
+        g.var_target_pin.set(PASSWORD)
+        g.var_remember.set(True)
+        g._home_tabs["synced"].invoke()
+        g._resolution_buttons["controller"].invoke()
+        g._resolution_buttons["controller"].invoke()
+        self.assertEqual(g.host.save_settings.call_count, 3)
+        self.assertTrue(g._try_parse_token_into_fields(f"PV-{OTHER}-654321"))
+        self.assertEqual(g.var_method.get(), "code")
+        self.assertEqual(g.host.save_settings.call_count, 3)
+        self.assertFalse(g.config.recent_devices)
+        g.root.report_callback_exception.assert_not_called()
+
+        self.window.close()
+        self.open_launcher(AppConfig.load(self.path))
+        new = self.gui
+        self.assertEqual(new.var_method.get(), "password")
+        self.assertEqual(new._home_mode, "synced")
+        self.assertEqual(new.resolution_mode, "controller")
+        self.assertTrue(new._resolution_override)
+        self.assertEqual((new.var_target_id.get(), new.var_target_pin.get()), ("", ""))
+        self.assertFalse(new.var_remember.get())
+        new.host.save_settings.assert_not_called()
+        self.tunnel.assert_not_called()
+
     def test_file_only_uses_recalled_password_without_consuming_desktop_resolution(self):
         g = self.gui
         g._on_recent_select(self.seed())
@@ -116,6 +153,7 @@ class RecentDeviceTests(unittest.TestCase):
         g.host.update_history.assert_not_called()
         self.status("authenticated")
         self.assertEqual(g.btn_transfer._text, "断开连接")
+        self.assertEqual(g.config.launcher.resolution, "controller")
         g.host.update_history.assert_called_once_with(DEVICE, "password", PASSWORD, remove=False)
         g.btn_transfer.invoke()
         client.cancel.assert_called_once()
@@ -182,14 +220,18 @@ class RecentDeviceTests(unittest.TestCase):
 
     def test_retry_preserves_resolution_until_success_then_uses_device_preference(self):
         g = self.gui
+        g.host.save_settings.side_effect = lambda: g.config.save(self.path)
         self.seed()
         g._resolution_buttons["controller"].invoke()
         self.row_action()
         self.status("error")
+        self.assertEqual(AppConfig.load(self.path).launcher.resolution, "controller")
         self.row_action()
         self.assertTrue(self.tunnel.call_args.kwargs["resolution_override"])
         self.assertEqual(self.tunnel.call_args.kwargs["resolution_mode"], "controller")
         self.status("authenticated")
+        self.assertEqual(AppConfig.load(self.path).launcher.resolution, "last")
+        self.assertEqual(g.config.launcher.method, "code")  # History recall is not a tab choice.
         self.status("stopped")
         self.row_action()
         self.assertFalse(self.tunnel.call_args.kwargs["resolution_override"])

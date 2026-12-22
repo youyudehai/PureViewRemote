@@ -1,5 +1,7 @@
 """Reconnect through the production F8 settings path, with temporary per-device files."""
+import ctypes
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -178,14 +180,130 @@ class PreferenceTests(unittest.TestCase):
         self.assertIsNone(quality.for_device(self.root, "../../x"))
         self.assertIsNone(quality.for_device(self.root, ""))
 
-    def test_audio_hdr_and_adaptive_feedback_do_not_save_preferences(self):
+    def test_audio_only_and_unknown_display_do_not_capture_adaptive_quality(self):
         v = self.ready(self.make(), hdr_mode="off")
         v._toggle_hdr()
         original = v._settings_initial()["video"]
         v._settings_command(dict(op="apply", mode="remote", audio=False, preset=False,
                                  video=dict(type="set_video", **original)), original)
+        self.assertTrue(v._profile_write.result(timeout=3))
+        self.assertEqual(quality.load(v._profile_path), quality.Choice(local={"audio": False}))
+        self.assertFalse(self.make().audio_enabled)
+        self.assertTrue(self.make("87654321").audio_enabled)
+        self.edit(v, bitrate_mbps=28)
+        self.assertFalse(self.make().audio_enabled)
+        v._set_audio(True)
+        self.assertTrue(v._profile_write.result(timeout=3))
+        self.assertTrue(self.make().audio_enabled)
+        self.assertEqual(self.make()._choice.values["bitrate_mbps"], 28)
+
+    def test_local_controls_roundtrip_whitelist_and_display_bound_hdr(self):
+        display = dict(PRIMARY, index=0, device="display-private-name", name="panel")
+        runtime = dict(monitor=display, hdr_detected=True, backend="ddagrab")
+        v = self.ready(self.make(), monitors=[display], hdr_mode="off")
+        v._update_hdr_runtime(runtime)
+        v._toggle_hdr()
+        v._remember_local(window=[1200, 800], fullscreen=True, locked=True)
+        self.assertTrue(v._profile_write.result(timeout=3))
+        self.assertNotIn(display["device"], v._profile_path.read_text())
+        self.assertTrue(self.make().fullscreen)
+        self.assertTrue(self.make()._restore_lock)
+        self.assertFalse(self.make().pointer_locked)
+        self.assertEqual(self.make()._choice.local["window"], [1200, 800])
+        for capable, detected, panel, expected in (
+                (False, True, display, False), (True, False, display, False),
+                (True, True, dict(display, device="different"), False), (True, True, display, True)):
+            other = self.make()
+            other.video_config["hdr_mode"] = "off"
+            other._hdr_restore_supported = capable
+            other._update_hdr_runtime(dict(runtime, monitor=panel, hdr_detected=detected))
+            self.ready(other, monitors=[panel])
+            sent = other.send_ctrl_reliable.call_args.args[0]
+            self.assertEqual(sent.get("hdr_mode"), "sdr" if expected else None)
+        other.video_config["hdr_mode"] = "sdr"
+        other._toggle_hdr()
+        self.assertTrue(other._profile_write.result(timeout=3))
+        self.assertEqual(self.make()._choice.local["hdr"][quality.display_key(display)], "off")
+
+    def test_explicit_relay_requires_success_enabled_node_and_delivered_video(self):
+        options = ("one:1234", "two:1234")
+        v = self.ready(self.make(route="中继"))
+        v._session_pipe = Mock()
+        v._relay_options = options
+        v._relay_available = True
+        v._choose_relay(2)
+        v._path_tick(11)
         self.assertIsNone(v._profile_write)
-        self.assertFalse(v._profile_path.exists())
+        v._finish_path(True, 12, "OK")
+        self.assertTrue(v._profile_write.result(timeout=3))
+        self.assertNotIn("two:1234", v._profile_path.read_text())
+        for route, enabled, expect in (("中继", 0, False), ("中继", 2, False),
+                                       ("P2P直连", 3, False), ("中继", 1, True)):
+            again = self.ready(self.make(route=route))
+            again._session_pipe = Mock()
+            again._relay_available = True
+            again._relay_enabled = enabled
+            again._relay_options = options[::-1]
+            again._read_route = lambda: "relay" if route == "中继" else "direct"
+            again._poll_route(13)
+            again._path_tick(13)
+            self.assertFalse(again._relay_pending)
+            again._ever_decoded = True
+            again._path_tick(14)
+            self.assertEqual(again._relay_pending, expect)
+            if expect:
+                self.assertEqual(again._path_index, 1)
+                again._finish_path(False, 15, "error")
+                again._path_tick(16)
+                self.assertFalse(again._relay_pending)
+                self.assertEqual(again._relay_selected, 0)
+
+    def test_invalid_local_fields_cannot_become_controls(self):
+        for bad in (dict(audio=1), dict(locked="yes"), dict(window=[0, 800]),
+                    dict(window=[1920, 1080, 0]), dict(hdr={"abc": "software"}),
+                    dict(relay="http://example.test"), dict(token="unknown")):
+            with self.assertRaises(ValueError):
+                quality.Choice.parse(dict(mode="remote", values={}, local=bad))
+
+    def test_authenticated_sdl_shortcuts_and_resize_survive_close_and_release_for_f8(self):
+        sdl = viewer.sdl2
+        v = self.ready(self.make())
+
+        def push(event):
+            self.assertEqual(sdl.SDL_PushEvent(ctypes.byref(event)), 1)
+
+        def enqueue():
+            event = sdl.SDL_Event()
+            event.type = sdl.SDL_WINDOWEVENT
+            event.window.event = sdl.SDL_WINDOWEVENT_RESIZED
+            event.window.data1, event.window.data2 = 860, 500
+            push(event)
+            for key in (sdl.SDL_SCANCODE_M, sdl.SDL_SCANCODE_L, sdl.SDL_SCANCODE_F8, sdl.SDL_SCANCODE_F11):
+                event = sdl.SDL_Event()
+                event.type = sdl.SDL_KEYDOWN
+                event.key.keysym.scancode = key
+                event.key.keysym.mod = sdl.KMOD_CTRL | sdl.KMOD_SHIFT
+                push(event)
+                event.type = sdl.SDL_KEYUP
+                push(event)
+            event.type = sdl.SDL_QUIT
+            push(event)
+
+        v._rx_loop = lambda: None
+        v._init_audio = enqueue
+        v._open_settings_popup = Mock(side_effect=lambda: self.assertFalse(v.pointer_locked))
+        with (patch.dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software"),
+              patch.object(viewer, "enable_dpi_awareness"), patch.object(sdl, "SDL_SetWindowFullscreen", return_value=0),
+              patch.object(sdl, "SDL_SetRelativeMouseMode", return_value=0)):
+            self.assertEqual(v.run(), 0)
+        v._open_settings_popup.assert_called_once()
+        self.assertTrue(v._profile_write.result(timeout=3))
+        again = self.make()
+        self.assertEqual(again._choice.local["window"], [860, 500])
+        self.assertFalse(again.audio_enabled)
+        self.assertTrue(again.fullscreen)
+        self.assertTrue(again._restore_lock)
+        self.assertFalse(again.pointer_locked)
 
     def test_missing_metadata_is_requested_once_and_early_f8_edit_wins(self):
         v = self.make()

@@ -16,7 +16,7 @@ import tkinter as tk
 import zlib
 from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from statistics import median, quantiles
 
 import access_keys
@@ -320,7 +320,7 @@ class NativeRemoteViewer(ViewerPath):
         self._profile_write = None
         self._controller_size = (0, 0)
         self.video_config: dict = {"codec": "h264", "width": 0, "height": 0, "fps": 60, "bitrate_mbps": 15, "chroma": "420", "preset": "ull", "monitor_index": 0, "draw_mouse": False}
-        self.audio_enabled = True
+        self.audio_enabled = self._choice.local.get("audio", True)
         self._hwaccel_dev = _detect_preferred_hwaccel()
         self._wake_event_type: int = 0
 
@@ -374,6 +374,10 @@ class NativeRemoteViewer(ViewerPath):
         self._hdr_seen: set[int] = set()
         self._hdr_prompt: int | None = None
         self._hdr_pending_until = 0.0
+        self._hdr_display = ""
+        self._hdr_restore_supported = False
+        self._hdr_restore_target = None
+        self._hdr_eligible = False
         self._settings_notice = ""
 
         # Audio state (SDL2 native low-latency playback)
@@ -402,8 +406,9 @@ class NativeRemoteViewer(ViewerPath):
         self._last_stat_ts = time.perf_counter()
 
         # Viewer UI state
-        self.fullscreen = False
+        self.fullscreen = self._choice.local.get("fullscreen", False)
         self.pointer_locked = False
+        self._restore_lock = self._choice.local.get("locked", False)
         self.mouse_sens = 1.0
         self._files_port = 0
         self._files_lan = False
@@ -601,6 +606,7 @@ class NativeRemoteViewer(ViewerPath):
         except (OSError, ValueError, BufferError):
             self._read_route = None
             route, relay = "", ""
+        self._confirmed_relay = route == "relay"
         # A failed bandwidth probe belongs to that relay only. Keep the live
         # stream, in-flight trial and cooldown through a handoff. An unknown
         # label or a brief loss of route telemetry is not a new path.
@@ -679,7 +685,51 @@ class NativeRemoteViewer(ViewerPath):
             self._profile_write = quality.save(self._profile_path, choice)
             self._choice = choice
         except (ValueError, TypeError, RuntimeError):
-            self._settings_notice = " [画质偏好未保存]"
+            self._settings_notice = " [设备偏好未保存]"
+
+    def _remember_local(self, **changes) -> None:
+        # UI controls and the receiver's verified route callbacks share a single
+        # ordered snapshot. Never copy automatic rate changes into this file.
+        if not self.authenticated or self._profile_path is None:
+            return
+        with self._ctrl_lock:
+            local = {**self._choice.local, **changes}
+            if local != self._choice.local:
+                self._remember(replace(self._choice, local=local))
+
+    def _set_audio(self, enabled: bool) -> None:
+        if self.audio_enabled == enabled:
+            return
+        self.audio_enabled = enabled
+        self._remember_local(audio=enabled)
+        self.send_ctrl_reliable({"type": "set_client_audio", "enabled": enabled})
+        if not enabled and self._audio_dev:
+            sdl2.SDL_ClearQueuedAudio(self._audio_dev)
+
+    def _set_locked(self, locked: bool, *, remember: bool = False) -> None:
+        self._pending_move = None
+        if sdl2.SDL_SetRelativeMouseMode(sdl2.SDL_TRUE if locked else sdl2.SDL_FALSE) == 0:
+            self.pointer_locked = locked
+            if remember:
+                self._remember_local(locked=locked)
+
+    def _window_size(self) -> tuple[int, int]:
+        if "window" not in self._choice.local:
+            return 1440, 860
+        w, h = self._choice.local["window"]
+        bounds = sdl2.SDL_Rect()
+        if sdl2.SDL_GetDisplayUsableBounds(0, ctypes.byref(bounds)) == 0 and bounds.w and bounds.h:
+            w, h = min(w, max(120, bounds.w - 16)), min(h, max(120, bounds.h - 48))
+        return w, h
+
+    def _saved_hdr(self, index: int) -> str | None:
+        if (not self._hdr_restore_supported or not self._hdr_eligible
+                or index != self.video_config.get("monitor_index")
+                or not 0 <= index < len(self.monitors)
+                or quality.display_key(self.monitors[index]) != self._hdr_display
+                or self._hdr_pending_until):
+            return None
+        return self._choice.local.get("hdr", {}).get(self._hdr_display)
 
     def _restore_profile(self) -> None:
         """Called under _ctrl_lock. Only one startup edit, even after a new IDR or generation."""
@@ -691,6 +741,13 @@ class NativeRemoteViewer(ViewerPath):
         vc = self.video_config
         office = self._choice.automatic and self._office_available()
         desired = self._choice.desired(vc, self.monitors, self._controller_size, office)
+        index = desired.get("monitor_index", vc["monitor_index"])
+        if index != vc["monitor_index"] and self._choice.local.get("hdr"):
+            # Wait for the new monitor's own metadata before considering HDR.
+            self._hdr_restore_target = index
+        elif (hdr := self._saved_hdr(index)) in ("sdr", "software"):
+            desired["hdr_mode"] = hdr
+            self._hdr_prompt = None
         self._fixed_quality = not self._choice.automatic
         self._cancel_auto_video()
         self._relay_overrides.clear()
@@ -1380,6 +1437,7 @@ class NativeRemoteViewer(ViewerPath):
                         self._hdr_pending_until = 0.0
                     runtime = meta.get("runtime") or {}
                     self._hot_bitrate = runtime.get("hot_bitrate") is True
+                    self._hdr_restore_supported = meta.get("hdr_restore") is True
                     self._update_hdr_runtime(runtime)
                     if self._await_profile:
                         self._startup_profile(now)
@@ -1642,6 +1700,9 @@ class NativeRemoteViewer(ViewerPath):
     def _update_hdr_runtime(self, runtime: dict) -> None:
         """Use actual capture metadata, never infer conversion from the requested mode."""
         monitor = (runtime.get("monitor") or {}).get("index", self.video_config.get("monitor_index", 0))
+        self._hdr_display = quality.display_key(runtime.get("monitor"))
+        self._hdr_eligible = (bool(self._hdr_display) and runtime.get("hdr_detected") is True
+                              and not runtime.get("hdr_fallback") and self.video_config.get("hdr_mode") == "off")
         mode = self.video_config.get("hdr_mode")
         path = {"hdr_gpu": "GPU", "hdr_software": "CPU"}.get(runtime.get("backend"))
         detected = runtime.get("hdr_detected")
@@ -1671,6 +1732,17 @@ class NativeRemoteViewer(ViewerPath):
             self._hdr_status = " [检测到 HDR · 未转换]" if detected is True else ""
             actual = "未转换"
         self._hdr_detail = f"{source} · {actual}"
+        if self._choice.local.get("hdr", {}).get(self._hdr_display) == "off":
+            self._hdr_seen.add(monitor)
+            self._hdr_prompt = None
+        if self._hdr_restore_target == monitor and self._profile_gen is not None and self.authenticated:
+            self._hdr_restore_target = None
+            hdr = self._saved_hdr(monitor)
+            if hdr in ("sdr", "software"):
+                self.send_ctrl_reliable(dict(type="set_video", persist=False,
+                                             restore_gen=self._profile_gen, hdr_mode=hdr))
+                self._hdr_seen.add(monitor)
+                self._hdr_prompt = None
 
         # A fresh init is sent on bitrate/resolution changes too. A prompt
         # already open stays open, while a dismissed prompt stays dismissed.
@@ -1684,8 +1756,8 @@ class NativeRemoteViewer(ViewerPath):
             self._hdr_seen.add(monitor)
 
     def _toggle_hdr(self, *, compatibility: bool = False) -> None:
-        # This is an independent, session-only change. Keep relay adaptation and
-        # unsaved edits in the dialog untouched until the normal Apply button.
+        # Keep the host change temporary and remember only the explicit choice
+        # for this device and display. Do not save unrelated live limits.
         mode = self.video_config.get("hdr_mode")
         if mode not in _HDR_MODES or time.monotonic() < self._hdr_pending_until:
             return
@@ -1696,6 +1768,16 @@ class NativeRemoteViewer(ViewerPath):
         else:
             target = "sdr" if mode == "off" else "off"
         self._hdr_pending_until = time.monotonic() + 4.0
+        self._hdr_restore_target = None
+        index = self.video_config.get("monitor_index", 0)
+        if (self._hdr_display and 0 <= index < len(self.monitors)
+                and self._hdr_display == quality.display_key(self.monitors[index])):
+            saved = dict(self._choice.local.get("hdr", {}))
+            saved.pop(self._hdr_display, None)
+            saved[self._hdr_display] = target
+            if len(saved) > 8:
+                saved.pop(next(iter(saved)))
+            self._remember_local(hdr=saved)
         self.send_ctrl_reliable({"type": "set_video", "hdr_mode": target, "persist": False})
 
     def _apply_video_choice(self, payload: dict, original: dict, *, preset: bool = False) -> None:
@@ -1749,7 +1831,7 @@ class NativeRemoteViewer(ViewerPath):
             values["chroma"] = "420"
         if mode == "controller":
             values["width"] = values["height"] = 0
-        self._remember(quality.Choice(mode, values))
+        self._remember(quality.Choice(mode, values, self._choice.local))
 
     def _settings_initial(self):
         # Explicit allowlist. Never pass a login, connection handle or the
@@ -1802,7 +1884,8 @@ class NativeRemoteViewer(ViewerPath):
                 if not self._office_available():
                     return
                 self._await_profile = self._office_pending = self._fixed_quality = False
-                self._remember(quality.Choice(values={"monitor_index": self.video_config["monitor_index"]}))
+                self._remember(quality.Choice(values={"monitor_index": self.video_config["monitor_index"]},
+                                              local=self._choice.local))
                 self._cancel_auto_video()
                 self._pending_ctrl.pop(self._manual_rate_rid, None)
                 self._requested_rate_until = 0
@@ -1823,11 +1906,7 @@ class NativeRemoteViewer(ViewerPath):
                     self._save_edits(video, original, mode, message["preset"])
                 self.resolution_mode = mode
                 self._apply_video_choice(video, original, preset=message["preset"])
-            if self.audio_enabled != message["audio"]:
-                self.audio_enabled = message["audio"]
-                self.send_ctrl_reliable({"type": "set_client_audio", "enabled": self.audio_enabled})
-                if not self.audio_enabled and self._audio_dev:
-                    sdl2.SDL_ClearQueuedAudio(self._audio_dev)
+            self._set_audio(message["audio"])
         elif op == "desktop":
             self.send_ctrl_reliable({"type": "combo", "codes": ["MetaLeft", "KeyD"]})
         elif op == "tasks":
@@ -1975,16 +2054,22 @@ class NativeRemoteViewer(ViewerPath):
                 self._poll_route(time.monotonic())
             init_title = f"PureView Remote | 正在连接 {self.link_label or self.host} ...  [F8设置] [F11全屏] [Ctrl+Shift+L锁鼠标]"
             flags = sdl2.SDL_WINDOW_SHOWN | sdl2.SDL_WINDOW_RESIZABLE | sdl2.SDL_WINDOW_ALLOW_HIGHDPI
+            maximized = self._choice.local.get("maximized", False)
+            if maximized:
+                flags |= sdl2.SDL_WINDOW_MAXIMIZED
+            initial_size = self._window_size()
+            window_size = None
             window = sdl2.SDL_CreateWindow(
                 init_title.encode("utf-8"),
                 sdl2.SDL_WINDOWPOS_CENTERED,
                 sdl2.SDL_WINDOWPOS_CENTERED,
-                1440,
-                860,
+                *initial_size,
                 flags,
             )
             if not window:
                 raise RuntimeError("SDL_CreateWindow failed")
+            if self.fullscreen and sdl2.SDL_SetWindowFullscreen(window, sdl2.SDL_WINDOW_FULLSCREEN_DESKTOP):
+                self.fullscreen = False
 
             # Apply Windows 11 dark titlebar to native SDL2 window
             wm_info = sdl2.SDL_SysWMinfo()
@@ -2011,7 +2096,7 @@ class NativeRemoteViewer(ViewerPath):
 
             ev = sdl2.SDL_Event()
             local_keys: set[int] = set()
-            dst_rect = sdl2.SDL_Rect(0, 0, 1440, 860)
+            dst_rect = sdl2.SDL_Rect(0, 0, *initial_size)
             last_title_ts = 0.0
             last_title_state = None
             next_launcher_check = 0.0
@@ -2025,6 +2110,12 @@ class NativeRemoteViewer(ViewerPath):
             while running and not self._resume_rejected:
                 if self._settings_open:
                     self._pump_settings()
+                # Never take the mouse on a login screen or while F8 owns focus.
+                if (self._restore_lock and self.authenticated and has_video and not self._settings_open
+                        and sdl2.SDL_GetWindowFlags(window) & sdl2.SDL_WINDOW_INPUT_FOCUS):
+                    self._restore_lock = False
+                    self._set_locked(True)
+                    cursor_shown_state = None
                 # Sync clipboard received from remote host if any
                 if self._pending_clipboard_text is not None:
                     sdl2.SDL_SetClipboardText(self._pending_clipboard_text.encode("utf-8"))
@@ -2140,6 +2231,15 @@ class NativeRemoteViewer(ViewerPath):
                             self._settings_notice = f" [请拖入本机文件，每次最多 {MAX_DROP_FILES} 个]"
                     elif etype == sdl2.SDL_WINDOWEVENT:
                         needs_redraw = True
+                        if not self.fullscreen and self.authenticated:
+                            if ev.window.event == sdl2.SDL_WINDOWEVENT_MAXIMIZED:
+                                maximized = True
+                            elif ev.window.event == sdl2.SDL_WINDOWEVENT_RESTORED:
+                                maximized = bool(sdl2.SDL_GetWindowFlags(window) & sdl2.SDL_WINDOW_MAXIMIZED)
+                            elif (ev.window.event == sdl2.SDL_WINDOWEVENT_RESIZED
+                                  and not sdl2.SDL_GetWindowFlags(window) & sdl2.SDL_WINDOW_MAXIMIZED
+                                  and min(ev.window.data1, ev.window.data2) >= 120):
+                                window_size = [ev.window.data1, ev.window.data2]
                         if ev.window.event in (sdl2.SDL_WINDOWEVENT_SIZE_CHANGED, sdl2.SDL_WINDOWEVENT_MOVED):
                             files_button.update_dpi(hwnd)
                         if ev.window.event in (sdl2.SDL_WINDOWEVENT_MINIMIZED, sdl2.SDL_WINDOWEVENT_HIDDEN,
@@ -2179,26 +2279,31 @@ class NativeRemoteViewer(ViewerPath):
                             local_keys.add(sc)
                             self._pending_move = None
                             self._controller_size = _display_size(window)
+                            if self.pointer_locked:
+                                self._set_locked(False)
+                                self._restore_lock = True
+                                cursor_shown_state = None
                             self._open_settings_popup()
                             continue
                         if sc == sdl2.SDL_SCANCODE_F11 or (bool(mod & sdl2.KMOD_ALT) and sc == sdl2.SDL_SCANCODE_RETURN):
                             local_keys.add(sc)
-                            self.fullscreen = not self.fullscreen
-                            sdl2.SDL_SetWindowFullscreen(window, sdl2.SDL_WINDOW_FULLSCREEN_DESKTOP if self.fullscreen else 0)
+                            target = 0 if self.fullscreen else sdl2.SDL_WINDOW_FULLSCREEN_DESKTOP
+                            if sdl2.SDL_SetWindowFullscreen(window, target) == 0:
+                                self.fullscreen = not self.fullscreen
+                                self._remember_local(fullscreen=self.fullscreen)
                             continue
                         if ctrl_shift and sc == sdl2.SDL_SCANCODE_L:
                             local_keys.add(sc)
                             self._pending_move = None
-                            self.pointer_locked = not self.pointer_locked
+                            self._restore_lock = False
+                            self._set_locked(not self.pointer_locked, remember=True)
                             files_button.hover = over_hdr = False
                             needs_redraw = True
-                            sdl2.SDL_SetRelativeMouseMode(sdl2.SDL_TRUE if self.pointer_locked else sdl2.SDL_FALSE)
                             cursor_shown_state = None
                             continue
                         if ctrl_shift and sc == sdl2.SDL_SCANCODE_M:
                             local_keys.add(sc)
-                            self.audio_enabled = not self.audio_enabled
-                            self.send_ctrl_reliable({"type": "set_client_audio", "enabled": self.audio_enabled})
+                            self._set_audio(not self.audio_enabled)
                             continue
                         if self.authenticated and (ev.key.repeat == 0 or sc not in (224, 225, 226, 227, 228, 229, 230, 231)):
                             self._flush_mouse_move(force=True)
@@ -2426,6 +2531,13 @@ class NativeRemoteViewer(ViewerPath):
             return 0
         finally:
             self._stop_evt.set()
+            if window and self.authenticated:
+                # Save at close, not hundreds of writes while dragging a border.
+                changes = {"window": window_size} if window_size else {}
+                if maximized != self._choice.local.get("maximized", False):
+                    changes["maximized"] = maximized
+                if changes:
+                    self._remember_local(**changes)
             if self._files_panel:
                 self._files_panel.cancel()
             self._files_options = None
@@ -2564,6 +2676,7 @@ def _run_viewer(argv, prepared=None, resume=None):
     parser.add_argument("--resolution-mode", choices=RESOLUTION_MODES, default="remote")
     parser.add_argument("--resolution-override", action="store_true")
     parser.add_argument("--relay-option", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--relay-enabled", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--no-alternate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--route-channel", default="", help=argparse.SUPPRESS)
     parser.add_argument("--session-pipe", type=int, help=argparse.SUPPRESS)
@@ -2613,6 +2726,8 @@ def _run_viewer(argv, prepared=None, resume=None):
         viewer._read_route = open_reader(args.route_channel)
         if args.host == "127.0.0.1" and has_session:
             viewer._relay_options = tuple(args.relay_option[:32])
+            if 0 < args.relay_enabled < (1 << 32):
+                viewer._relay_enabled = args.relay_enabled
             viewer._no_alternate = args.no_alternate
     if prepared is not None:
         viewer._session_pipe = prepared
