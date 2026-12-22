@@ -120,6 +120,7 @@ public final class VideoDatagramsTest {
             assertNull(receiver.poll(id));
         }
         assertEquals(3, receiver.receivedFrames());
+        assertEquals(3, receiver.repairedFrames());
         assertEquals(0, receiver.lostFrames());
     }
 
@@ -133,6 +134,7 @@ public final class VideoDatagramsTest {
             accept(packet, 1);
         }
         assertArrayEquals(plain, receiver.poll(2));
+        assertEquals(1, receiver.repairedFrames());
         assertEquals(0, receiver.lostFrames());
     }
 

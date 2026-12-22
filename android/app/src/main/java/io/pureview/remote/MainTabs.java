@@ -1,6 +1,8 @@
 package io.pureview.remote;
 
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -49,8 +51,8 @@ final class MainTabs extends LinearLayout {
         for (Tab tab : Tab.values()) {
             TextView button = ui.button(tab.label, theme.paper, theme.muted, () -> navigate.accept(tab));
             button.setTextSize(12);
-            button.setCompoundDrawablePadding(ui.dp(4));
-            button.setPadding(ui.dp(2), ui.dp(7), ui.dp(2), ui.dp(6));
+            button.setCompoundDrawablePadding(ui.dp(3));
+            button.setPadding(ui.dp(2), ui.dp(3), ui.dp(2), ui.dp(4));
             buttons.put(tab, button);
             ui.share(bar, button);
         }
@@ -66,9 +68,12 @@ final class MainTabs extends LinearLayout {
             int color = item == tab ? ui.theme().accent : ui.theme().muted;
             button.setSelected(item == tab);
             button.setTextColor(color);
-            Drawable icon = ui.getDrawable(item.icon).mutate();
-            icon.setTint(color);
-            button.setCompoundDrawablesWithIntrinsicBounds(null, icon, null, null);
+            button.setTypeface(item == tab ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            Drawable pill = ui.shape(item == tab ? ui.theme().tint : 0, 16);
+            LayerDrawable icon = new LayerDrawable(new Drawable[]{pill, ui.icon(item.icon, color)});
+            icon.setLayerGravity(1, Gravity.CENTER);
+            icon.setBounds(0, 0, ui.dp(58), ui.dp(32));
+            button.setCompoundDrawables(null, icon, null, null);
         }
     }
 

@@ -110,16 +110,18 @@ final class AppProfile {
         renderedBusy = busy;
         HomeTheme theme = ui.theme();
         LinearLayout card = ui.stack(false);
-        GradientDrawable background = ui.shape(theme.paper, 20);
-        background.setStroke(ui.dp(1), theme.edge);
-        card.setBackground(background);
-        int pad = ui.dp(16);
-        card.setPadding(pad, pad, pad, pad);
+        LinearLayout cover = ui.stack(true);
+        cover.setBackground(ui.shape(theme.primary, 22));
+        cover.setClipToOutline(true);
+        ui.add(cover, card, 0);
+        card.setBackground(DeviceArt.panorama(ui));
+        card.setMinimumHeight(ui.dp(136));
+        card.setPadding(ui.dp(18), ui.dp(18), ui.dp(18), ui.dp(18));
 
         FrameLayout portrait = new FrameLayout(ui);
         ImageView photo = new ImageView(ui);
         photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        photo.setBackground(ui.shape(theme.tint, 36));
+        photo.setBackground(ui.shape(0xffffffff, 36));
         photo.setClipToOutline(true);
         if (details.photo == null) photo.setImageResource(R.drawable.profile_avatar);
         else photo.setImageBitmap(details.photo);
@@ -128,7 +130,7 @@ final class AppProfile {
         badge.setImageResource(R.drawable.profile_camera);
         badge.setScaleType(ImageView.ScaleType.CENTER);
         GradientDrawable circle = ui.shape(theme.primary, 15);
-        circle.setStroke(ui.dp(2), theme.paper);
+        circle.setStroke(ui.dp(2), 0xffffffff);
         badge.setBackground(circle);
         portrait.addView(badge, new FrameLayout.LayoutParams(ui.dp(30), ui.dp(30), Gravity.BOTTOM | Gravity.END));
         portrait.setContentDescription("更换头像");
@@ -139,11 +141,11 @@ final class AppProfile {
 
         LinearLayout identity = ui.stack(true);
         identity.setPadding(ui.dp(14), 0, 0, 0);
-        TextView title = ui.label(details.name, 21, theme.ink, true);
+        TextView title = ui.label(details.name, 21, 0xffffffff, true);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         Drawable pencil = ui.getDrawable(R.drawable.profile_pencil).mutate();
-        pencil.setTint(theme.accent);
+        pencil.setTint(0xffffffff);
         title.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, pencil, null);
         title.setCompoundDrawablePadding(ui.dp(8));
         title.setContentDescription("修改昵称");
@@ -155,14 +157,15 @@ final class AppProfile {
         identity.addView(title, WRAP, WRAP);
         String status = !cloud ? "仅本机可见" :
                 busy && writing ? "正在保存到 OneDrive…" :
-                !warning.isEmpty() ? warning :
                 record == null ? "正在读取 OneDrive 资料…" :
                 record.itemId.isEmpty() ? "尚未设置云端资料" : "已同步至 OneDrive";
-        identity.addView(ui.label(status, 13, warning.isEmpty() ? theme.muted : theme.warning, false));
+        if (warning.isEmpty()) identity.addView(ui.label(status, 13, MainActivity.WHITE, false));
         card.addView(identity, new LinearLayout.LayoutParams(0, WRAP, 1));
-        if (!cloud) return card;
+        card.addView(new View(ui), new LinearLayout.LayoutParams(0, 1, .40f));
+        if (!cloud) return cover;
         LinearLayout group = ui.stack(true);
-        ui.add(group, card, 0);
+        ui.add(group, cover, 0);
+        if (!warning.isEmpty()) ui.add(group, ui.label(warning, 14, theme.warning, false), 10);
         LinearLayout actions = ui.stack(false);
         if (local.photo != null || !DEFAULT.name.equals(local.name)) {
             TextView use = ui.button("使用本机资料", theme.tint, theme.accent, this::importLocal);

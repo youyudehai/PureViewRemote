@@ -6,6 +6,18 @@ import static io.pureview.remote.MobileQuality.Mode;
 import static io.pureview.remote.SessionPreferences.Theme;
 
 public class SessionPreferencesTest {
+    @Test public void lookupIsPerComputerAndRejectsTokensOrEndpoints() {
+        String key = SessionPreferences.qualityKey("12345678");
+        assertNotNull(key);
+        assertEquals(key, SessionPreferences.qualityKey("12345678"));
+        assertNotEquals(key, SessionPreferences.qualityKey("12345679"));
+        assertFalse(key.contains("12345678"));
+        assertNull(SessionPreferences.qualityKey("12345678-ABCDE"));
+        assertNull(SessionPreferences.qualityKey("192.168.0.1"));
+        assertNull(SessionPreferences.qualityKey(null));
+        assertNull(SessionPreferences.qualityKey(""));
+    }
+
     @Test public void originalDefaultsDoNotRequestAnEncoderChange() {
         SessionPreferences defaults = SessionPreferences.DEFAULTS;
         assertEquals(Mode.ORIGINAL, defaults.quality);

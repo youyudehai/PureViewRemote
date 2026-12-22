@@ -2,9 +2,19 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.6.2](https://github.com/youyudehai/PureViewRemote/releases/download/v2.6.2/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.5.3](https://github.com/youyudehai/PureViewRemote/releases/download/v2.5.3/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.7/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.7/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.7 · 设备、连接和画质设置
+
+- **Windows** 左侧查看账号、同步状态和设备，右侧连接电脑或管理本机。设备插画按设备码在本地生成，不采集远端桌面。节点设置将地址、直连选项和测速分组。
+- **远控窗口** 按 F8 查看线路、画质与 HDR。常用设置分栏排列，小屏自动改为单栏，底部保留应用按钮。[查看面板](pureview-remote/screenshots/f8.png)
+- **安卓** 首页突出设备名与在线状态，底部切换设备、手动连接和账号信息。进入桌面后用侧边按钮展开控制面板。点 **画质 → 4K 办公高清** 可试用 HEVC 60 帧，4K 目标最高 30 Mbps。手机单独记住各台电脑的画质选择。[适用条件与流量说明](android/README.md#选择画质)
+- **升级** 请先从 Windows 系统托盘退出旧版，再替换 EXE。安卓直接覆盖安装签名 APK。手机和电脑都升级才能完整使用新版画质设置。
+
+<details>
+<summary>查看 v2.5.3 至 v2.6.2 更新记录</summary>
 
 ## v2.6.2 · 4K 滚动文字和 Windows 首页
 
@@ -51,6 +61,8 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ![编辑左键布局，示例桌面](android/screenshots/layout-editor.png)
 
+</details>
+
 ## 全屏远控和设备侧栏
 
 - **安卓**。远控画面铺到屏幕边缘。拖动侧边悬浮按钮可换位置，点一下展开画面、输入和断开操作。新版电脑通过已验证的连接回传鼠标位置。手机默认允许截图和系统录屏，请注意保护画面内容。
@@ -68,7 +80,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑也更新到 v2.6.2，安卓手机可用 v2.5.3，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。软件在线核实账号，免输远控密码和授权码。网络仍按实际情况选择直连或中继。
+2. 另一台电脑和安卓手机也更新到 v2.7，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。软件在线核实账号，免输远控密码和授权码。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 新版通过微软返回的账号身份核对每次请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -107,7 +119,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议使用安卓 v2.5.3 和 Windows v2.6 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.7 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。

@@ -3,6 +3,11 @@ package io.pureview.remote;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
+
 import static io.pureview.remote.MobileQuality.Mode;
 
 /** Local display and session defaults only. No identity, credentials or screenshot permission. */
@@ -36,6 +41,48 @@ final class SessionPreferences {
 
     private static SharedPreferences storage(Context context) {
         return context.getSharedPreferences("remote_session_defaults", Context.MODE_PRIVATE);
+    }
+
+    private static final String DEVICE_QUALITY = "device_quality.";
+
+    // A display preference can never be used as a pairing. Keep only a local
+    // lookup key for the canonical ID, independent of the route or login.
+    static String qualityKey(String deviceId) {
+        if (deviceId == null || !deviceId.matches("[A-Z0-9]{4,32}")) return null;
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(deviceId.getBytes(StandardCharsets.US_ASCII));
+            return DEVICE_QUALITY + Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    Mode qualityFor(Context ui, String deviceId) {
+        String key = qualityKey(deviceId);
+        if (key == null) return quality;
+        try {
+            Mode saved = Mode.valueOf(storage(ui).getString(key, quality.name()));
+            return saved == Mode.RESYNC ? quality : saved;
+        } catch (IllegalArgumentException | ClassCastException malformed) {
+            return quality;
+        }
+    }
+
+    static void rememberQuality(Context ui, String deviceId, Mode choice) {
+        if (choice == null || choice == Mode.RESYNC) return;
+        String key = qualityKey(deviceId);
+        if (key != null) storage(ui).edit().putString(key, choice.name()).apply();
+    }
+
+    // Changing the default only affects computers without a saved choice.
+    // Clear device overrides only on an explicit settings reset.
+    static void resetQuality(Context ui) {
+        SharedPreferences prefs = storage(ui);
+        SharedPreferences.Editor changes = prefs.edit().putString("quality", DEFAULTS.quality.name());
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith(DEVICE_QUALITY)) changes.remove(key);
+        }
+        changes.apply();
     }
 
     // Remember only an explicit display choice, never gesture zoom or pan offsets.

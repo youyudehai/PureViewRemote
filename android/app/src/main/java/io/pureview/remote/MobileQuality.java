@@ -8,6 +8,7 @@ final class MobileQuality {
     enum Mode {
         ORIGINAL("原画 · 恢复连接时的编码"),
         SMART("智能 · 优先原分辨率，动态调码"),
+        OFFICE("4K 办公高清 · HEVC / 60 FPS"),
         ECONOMY("省流 · 720p / 30 FPS"),
         BALANCED("均衡 · 1080p / 60 FPS"),
         QHD("2K · 1440p / 60 FPS"),
@@ -17,6 +18,7 @@ final class MobileQuality {
 
         final String title;
         Mode(String title) { this.title = title; }
+        boolean adaptive() { return this == SMART || this == OFFICE; }
     }
 
     interface Hardware {
@@ -25,13 +27,17 @@ final class MobileQuality {
 
     final String codec;
     final int width, height, fps, rate;
+    private final boolean office, nativeSize;
 
-    private MobileQuality(String codec, int width, int height, int fps, int rate) {
+    private MobileQuality(String codec, int width, int height, int fps, int rate,
+                          boolean office, boolean nativeSize) {
         this.codec = codec;
         this.width = width;
         this.height = height;
         this.fps = fps;
         this.rate = rate;
+        this.office = office;
+        this.nativeSize = nativeSize;
     }
 
     // Pick the largest decodable, aspect-preserving output. A smaller source
@@ -40,7 +46,7 @@ final class MobileQuality {
                                 int originalRate, Hardware hardware) {
         if (sourceW < 2 || sourceH < 2 || sourceW > 32768 || sourceH > 32768) return null;
         int limit = switch (mode) {
-            case SMART, UHD -> 2160;
+            case SMART, UHD, OFFICE -> 2160;
             case QHD -> 1440;
             case BALANCED -> 1080;
             case ECONOMY, COMPATIBLE -> 720;
@@ -54,17 +60,20 @@ final class MobileQuality {
                     (double) tier / Math.min(sourceW, sourceH)));
             int width = Math.max(2, (int) (sourceW * scale) & ~1);
             int height = Math.max(2, (int) (sourceH * scale) & ~1);
-            if (mode == Mode.COMPATIBLE) return new MobileQuality("h264", width, height, 30, 6);
+            if (mode == Mode.COMPATIBLE) return new MobileQuality("h264", width, height, 30, 6, false, false);
+            boolean office = mode == Mode.OFFICE;
             int fps = mode == Mode.ECONOMY ? 30 : 60;
             for (; fps >= 30; fps -= 30) {
-                for (String codec : new String[]{first, second}) {
+                for (String codec : office ? new String[]{"hevc"} : new String[]{first, second}) {
                     if (!hardware.supports(codec, width, height, fps)) continue;
                     int pixels = width * height;
                     int rate = pixels > 2560 * 1440 ? 36 : pixels > 1920 * 1080 ? 22
                             : pixels > 1280 * 720 ? 12 : 7;
                     if (mode == Mode.ECONOMY) rate = 4;
                     if (mode == Mode.SMART) rate = Math.min(rate, Math.max(2, originalRate));
-                    return new MobileQuality(codec, width, height, fps, rate);
+                    if (office) rate = Math.min(rate, 30);
+                    return new MobileQuality(codec, width, height, fps, rate, office,
+                            office && width == sourceW && height == sourceH);
                 }
                 if (mode != Mode.SMART) break;
             }
@@ -81,16 +90,21 @@ final class MobileQuality {
         return settings().put("mobile_auto", true).put("bitrate_mbps", rate);
     }
 
-    JSONObject patch(boolean drawMouse) throws JSONException {
-        return settings().put("codec", codec).put("chroma", "420")
-                .put("width", width).put("height", height).put("fps", fps)
+    JSONObject patch(boolean drawMouse, JSONObject initial) throws JSONException {
+        // The host recognises original-size HQ HEVC by a zero dimension pair.
+        // An oversized or odd desktop must still use the tested output size.
+        JSONObject patch = settings().put("codec", codec).put("chroma", "420")
+                .put("width", nativeSize ? 0 : width).put("height", nativeSize ? 0 : height).put("fps", fps)
                 .put("bitrate_mbps", rate).put("draw_mouse", drawMouse)
                 .put("gop_seconds", 1).put("auto_bitrate", false);
+        if (office) patch.put("preset", "hq");
+        else if (initial != null && initial.has("preset")) patch.put("preset", initial.get("preset"));
+        return patch;
     }
 
     static JSONObject restore(JSONObject original, boolean trackpad) throws JSONException {
         JSONObject patch = settings();
-        for (String key : new String[]{"codec", "chroma", "width", "height", "fps",
+        for (String key : new String[]{"codec", "chroma", "preset", "width", "height", "fps",
                 "bitrate_mbps", "draw_mouse", "gop_seconds", "auto_bitrate"}) {
             if (original != null && original.has(key)) patch.put(key, original.get(key));
         }

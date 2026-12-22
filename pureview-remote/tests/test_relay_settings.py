@@ -49,6 +49,10 @@ class RelaySettingsTests(unittest.TestCase):
                 win.update()
                 controls = list(widgets(win))
                 by_name = {w.winfo_name(): w for w in controls}
+                self.canvas = next(w for w in controls if isinstance(w, tk.Canvas))
+                self.form = by_name["video_form"]
+                self.session = by_name["session"]
+                self.help_button = by_name["relay_help"]
                 self.box = by_name["relay_settings"]
                 self.button = by_name["relay_switch"]
                 self.menu = by_name["relay_menu"]
@@ -109,7 +113,7 @@ class RelaySettingsTests(unittest.TestCase):
 
         def exercise(tick):
             self.assertEqual(self.menu["text"], OPTIONS[1])
-            self.assertEqual(self.menu["bg"], "#f5f7fc")
+            self.assertEqual(self.menu["bg"], "#f5f8fd")
             self.popup.invoke(0)
             self.button.invoke()
             self.v._choose_relay.assert_called_once_with(0)
@@ -158,3 +162,39 @@ class RelaySettingsTests(unittest.TestCase):
         self.dialog(exercise)
         self.v._choose_relay.assert_not_called()
         self.v.send_ctrl_reliable.assert_called_once_with({"type": "set_video", "bitrate_mbps": 22})
+
+    def test_narrow_window_stacks_panels_and_keeps_apply_visible_while_scrolling(self):
+        def exercise(_tick):
+            self.assertGreaterEqual(self.session.winfo_y(), self.form.winfo_y() + self.form.winfo_height())
+            y = self.apply.winfo_rooty()
+            self.assertGreaterEqual(y, self.canvas.winfo_rooty() + self.canvas.winfo_height())
+            self.assertLess(self.canvas.yview()[1], 1)
+            self.canvas.yview_moveto(1)
+            self.canvas.update_idletasks()
+            self.assertEqual(self.canvas.yview()[1], 1)
+            self.assertEqual(self.apply.winfo_rooty(), y)
+            self.assertTrue(self.apply.winfo_ismapped())
+
+        with (patch.object(tk.Tk, "winfo_screenwidth", return_value=640),
+              patch.object(tk.Tk, "winfo_screenheight", return_value=480)):
+            self.dialog(exercise)
+        self.v.send_ctrl_reliable.assert_not_called()
+
+    def test_wide_window_relay_details_keep_video_draft_and_slider_position(self):
+        def exercise(tick):
+            self.assertGreaterEqual(self.session.winfo_x(), self.form.winfo_x() + self.form.winfo_width())
+            self.bitrate.set(24)
+            y = self.bitrate.winfo_rooty()
+            self.assertFalse(self.hint.winfo_ismapped())
+            self.help_button.invoke()
+            tick()
+            self.assertTrue(self.hint.winfo_ismapped())
+            self.assertEqual(self.bitrate.winfo_rooty(), y)
+            self.assertEqual(self.bitrate.get(), 24)
+            self.help_button.invoke()
+            self.assertFalse(self.hint.winfo_manager())
+
+        with patch.object(tk.Tk, "winfo_screenwidth", return_value=3840):
+            self.dialog(exercise)
+        self.v._choose_relay.assert_not_called()
+        self.v.send_ctrl_reliable.assert_not_called()

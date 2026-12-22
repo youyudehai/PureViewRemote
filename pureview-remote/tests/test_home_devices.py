@@ -85,6 +85,45 @@ class HomeDeviceTests(unittest.TestCase):
         self.assertEqual(len(children), 2)
         self.assertEqual([w._text for w in children if isinstance(w, self.module.Action)], ["关于与帮助"])
 
+    def test_redrawing_switches_does_not_enable_access_or_disclose_a_saved_secret(self):
+        g = self.gui
+        g.var_remember.set(True)
+        with patch.object(self.module.messagebox, "askyesno", return_value=False) as confirm:
+            for mode in ("light", "dark"):
+                g._theme = mode
+                g._paint_theme()
+                g.root.update()
+                self.assertTrue(g.var_remember.get())
+                self.assertFalse(g.var_unattended.get())
+                for switch in (g.chk_remember, g.chk_unattended):
+                    self.assertTrue(switch["image"])
+                    self.assertNotEqual(switch["image"], switch["selectimage"])
+            confirm.assert_not_called()
+            g.chk_unattended.invoke()
+            confirm.assert_called_once()
+        self.assertFalse(g.var_unattended.get())
+        g.host.change_access.assert_not_called()
+        g.config.recall_device.assert_not_called()
+
+    def test_device_art_and_selection_survive_layout_and_theme_changes(self):
+        g = self.gui
+        g.config.device_id = "11223344"
+        self.snapshot({g.config.device_id: "本机", "12345678": "书房", "87654321": "办公室"},
+                      mode="account_graph")
+        g.var_target_id.set("1234 5678")
+        for width, mode in ((1090, "light"), (880, "dark"), (1090, "light")):
+            g.root.geometry(f"{width}x710")
+            g._theme = mode
+            g._paint_theme()
+            g.root.update()
+            self.assertEqual([row.did for row in g._device_rows if row.selected], ["12345678"])
+            # Match Android DeviceArt.forDevice for the same two sample codes.
+            artwork = {row.did: next(w._symbol for w in row.winfo_children()
+                                     if getattr(w, "_symbol", "").startswith("device"))
+                       for row in g._device_rows}
+            self.assertEqual(artwork, {"12345678": "device2", "87654321": "device1"})
+        g.config.recall_device.assert_not_called()
+
     def test_synced_devices_show_without_opening_dialog_or_loading_credentials(self):
         g = self.gui
         self.snapshot({LOCAL: "本机设备"})

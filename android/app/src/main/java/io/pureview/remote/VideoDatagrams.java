@@ -27,7 +27,7 @@ final class VideoDatagrams {
     private final ArrayList<Assembly> frames = new ArrayList<>(MAX_FRAMES);
     private boolean closed, stalled, waiting = true;
     private int generation = -1, codec, buffered;
-    private long through, received, lost, lastOutput;
+    private long through, received, repaired, lost, lastOutput;
 
     VideoDatagrams(byte[] key) {
         if (key == null || key.length != 32) throw new IllegalArgumentException("Expected AES-256 key");
@@ -174,6 +174,7 @@ final class VideoDatagrams {
         if (next != null) {
             lost += next.id - through - 1;
             received++;
+            if (next.repaired) repaired++;
             lastOutput = nowMs;
             waiting = stalled = false;
             discardThrough(next.id);
@@ -206,6 +207,7 @@ final class VideoDatagrams {
 
     boolean needsKeyframe() { return !closed && generation >= 0 && (waiting || stalled); }
     long receivedFrames() { return received; }
+    long repairedFrames() { return repaired; }
     long lostFrames() { return lost; }
 
     private void clearWindow() {
@@ -227,6 +229,7 @@ final class VideoDatagrams {
         byte[][] parts, parity;
         byte[] plain;
         int count, bytes;
+        boolean repaired;
 
         Assembly(long id, long capture, int flags, int total, long now) {
             this.id = id;
@@ -272,6 +275,7 @@ final class VideoDatagrams {
                 for (int j = 0; j < data.length; j++) block[j] ^= data[j];
             }
             parts[missing] = length == CHUNK ? block : Arrays.copyOf(block, length);
+            repaired = true;
             count++;
         }
 

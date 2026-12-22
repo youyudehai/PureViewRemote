@@ -380,12 +380,14 @@ public final class RemoteSession implements AutoCloseable {
 
     public boolean isUdpVideo() { return generation >= 0; }
     public long rttMs() { return probes.read(millis()); }
+    long adaptiveRttMs() { return probes.take(millis()); }
 
     // A delayed pong can arrive several probes later on a congested relay.
     // Don't keep showing the last fast measurement during a long stall.
     static final class RoundTrips {
         private final ArrayDeque<Long> pending = new ArrayDeque<>();
         private long lastReply, rtt;
+        private boolean fresh;
 
         synchronized void sent(long now) {
             if (pending.size() == 12) pending.removeFirst();
@@ -396,11 +398,19 @@ public final class RemoteSession implements AutoCloseable {
             if (sent > now || !pending.contains(sent)) return false;
             while (!pending.isEmpty() && pending.peekFirst() <= sent) pending.removeFirst();
             lastReply = now;
+            fresh = true;
             rtt = Math.max(1, now - sent);
             return true;
         }
 
         synchronized long read(long now) { return now - lastReply < 3000 ? rtt : 0; }
+
+        // A UI tick may reuse the displayed RTT, but it is not another probe.
+        synchronized long take(long now) {
+            if (!fresh) return 0;
+            fresh = false;
+            return now - lastReply <= 1500 ? rtt : 0;
+        }
     }
     public long lostFrames() {
         MobileVideoLink link = mobile;
@@ -409,6 +419,10 @@ public final class RemoteSession implements AutoCloseable {
     public long receivedFrames() {
         MobileVideoLink link = mobile;
         return link == null ? 0 : link.receivedFrames();
+    }
+    long repairedFrames() {
+        MobileVideoLink link = mobile;
+        return link == null ? 0 : link.repairedFrames();
     }
 
     private void report(JSONObject msg) throws JSONException {
@@ -500,8 +514,11 @@ public final class RemoteSession implements AutoCloseable {
         if (phase == Phase.ACTIVE && !socket.send(ByteString.of(packet))) finish("网络繁忙，连接已结束。");
     }
 
-    public synchronized void sendJson(JSONObject message) {
-        if (phase == Phase.ACTIVE && !socket.send(message.toString())) finish("网络繁忙，连接已结束。");
+    public synchronized boolean sendJson(JSONObject message) {
+        if (phase != Phase.ACTIVE) return false;
+        if (socket.send(message.toString())) return true;
+        finish("网络繁忙，连接已结束。");
+        return false;
     }
 
     /** Share a cooldown between manual and automatic recovery. Never restart the host encoder. */

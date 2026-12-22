@@ -1,7 +1,6 @@
 package io.pureview.remote;
 
 import android.content.res.ColorStateList;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.TextUtils;
@@ -9,9 +8,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
-import android.widget.FrameLayout;
 import android.widget.ImageButton;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
@@ -26,7 +23,7 @@ import static io.pureview.remote.MainActivity.*;
 final class DeviceHome extends LinearLayout {
     private final MainActivity ui;
     private final AccountPanel directory;
-    private final int paper, ink, muted, accent, tint, edge, warning;
+    private final HomeTheme theme;
     final int background;
     final boolean light;
     final TextView status;
@@ -42,43 +39,18 @@ final class DeviceHome extends LinearLayout {
         super(ui);
         this.ui = ui;
         this.directory = directory;
-        HomeTheme theme = ui.theme();
+        theme = ui.theme();
         light = theme.light;
         background = theme.background;
-        paper = theme.paper;
-        ink = theme.ink;
-        muted = theme.muted;
-        accent = theme.accent;
-        tint = theme.tint;
-        edge = theme.edge;
-        warning = theme.warning;
         setOrientation(VERTICAL);
         setBackgroundColor(background);
 
-        LinearLayout header = ui.stack(false);
-        header.setPadding(dp(20), dp(14), dp(20), dp(6));
-        TextView heading = ui.label("我的设备", 25, ink, true);
-        if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
-        header.addView(heading);
-        count = ui.label("", 14, accent, true);
-        count.setGravity(Gravity.CENTER);
-        count.setBackground(ui.shape(tint, 10));
-        count.setPadding(dp(8), dp(2), dp(8), dp(2));
-        LayoutParams badge = new LayoutParams(WRAP, WRAP);
-        badge.leftMargin = dp(8);
-        header.addView(count, badge);
-        header.addView(new View(ui), new LayoutParams(0, 1, 1));
+        LinearLayout header = ui.brandBar();
+        header.setPadding(dp(18), dp(14), dp(18), dp(6));
         refresh = new ImageButton(ui);
-        refresh.setContentDescription("刷新");
-        refresh.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        refresh.setImageDrawable(icon(R.drawable.home_refresh, ink));
-        refresh.setPadding(dp(13), dp(13), dp(13), dp(13));
-        refresh.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), ui.shape(background, 18), null));
-        refresh.setFocusable(true);
-        refresh.setOnClickListener(v -> requestRefresh());
-        header.addView(refresh, dp(48), dp(48));
+        ui.headerAction(header, refresh, R.drawable.home_refresh, "刷新", this::requestRefresh);
         progress = new ProgressBar(ui, null, android.R.attr.progressBarStyleSmall);
-        progress.setIndeterminateTintList(ColorStateList.valueOf(accent));
+        progress.setIndeterminateTintList(ColorStateList.valueOf(theme.accent));
         progress.setPadding(dp(13), dp(13), dp(13), dp(13));
         progress.setContentDescription("同步中");
         progress.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -92,15 +64,21 @@ final class DeviceHome extends LinearLayout {
         list.setItemsCanFocus(true);
         list.setVerticalScrollBarEnabled(false);
         list.setOverScrollMode(OVER_SCROLL_NEVER);
-        list.setPadding(dp(16), 0, dp(16), dp(14));
+        list.setPadding(dp(18), 0, dp(18), dp(14));
         list.setClipToPadding(false);
         pull = new DeviceRefreshLayout(ui, list, this::requestRefresh);
         addView(pull, new LayoutParams(FILL, 0, 1));
-        status = ui.label("", 14, warning, false);
+        status = ui.label("", 14, theme.warning, false);
         status.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setPadding(dp(5), dp(6), dp(5), dp(4));
         status.setVisibility(GONE);
         LinearLayout notice = ui.stack(true);
+        LinearLayout heading = ui.stack(false);
+        heading.setPadding(0, dp(10), 0, dp(8));
+        ui.share(heading, ui.pageHeading("我的设备"));
+        count = ui.label("", 14, theme.muted, false);
+        heading.addView(count);
+        ui.add(notice, heading, 0);
         ui.add(notice, status, 0);
         list.addHeaderView(notice, null, false);
         footer = ui.stack(true);
@@ -112,10 +90,8 @@ final class DeviceHome extends LinearLayout {
 
     void revealStatus() { list.setSelection(0); }
 
-    private Drawable icon(int id, int color) {
-        Drawable drawable = ui.getDrawable(id).mutate();
-        drawable.setTint(color);
-        return drawable;
+    private DevicePresence.State presence(HomeDevice device) {
+        return device.synced == null ? DevicePresence.State.UNKNOWN : directory.presence(device.id);
     }
 
     private void requestRefresh() {
@@ -130,67 +106,132 @@ final class DeviceHome extends LinearLayout {
         boolean loading = directory.loading(), waiting = directory.waitingForLogin();
         boolean canRefresh = linked && !waiting && !loading;
         count.setVisibility(empty ? GONE : VISIBLE);
-        count.setText(Integer.toString(cards.rows.size()));
-        count.setContentDescription(cards.rows.size() + " 台设备");
+        int online = 0;
+        boolean known = true;
+        for (HomeDevice device : cards.rows) {
+            DevicePresence.State state = presence(device);
+            known &= state != DevicePresence.State.UNKNOWN;
+            if (state == DevicePresence.State.ONLINE) online++;
+        }
+        count.setText((known && !compact() ? online + " 台在线  ·  " : "") + "共 " + cards.rows.size() + " 台");
         refresh.setVisibility(canRefresh ? VISIBLE : GONE);
         progress.setVisibility(loading ? VISIBLE : GONE);
         pull.refreshable(canRefresh);
         footer.removeAllViews();
         if (empty) {
-            footer.setPadding(dp(12), dp(34), dp(12), dp(22));
-            LayoutParams image = new LayoutParams(dp(154), dp(110));
-            image.gravity = Gravity.CENTER_HORIZONTAL;
-            footer.addView(DeviceArt.create(ui, "PureView"), image);
+            footer.setPadding(0, dp(8), 0, dp(22));
+            LinearLayout welcome = ui.stack(true);
+            welcome.setBackground(ui.shape(theme.primary, 22));
+            welcome.setClipToOutline(true);
+            LinearLayout scene = ui.stack(true);
+            scene.setBackground(DeviceArt.panorama(ui));
+            scene.setMinimumHeight(dp(166));
+            scene.setGravity(Gravity.CENTER_VERTICAL);
+            scene.setPadding(dp(20), dp(22), dp(20), dp(22));
             String title = waiting ? "等待微软登录" : loading ? "正在同步设备"
                     : linked ? "暂未找到设备" : "连接你的电脑";
-            TextView prompt = ui.label(title, 21, ink, true);
-            prompt.setGravity(Gravity.CENTER);
-            ui.add(footer, prompt, 22);
+            TextView prompt = ui.label(title, 22, 0xffffffff, true);
+            prompt.setMaxWidth(dp(165));
+            scene.addView(prompt, WRAP, WRAP);
             if (!loading && !waiting) {
-                TextView help = ui.label(linked ? "电脑端同步后，下拉刷新设备列表。"
-                        : "用同一微软账号登录，即可同步电脑。", 14, muted, false);
-                help.setGravity(Gravity.CENTER);
-                ui.add(footer, help, 8);
+                TextView help = ui.label(linked ? "电脑同步后，下拉刷新" : "登录后同步设备", 14, WHITE, false);
+                help.setPadding(0, dp(8), 0, 0);
+                help.setMaxWidth(dp(148));
+                scene.addView(help, WRAP, WRAP);
             }
-        } else footer.setPadding(dp(4), 0, dp(4), 0);
+            ui.add(welcome, scene, 0);
+            ui.add(footer, welcome, 0);
+        } else footer.setPadding(0, 0, 0, 0);
         if (waiting || !linked) {
             String action = waiting ? "继续微软登录" : "登录微软账号";
-            ui.add(footer, ui.button(action, empty ? ui.theme().primary : tint,
-                    empty ? 0xffffffff : accent, directory::signIn), 22);
+            ui.add(footer, ui.button(action, empty ? theme.primary : theme.tint,
+                    empty ? 0xffffffff : theme.accent, directory::signIn), 18);
         }
         if (empty && !waiting && !loading) {
             LinearLayout local = ui.stack(false);
-            ui.share(local, ui.button("输入设备码", tint, accent, () -> ui.fromDeviceId("")));
-            if (!linked) ui.share(local, ui.button("导入设备", tint, accent, directory::pick));
-            ui.add(footer, local, linked ? 20 : 10);
+            ui.share(local, ui.button("输入设备码", theme.tint, theme.accent, () -> ui.fromDeviceId("")));
+            if (!linked) ui.share(local, ui.button("导入设备", theme.tint, theme.accent, directory::pick));
+            ui.add(footer, local, linked ? 18 : 10);
         }
         cards.notifyDataSetChanged();
     }
 
-    private View thumbnail(HomeDevice device) {
-        FrameLayout art = new FrameLayout(ui);
-        art.addView(DeviceArt.create(ui, device.id), FILL, FILL);
-        DevicePresence.State state = device.synced == null ? DevicePresence.State.UNKNOWN : directory.presence(device.id);
-        TextView badge = ui.label(state.label, 10, WHITE, true);
-        badge.setSingleLine();
+    private TextView badge(HomeDevice device, DevicePresence.State state) {
+        boolean online = state == DevicePresence.State.ONLINE;
+        int color = online ? theme.online : theme.muted;
+        TextView badge = ui.label(state.label, 13, color, true);
         badge.setGravity(Gravity.CENTER);
-        badge.setBackground(ui.shape(0xe0152037, 10));
-        badge.setPadding(dp(5), dp(2), dp(6), dp(2));
+        badge.setBackground(ui.shape(online ? theme.positive : theme.background, 14));
+        badge.setPadding(dp(9), dp(4), dp(9), dp(4));
         GradientDrawable dot = new GradientDrawable();
         dot.setShape(GradientDrawable.OVAL);
-        dot.setColor(switch (state) {
-            case ONLINE -> 0xff45e3aa;
-            case OFFLINE -> 0xffc1cadf;
-            case UNKNOWN -> 0xffffcc72;
-        });
-        dot.setSize(dp(6), dp(6));
+        dot.setColor(color);
+        dot.setSize(dp(7), dp(7));
         badge.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
-        badge.setCompoundDrawablePadding(dp(4));
+        badge.setCompoundDrawablePadding(dp(5));
         badge.setContentDescription(device.name + " · " + state.label);
-        FrameLayout.LayoutParams anchor = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.START);
-        anchor.setMargins(dp(4), dp(4), dp(3), 0);
-        art.addView(badge, anchor);
-        return art;
+        return badge;
+    }
+
+    private boolean compact() {
+        android.content.res.Configuration screen = getResources().getConfiguration();
+        return screen.screenWidthDp < 350 || screen.fontScale > 1.15f;
+    }
+
+    private View cover(HomeDevice device) {
+        LinearLayout landscape = ui.stack(false);
+        landscape.setBackground(DeviceArt.forDevice(ui, device.id));
+        landscape.setMinimumHeight(dp(compact() ? 98 : 120));
+        landscape.setPadding(dp(20), dp(14), dp(12), dp(14));
+        LinearLayout details = ui.stack(true);
+        TextView name = ui.label(device.name, compact() ? 18 : 21, 0xffffffff, true);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        ui.add(details, name, 0);
+        TextView id = ui.label(HomeDevice.displayId(device.id), 15, WHITE, false);
+        id.setLetterSpacing(.05f);
+        id.setMaxLines(2);
+        id.setEllipsize(TextUtils.TruncateAt.END);
+        ui.add(details, id, 4);
+        landscape.addView(details, new LayoutParams(0, WRAP, 3));
+        landscape.addView(new View(ui), new LayoutParams(0, 1, 2));
+        return landscape;
+    }
+
+    private View actions(HomeDevice device) {
+        LinearLayout row = ui.stack(false);
+        row.setBaselineAligned(false);
+        row.setPadding(dp(14), dp(10), dp(12), dp(10));
+        DevicePresence.State state = presence(device);
+        row.addView(badge(device, state));
+        boolean concise = device.conflict || compact() || state == DevicePresence.State.UNKNOWN;
+        TextView source = ui.label(concise ? "" : device.subtitle, 13, theme.muted, false);
+        source.setSingleLine();
+        source.setEllipsize(TextUtils.TruncateAt.END);
+        source.setPadding(dp(3), 0, 0, 0);
+        ui.share(row, source);
+        if (device.account || device.paired || device.offers(HomeDevice.Method.PIN)) {
+            ImageButton more = new ImageButton(ui);
+            more.setContentDescription("更多 · " + device.name);
+            more.setBackground(new RippleDrawable(ColorStateList.valueOf(0x20315be9),
+                    ui.shape(theme.paper, 18), null));
+            more.setImageDrawable(ui.icon(R.drawable.home_more, theme.muted));
+            more.setOnClickListener(v -> ui.deviceOptions(device));
+            row.addView(more, dp(48), dp(48));
+        }
+        // Presence is only advisory. Even a stale offline report must never block a connection.
+        boolean offline = state == DevicePresence.State.OFFLINE;
+        int text = offline ? theme.accent : 0xffffffff;
+        TextView connect = ui.button(device.conflict ? "核对" : "连接", offline ? theme.tint : theme.primary, text,
+                () -> directory.choose(device, device.preferred()));
+        connect.setContentDescription(connect.getText() + " · " + device.name);
+        connect.setMinWidth(dp(compact() ? 58 : 80));
+        connect.setPadding(dp(15), dp(6), dp(15), dp(6));
+        if (!compact()) connect.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                null, null, ui.icon(R.drawable.home_arrow, text), null);
+        connect.setCompoundDrawablePadding(dp(6));
+        row.addView(connect, WRAP, WRAP);
+        return row;
     }
 
     private final class Cards extends BaseAdapter {
@@ -201,51 +242,27 @@ final class DeviceHome extends LinearLayout {
 
         @Override public View getView(int i, View recycled, ViewGroup parent) {
             HomeDevice device = getItem(i);
-            boolean compact = ui.getResources().getConfiguration().screenWidthDp < 344;
             if (recycled != null && recycled.getTag() == device
                     && recycled.getWidth() == parent.getWidth() - parent.getPaddingLeft() - parent.getPaddingRight()) {
                 return recycled;
             }
             LinearLayout wrapper = ui.stack(true);
             wrapper.setTag(device);
-            wrapper.setPadding(0, dp(10), 0, dp(2));
-            LinearLayout row = ui.stack(false);
-            row.setBaselineAligned(false);
-            row.setPadding(dp(compact ? 10 : 12), dp(13), dp(5), dp(13));
-            GradientDrawable border = ui.shape(paper, 19);
-            border.setStroke(dp(1), edge);
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), border, null));
-            row.setOnClickListener(v -> directory.choose(device, device.preferred()));
-            row.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            row.addView(thumbnail(device), dp(compact ? 68 : 76), dp(56));
-            LinearLayout details = ui.stack(true);
-            details.setPadding(dp(compact ? 4 : 6), 0, dp(5), 0);
-            TextView name = ui.label(device.name, 17, ink, true);
-            name.setMaxLines(2);
-            name.setEllipsize(TextUtils.TruncateAt.END);
-            ui.add(details, name, 0);
-            TextView id = ui.label(HomeDevice.displayId(device.id), 14, muted, false);
-            id.setMaxLines(2);
-            id.setEllipsize(TextUtils.TruncateAt.END);
-            ui.add(details, id, 3);
-            if (device.conflict) ui.add(details, ui.label(device.subtitle, 12, warning, false), 3);
-            ui.share(row, details);
-
-            TextView connect = ui.button(device.conflict ? "核对" : "连接", tint, accent,
-                    () -> directory.choose(device, device.preferred()));
-            connect.setContentDescription(connect.getText() + " · " + device.name);
-            connect.setTextSize(14);
-            connect.setMinWidth(dp(compact ? 48 : 56));
-            connect.setPadding(dp(8), dp(6), dp(8), dp(6));
-            row.addView(connect, WRAP, WRAP);
-            if (device.account || device.paired || device.offers(HomeDevice.Method.PIN)) {
-                TextView more = ui.button("", paper, muted, () -> ui.deviceOptions(device));
-                more.setContentDescription("更多 · " + device.name);
-                more.setPadding(0, dp(13), 0, 0);
-                more.setCompoundDrawablesWithIntrinsicBounds(null, icon(R.drawable.home_more, muted), null, null);
-                row.addView(more, dp(48), dp(48));
-            } else connect.setMinWidth(dp(64));
-            ui.add(wrapper, row, 0);
+            wrapper.setPadding(0, dp(8), 0, dp(6));
+            LinearLayout card = ui.stack(true);
+            card.setBackground(ui.shape(theme.paper, 22));
+            card.setClipToOutline(true);
+            card.setForeground(new RippleDrawable(ColorStateList.valueOf(0x20315be9), null, ui.shape(-1, 22)));
+            card.setOnClickListener(v -> directory.choose(device, device.preferred()));
+            card.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            ui.add(card, cover(device), 0);
+            if (device.conflict) {
+                TextView warning = ui.label(device.subtitle, 14, theme.warning, true);
+                warning.setPadding(dp(16), dp(10), dp(16), 0);
+                ui.add(card, warning, 0);
+            }
+            ui.add(card, actions(device), 0);
+            ui.add(wrapper, card, 0);
             return wrapper;
         }
     }

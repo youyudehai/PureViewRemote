@@ -61,7 +61,7 @@ _AUTH_MAX_BYTES = 8192
 _AUTH_MAX_IPS = 1024
 # Match Android MobileQuality.patch. Never restore monitor or capture settings
 # from a phone's saved preference when a stream starts.
-_MOBILE_PRESET_FIELDS = ("codec", "chroma", "width", "height", "fps", "bitrate_mbps",
+_MOBILE_PRESET_FIELDS = ("codec", "chroma", "preset", "width", "height", "fps", "bitrate_mbps",
                          "draw_mouse", "gop_seconds", "auto_bitrate")
 _RESTORE_FIELDS = {"codec", "chroma", "width", "height", "fps", "bitrate_mbps",
                    "draw_mouse", "preset", "monitor_index"}
@@ -607,6 +607,10 @@ class PureViewServer:
                 persist = False
                 updates = {key: updates[key] for key in _MOBILE_PRESET_FIELDS
                            if key in updates and type(updates[key]) is type(getattr(self.video.config, key))}
+                # Only the explicit Office plan restores an encoder preset.
+                if not (updates.get("preset") == "hq" and updates.get("codec") == "hevc"
+                        and updates.get("chroma") == "420" and updates.get("fps") == 60):
+                    updates.pop("preset", None)
                 if not updates:
                     return self.video.config
             if (not persist or "hdr_mode" in updates) and not self._has_any_client():

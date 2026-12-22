@@ -18,6 +18,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import static io.pureview.remote.PadLayout.Box;
+import static io.pureview.remote.RemoteDeck.COBALT;
+import static io.pureview.remote.RemoteDeck.SKY;
 
 /** Optional controls over the movie. Only the seven visible keys own touch targets. */
 final class QuickPad extends FrameLayout {
@@ -232,23 +234,23 @@ final class QuickPad extends FrameLayout {
         setClickable(true);
         for (Key item : shortcuts) item.setVisibility(GONE);
         editor = new ScrollView(ui);
-        editor.setBackground(ui.shape(0xfa111c32, 20));
+        editor.setBackground(RemoteDeck.surface(ui));
         LinearLayout body = ui.stack(true);
         body.setPadding(ui.dp(14), ui.dp(6), ui.dp(14), ui.dp(12));
         editor.addView(body);
         LinearLayout header = ui.stack(false);
         heading = ui.label("", 17, INK, true);
         ui.share(header, heading);
-        header.addView(action("换边", 0, () -> {
+        header.addView(action("换边", 0x332c61e5, () -> {
             opposite = !opposite;
             requestLayout();
         }));
         ui.add(body, header, 0);
-        ui.add(body, ui.label("点选或拖动按键，调整后保存", 12, 0xffb5c6e7, false), 0);
+        ui.add(body, ui.label("拖动换位置，点选后调整样式", 12, 0xffb5c6e7, false), 3);
         sizeSlider = slider(body, "大小", PadLayout.MIN_SIZE, PadLayout.MAX_SIZE);
         alphaSlider = slider(body, "不透明度", PadLayout.MIN_ALPHA, 100);
         LinearLayout footer = ui.stack(false);
-        ui.share(footer, action("恢复默认", 0xff233353, () -> {
+        ui.share(footer, action("恢复默认", 0, () -> {
             draft = new PadLayout();
             moving = -1;
             modified = false;
@@ -256,7 +258,7 @@ final class QuickPad extends FrameLayout {
             requestLayout();
         }));
         ui.share(footer, action("取消", 0xff233353, this::cancelEdit));
-        ui.share(footer, action("保存", 0xff4559df, () -> finishEdit(true)));
+        ui.share(footer, action("保存", COBALT, () -> finishEdit(true)));
         ui.add(body, footer, 6);
         addView(editor);
         select(0);
@@ -269,6 +271,8 @@ final class QuickPad extends FrameLayout {
             if (editing() && current == editor) click.run();
         });
         key.setMinHeight(ui.dp(40));
+        key.setMinWidth(ui.dp(48));
+        if (color == 0) key.setTextColor(SKY);
         key.setPadding(ui.dp(3), 0, ui.dp(3), 0);
         key.setTextSize(13);
         return key;
@@ -282,13 +286,15 @@ final class QuickPad extends FrameLayout {
         bar.setMin(min);
         bar.setMax(max);
         bar.setContentDescription(title);
-        bar.setThumbTintList(ColorStateList.valueOf(MINT));
-        bar.setProgressTintList(ColorStateList.valueOf(MINT));
+        bar.setThumbTintList(ColorStateList.valueOf(INK));
+        bar.setProgressTintList(ColorStateList.valueOf(SKY));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xff354e75));
         ui.share(row, bar);
         // ProgressBar measures its own track height on several Android versions.
         // Give each slider a separate finger-sized target even when the track is thin.
         bar.getLayoutParams().height = ui.dp(42);
-        TextView value = ui.label("", 13, INK, true);
+        TextView value = ui.label("", 13, SKY, true);
+        value.setFontFeatureSettings("tnum");
         value.setGravity(android.view.Gravity.END);
         row.addView(value, ui.dp(41), MainActivity.WRAP);
         if (min == PadLayout.MIN_SIZE) sizeLabel = value;
@@ -403,7 +409,7 @@ final class QuickPad extends FrameLayout {
 
     @Override protected void onDraw(Canvas c) {
         if (!editing()) {
-            capsule(c, railX, railY, itemW * columns, itemH * (4 / columns), 0xe610192e);
+            capsule(c, railX, railY, itemW * columns, itemH * (4 / columns), 0xe6101d38);
             return;
         }
         c.drawColor(0x59040b19);
@@ -448,7 +454,7 @@ final class QuickPad extends FrameLayout {
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
             boolean active = isPressed() || isFocused();
-            if (icon >= 4 || active) capsule(c, 0, 0, w, h, active ? 0xf34c61d8 : 0xe61a2743);
+            if (icon >= 4 || active) capsule(c, 0, 0, w, h, active ? COBALT : 0xe61a3057);
             float unit = icon >= 4 ? Math.min(w / 64f, h / 70f)
                     : Math.min(Math.min(w / 54f, h / 47f), ui.dp(24) / 24f);
             if (unit <= 0) return;
@@ -456,7 +462,7 @@ final class QuickPad extends FrameLayout {
             c.translate(w / 2f, h / 2f);
             c.scale(unit, unit);
             paint.setStrokeWidth(1.8f);
-            paint.setColor(INK);
+            paint.setColor(active ? INK : SKY);
             paint.setStyle(Paint.Style.STROKE);
             c.save();
             c.translate(-12, -19);
@@ -653,12 +659,12 @@ final class QuickPad extends FrameLayout {
 
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
-            capsule(c, 0, 0, w, h, touching || isFocused() ? 0xf34c61d8 : 0xe610192e);
+            capsule(c, 0, 0, w, h, touching || isFocused() ? COBALT : 0xe6101d38);
             float x = w / 2f, u = Math.min(w / 42f, h / 60f);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(2*u);
             paint.setColor(INK);
-            for (int sign : new int[]{-1, 1}) {
+            for (int sign = -1; sign <= 1; sign += 2) {
                 float y = h / 2f + sign * 18*u;
                 c.drawLine(x - 5*u, y, x, y + sign*4*u, paint);
                 c.drawLine(x, y + sign*4*u, x + 5*u, y, paint);

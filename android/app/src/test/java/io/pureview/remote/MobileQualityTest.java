@@ -39,8 +39,36 @@ public class MobileQualityTest {
         assertEquals("h264", MobileQuality.select(COMPATIBLE, 1920, 1080, "hevc", 18, NONE).codec);
     }
 
+    @Test public void officeRequiresHardwareHevcAndRequestsNativeHqOnlyWhenItFits() throws Exception {
+        assertTrue(OFFICE.adaptive());
+        assertTrue(SMART.adaptive());
+        assertFalse(UHD.adaptive());
+        MobileQuality.Hardware limited = (c, w, h, f) -> "h264".equals(c) || f <= 30;
+        assertNull(MobileQuality.select(OFFICE, 3840, 2160, "h264", 50, limited));
+        MobileQuality office = MobileQuality.select(OFFICE, 3840, 2160, "h264", 10, ANY);
+        assertEquals("hevc", office.codec);
+        assertEquals(3840, office.width);
+        assertEquals(60, office.fps);
+        assertEquals(30, office.rate);
+        JSONObject initial = new JSONObject().put("preset", "ull").put("hdr_mode", "sdr");
+        JSONObject patch = office.patch(false, initial);
+        assertEquals("hq", patch.getString("preset"));
+        assertEquals(0, patch.getInt("width"));
+        assertEquals(0, patch.getInt("height"));
+        assertFalse(patch.getBoolean("persist"));
+        assertFalse(patch.has("hdr_mode"));
+        assertFalse(patch.getBoolean("auto_bitrate"));
+        JSONObject scaled = MobileQuality.select(OFFICE, 7680, 4320, "hevc", 50, ANY).patch(false, initial);
+        assertEquals(3840, scaled.getInt("width"));
+        assertEquals(2160, scaled.getInt("height"));
+        assertEquals(12, MobileQuality.select(OFFICE, 1920, 1080, "hevc", 50, ANY).rate);
+        assertEquals("ull", MobileQuality.restore(initial, false).getString("preset"));
+        assertEquals("ull", MobileQuality.select(SMART, 1920, 1080, "hevc", 10, ANY)
+                .patch(false, initial).getString("preset"));
+    }
+
     @Test public void patchesAreTemporaryAndAutomaticAdjustmentsChangeOnlyRate() throws Exception {
-        JSONObject hd = MobileQuality.select(UHD, 3840, 2160, "hevc", 20, ANY).patch(false);
+        JSONObject hd = MobileQuality.select(UHD, 3840, 2160, "hevc", 20, ANY).patch(false, null);
         assertFalse(hd.getBoolean("draw_mouse"));
         assertFalse(hd.getBoolean("persist"));
         assertFalse(hd.has("hdr_mode"));
@@ -91,15 +119,51 @@ public class MobileQualityTest {
         b.reset(0, 20);
         int next = 0;
         for (int i = 1; i <= 5; i++) {
-            next = b.sample(i * 1000L, 1000, 54, 6, 54, 9, 12, 20, true);
+            next = b.sample(i * 1000L, 1000, 54, 6, 54, 9, 12, 20, true, 0);
             if (i < 5) assertEquals(0, next);
         }
         assertEquals(14, next);
-        for (int i = 6; i <= 17; i++) {
-            next = b.sample(i * 1000L, 1000, 60, 0, 59, 9, 14, 14, true);
-            if (i < 17) assertEquals(0, next);
+        for (int i = 6; i <= 13; i++) {
+            next = b.sample(i * 1000L, 1000, 60, 0, 59, 9, 14, 14, true, 0);
+            if (i < 13) assertEquals(0, next);
         }
         assertEquals(16, next);
+        for (int i = 14; i <= 18; i++) {
+            next = b.sample(i * 1000L, 1000, 54, 6, 54, 9, 12, 16, true, 0);
+        }
+        assertEquals(14, next);
+        for (int i = 19; i < 42; i++) {
+            assertEquals(0, b.sample(i * 1000L, 1000, 60, 0, 59, 9, 14, 14, true, 0));
+        }
+        assertEquals(16, b.sample(42000, 1000, 60, 0, 59, 9, 14, 14, true, 0));
+    }
+
+    @Test public void recoveredFramesAndSingleRttSpikesDoNotCutOrPromoteTheRate() {
+        MobileBitrate b = new MobileBitrate();
+        b.reset(0, 30);
+        for (int i = 1; i <= 10; i++) {
+            long rtt = i % 2 == 0 ? 100 : 8;
+            assertEquals(0, b.sample(i * 1000L, 1000, 60, 0, 59, rtt, 8, 30, true, i * 8L));
+        }
+        assertEquals(0, b.sample(11000, 1000, 60, 0, 59, 0, 8, 30, true, 80));
+        assertEquals(0, b.sample(12000, 1000, 54, 6, 54, 8, 8, 30, true, 80));
+        assertEquals(21, b.sample(13000, 1000, 54, 6, 54, 8, 8, 30, true, 80));
+        for (int i = 14; i < 26; i++) {
+            assertEquals(0, b.sample(i * 1000L, 1000, 60, 0, 59, 8, 8, 21, true, i * 8L));
+        }
+    }
+
+    @Test public void noAdjustmentUntilHostConfirmsRequestedRate() {
+        MobileBitrate b = new MobileBitrate();
+        b.reset(0, 30);
+        for (int i = 1; i <= 10; i++) {
+            assertEquals(0, b.sample(i * 1000L, 1000, 50, 10, 50, 8, 8, 15, true, 0));
+        }
+        assertEquals(0, b.sample(11000, 1000, 50, 10, 50, 8, 8, 30, true, 0));
+        assertEquals(21, b.sample(12000, 1000, 50, 10, 50, 8, 8, 30, true, 0));
+        for (int i = 13; i < 24; i++) {
+            assertEquals(0, b.sample(i * 1000L, 1000, 50, 10, 50, 8, 8, 30, true, 0));
+        }
     }
 
     @Test public void avoidsAdaptingToIdleFramesBackgroundPausesAndSharedStreams() {
@@ -111,9 +175,9 @@ public class MobileQualityTest {
         MobileBitrate b = new MobileBitrate();
         b.reset(0, 20);
         for (int i = 1; i < 20; i++) {
-            assertEquals(0, b.sample(i * 1000L, 1000, 1, 0, 0, 80, -1, 20, true));
-            assertEquals(0, b.sample(i * 1000L, 1000, 60, 10, 10, 300, 100, 20, false));
-            assertEquals(0, b.sample(i * 1000L, 5000, 60, 10, 10, 300, 100, 20, true));
+            assertEquals(0, b.sample(i * 1000L, 1000, 1, 0, 0, 80, -1, 20, true, 0));
+            assertEquals(0, b.sample(i * 1000L, 1000, 60, 10, 10, 300, 100, 20, false, 0));
+            assertEquals(0, b.sample(i * 1000L, 5000, 60, 10, 10, 300, 100, 20, true, 0));
         }
     }
 
@@ -122,10 +186,10 @@ public class MobileQualityTest {
             MobileBitrate b = new MobileBitrate();
             b.reset(0, 20);
             for (int i = 1; i <= 6; i++)
-                assertEquals(0, b.sample(i * 1000L, 1000, 60, 0, 60, 80, 7, 20, true));
+                assertEquals(0, b.sample(i * 1000L, 1000, 60, 0, 60, 80, 7, 20, true, 0));
             for (int i = 7; i <= 8; i++) {
                 int next = b.sample(i * 1000L, 1000, 60, 0, network ? 60 : 20,
-                        network ? 155 : 80, network ? 7 : 60, 20, true);
+                        network ? 155 : 80, network ? 7 : 60, 20, true, 0);
                 assertEquals(i == 7 ? 0 : 16, next);
             }
         }
@@ -137,9 +201,10 @@ public class MobileQualityTest {
         int rate = 20;
         boolean backedOff = false;
         for (int i = 1; i <= 120; i++) {
-            int next = b.sample(i * 1000L, 1000, 60, 0, 60, i < 5 ? 8 : 90, 9, rate, true);
+            int next = b.sample(i * 1000L, 1000, 60, 0, 60, i < 5 ? 8 : 90, 9, rate, true, 0);
             if (next > 0) rate = next;
             if (rate < 20) backedOff = true;
+            assertTrue(rate >= 16);
         }
         assertTrue(backedOff);
         assertEquals(20, rate);

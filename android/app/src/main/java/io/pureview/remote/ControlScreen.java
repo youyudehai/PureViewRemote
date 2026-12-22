@@ -97,11 +97,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         status = ui.label("", 16, FADED, false);
         status.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8));
         status.setGravity(Gravity.CENTER);
-        status.setBackground(ui.shape(0xe6151e32, 12));
+        status.setBackground(ui.shape(0xf2101d38, 16));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
         deck.label("画面显示");
-        LinearLayout display = deck.row();
+        LinearLayout display = deck.choices();
         fitButton(display, "智能", TouchController.AUTO);
         fitButton(display, "铺满屏幕", TouchController.FILL);
         fitButton(display, "完整画面", TouchController.FIT);
@@ -109,18 +109,19 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         highlightFit();
 
         deck.label("操作方式");
-        LinearLayout pointers = deck.row();
+        LinearLayout pointers = deck.choices();
         direct = deck.button(pointers, "直接触控", () -> pointer(false));
         pad = deck.button(pointers, "触控板", () -> pointer(true));
         shortcuts = deck.button(pointers, "快捷操作", this::togglePad);
         shortcuts.setEnabled(false);
         highlightPointer();
 
+        deck.label("画面工具");
         LinearLayout video = deck.row();
-        deck.button(video, "画质", this::quality);
-        hdr = deck.button(video, "HDR", this::hdrSettings);
-        zoom = deck.button(video, "缩放", () -> zoom(!zoomMode));
-        deck.button(video, "复位", this::resetZoom);
+        deck.tool(video, "画质", R.drawable.remote_quality, this::quality);
+        hdr = deck.tool(video, "HDR", R.drawable.remote_hdr, this::hdrSettings);
+        zoom = deck.tool(video, "缩放", R.drawable.remote_zoom, () -> zoom(!zoomMode));
+        deck.tool(video, "复位", R.drawable.remote_reset, this::resetZoom);
 
         deck.label("键盘与鼠标");
         LinearLayout shortcuts = deck.row();
@@ -129,7 +130,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         deck.button(shortcuts, "Esc", () -> input.key("Escape"));
         deck.button(shortcuts, "退格", () -> input.key("Backspace"));
         deck.button(shortcuts, "回车", () -> input.key("Enter"));
-        LinearLayout more = deck.row();
+        LinearLayout more = deck.choices();
         editLayout = deck.button(more, "编辑布局", this::editPad);
         editLayout.setEnabled(false);
         deck.button(more, "指针大小", this::cursorSize);
@@ -389,12 +390,13 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private void applyPreset() {
         if (presetConsidered || socket == null || metadata == null) return;
         presetConsidered = true;
-        if (!defaults.needsPreset()) return;
+        Mode preferred = defaults.qualityFor(ui, pc.deviceId);
+        if (preferred == Mode.ORIGINAL) return;
         if (video.runtime.optInt("viewer_count", -1) != 1) {
             Toast.makeText(ui, "未确认独享画面，保留当前画质。", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (defaults.quality != Mode.ORIGINAL) changeQuality(defaults.quality, true);
+        changeQuality(preferred, true);
     }
 
     @Override public void onCursor(float x, float y, boolean embedded) {
@@ -435,9 +437,10 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private String bitrateState() {
-        if (selected != Mode.SMART) return "手动档";
-        if (!smartAllowed()) return "智能 · 调码暂停（需独享 UDP 热调）";
-        return "智能 · 动态调码中";
+        String name = selected.title.split(" · ")[0];
+        if (!selected.adaptive()) return name;
+        if (!smartAllowed()) return name + " · 调码暂停（需独享 UDP 热调）";
+        return name + " · 动态调码中";
     }
 
     private void details() {
@@ -476,9 +479,9 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 + "\n丢帧 " + loss + " · 解码 " + decoding + " · " + video.hdr(now);
         if (defaults.stats) title.setText(summary);
         refreshHdr();
-        if (selected == Mode.SMART) {
-            int rate = adaptive.sample(now, elapsed, count, gaps, updates, rtt, delay,
-                    video.config.optInt("bitrate_mbps"), smartAllowed());
+        if (selected.adaptive()) {
+            int rate = adaptive.sample(now, elapsed, count, gaps, updates, socket.adaptiveRttMs(), delay,
+                    video.config.optInt("bitrate_mbps"), smartAllowed(), socket.repairedFrames());
             if (rate > 0) {
                 try { socket.sendJson(MobileQuality.automaticRate(rate)); }
                 catch (JSONException impossible) { throw new IllegalStateException(impossible); }
@@ -590,6 +593,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     }
 
     private void refreshHdr() {
+        deck.selected(hdr, video.converting());
         hdr.setText(video.converting() ? "HDR→SDR" :
                 video.runtime.optBoolean("hdr_detected") ? "HDR 转换" : "HDR");
     }
@@ -613,9 +617,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
         for (int i = 0; i < choices.length; i++) {
             presets[i] = (selected == choices[i] ? "✓ " : "") + choices[i].title;
         }
-        ui.present(new AlertDialog.Builder(ui).setTitle("临时画质 · 同机观看者共享")
+        AlertDialog picker = new AlertDialog.Builder(ui).setCustomTitle(RemoteSettings.qualityTitle(
+                        ui, "画质", "手机记住这台电脑的画质，同机观看者共享当前画面。", WHITE, FADED))
                 .setItems(presets, (d, which) -> changeQuality(choices[which], false))
-                .setNegativeButton("取消", null).create());
+                .setNegativeButton("取消", null).create();
+        RemoteSettings.showQuality(ui, picker, RemoteDeck.INK, RemoteDeck.SKY);
     }
 
     private void changeQuality(Mode mode, boolean preset) {
@@ -627,6 +633,11 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             return;
         }
         JSONObject display = video.runtime.optJSONObject("monitor");
+        if (mode == Mode.OFFICE && (display == null
+                || display.optInt("width") < 2 || display.optInt("height") < 2)) {
+            Toast.makeText(ui, "未确认电脑屏幕尺寸，请稍后重试。", Toast.LENGTH_SHORT).show();
+            return;
+        }
         JSONObject meta = metadata;
         int w = firstWidth > 0 ? firstWidth : meta == null ? 0 : meta.optInt("width");
         int h = firstHeight > 0 ? firstHeight : meta == null ? 0 : meta.optInt("height");
@@ -665,16 +676,14 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
             if (mode != Mode.RESYNC) {
                 JSONObject patch = mode == Mode.ORIGINAL
                         ? MobileQuality.restore(initialVideo, false)
-                        : plan.patch(false);
+                        : plan.patch(false, initialVideo);
                 // Pointer rendering is negotiated independently for this viewer.
                 patch.remove("draw_mouse");
                 if (preset) patch.put("mobile_preset", true);
+                if (!socket.sendJson(patch)) return;
                 selected = mode;
                 adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"));
-                socket.sendJson(patch);
-                if (mode == Mode.SMART) {
-                    Toast.makeText(ui, "智能档仅在独享 UDP 且编码器支持实时调码时自动调整。", Toast.LENGTH_LONG).show();
-                }
+                if (!preset && authenticated) SessionPreferences.rememberQuality(ui, pc.deviceId, mode);
             }
             // A normal request makes the PC hold deltas until the next keyframe.
             // An encoder change already supplies an IDR; only request one on manual retry.

@@ -217,12 +217,15 @@ public final class RemoteSessionTest implements RemoteSession.Listener {
         RemoteSession.RoundTrips probes = new RemoteSession.RoundTrips();
         probes.sent(1000);
         assertTrue(probes.reply(1000, 1008));
+        assertEquals(8, probes.take(1050));
+        assertEquals(0, probes.take(1100));
         assertEquals(8, probes.read(1100));
         probes.sent(2000);
         probes.sent(3000);
         assertFalse(probes.reply(3001, 3002));
         assertTrue(probes.reply(2000, 3450));
         assertEquals(1450, probes.read(3500));
+        assertEquals(0, probes.take(5050));
         assertFalse(probes.reply(2000, 3550));
         assertEquals(0, probes.read(6800));
         for (long t = 7000; t < 22000; t += 1000) probes.sent(t);

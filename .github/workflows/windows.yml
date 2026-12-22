@@ -604,6 +604,21 @@ jobs:
           [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.6.2/pureview-remote/README.md#验证下载来源) · EXE 目前没有 Windows 发布者签名，系统仍可能提示「未知发布者」。
           NOTES
           fi
+          if [[ "$TAG" == "v2.7" ]]; then
+            cat >> notes.md <<'NOTES'
+
+          ### Windows 和安卓界面更新
+
+          - 左侧查看账号同步、在线状态和最近设备，右侧连接电脑或管理本机。深浅两套主题配有本地绘制的山湖插画，不上传桌面截图。
+          - F8 重新排列画面、线路、HDR 和快捷操作。宽屏分栏，窄屏滚动，应用按钮常驻。保留「上次设置」和原生 NVENC 的 4K 直连调码。节点设置按功能分组。
+          - 安卓设备首页、手动连接、账号信息和远控侧栏同步更新。可选「4K 办公高清」，需要 HEVC 硬解，最高 4K 60 帧、30 Mbps。手机按设备记住画质。单人 UDP 观看且支持热调码时，减少短时波动引起的反复降档。效果取决于网络和硬件，使用移动网络时留意流量。
+          - 右键托盘图标退出 Windows 旧版后替换 EXE。手机端请覆盖安装同版的签名 APK。保留已有的登录、授权和连接方式。
+
+          [Windows 预览](https://github.com/youyudehai/PureViewRemote/blob/v2.7/pureview-remote/screenshots/home-light.png) · [安卓预览和说明](https://github.com/youyudehai/PureViewRemote/blob/v2.7/android/README.md) · [GitHub 构建来源验证](https://github.com/youyudehai/PureViewRemote/blob/v2.7/pureview-remote/README.md#验证下载来源)
+
+          EXE 尚无 Windows 发布者签名，系统可能提示「未知发布者」。
+          NOTES
+          fi
           # The verified tag pins the build. An older explicit target can require extra workflow permissions.
           verify_tag
           gh release create "$TAG" PureViewRemote.exe --verify-tag \

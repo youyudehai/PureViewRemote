@@ -127,25 +127,56 @@ public final class MainActivity extends Activity {
         if (tabs != null && control == null) RemoteSettings.show(this);
     }
 
+    Drawable icon(int resource, int color) {
+        Drawable glyph = getDrawable(resource).mutate();
+        glyph.setTint(color);
+        return glyph;
+    }
+
+    GradientDrawable sheet() {
+        GradientDrawable surface = shape(theme.paper, 22);
+        surface.setStroke(dp(1), theme.edge);
+        return surface;
+    }
+
+    void headerAction(LinearLayout header, ImageView action, int resource, String name, Runnable click) {
+        action.setContentDescription(name);
+        action.setImageDrawable(icon(resource, theme.ink));
+        action.setScaleType(ImageView.ScaleType.CENTER);
+        action.setBackground(new RippleDrawable(ColorStateList.valueOf(0x20315be9),
+                shape(theme.paper, 24), null));
+        action.setFocusable(true);
+        action.setOnClickListener(v -> click.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(48), dp(48));
+        params.leftMargin = dp(8);
+        header.addView(action, params);
+    }
+
+    LinearLayout brandBar() {
+        LinearLayout bar = stack(false);
+        TextView brand = label("PureView", 18, theme.ink, true);
+        brand.setCompoundDrawablesRelativeWithIntrinsicBounds(icon(R.drawable.home_devices, theme.accent),
+                null, null, null);
+        brand.setCompoundDrawablePadding(dp(8));
+        share(bar, brand);
+        return bar;
+    }
+
     void addSettingsButton(LinearLayout header) {
-        ImageView settings = new ImageView(this);
-        Drawable gear = getDrawable(R.drawable.home_settings).mutate();
-        gear.setTint(theme.ink);
-        settings.setImageDrawable(gear);
-        settings.setScaleType(ImageView.ScaleType.CENTER);
-        settings.setContentDescription("设置");
-        settings.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff),
-                shape(theme.background, 18), null));
-        settings.setFocusable(true);
-        settings.setOnClickListener(v -> openSettings());
-        header.addView(settings, dp(48), dp(48));
+        headerAction(header, new ImageView(this), R.drawable.home_settings, "设置", this::openSettings);
+    }
+
+    TextView pageHeading(String title) {
+        TextView heading = label(title, 26, theme.ink, true);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        return heading;
     }
 
     void addPageHeading(LinearLayout content, String title) {
-        LinearLayout header = stack(false);
-        share(header, label(title, 25, theme.ink, true));
-        addSettingsButton(header);
-        add(content, header, 0);
+        LinearLayout bar = brandBar();
+        addSettingsButton(bar);
+        add(content, bar, 0);
+        add(content, pageHeading(title), 16);
     }
 
     void themeChanged() {
@@ -356,7 +387,7 @@ public final class MainActivity extends Activity {
         scroll.setVerticalScrollBarEnabled(false);
         mount(Tab.MANUAL, scroll);
         LinearLayout body = stack(true);
-        body.setPadding(dp(20), dp(14), dp(20), dp(24));
+        body.setPadding(dp(18), dp(14), dp(18), dp(24));
         scroll.addView(body, new FrameLayout.LayoutParams(FILL, WRAP));
         addPageHeading(body, "手动连接");
 
@@ -366,19 +397,19 @@ public final class MainActivity extends Activity {
 
         LinearLayout card = stack(true);
         card.setPadding(dp(18), dp(15), dp(18), dp(18));
-        GradientDrawable border = shape(theme.paper, 22);
-        border.setStroke(dp(1), theme.edge);
-        card.setBackground(border);
+        card.setBackground(sheet());
         add(body, card, 16);
         if (target == null) {
             LinearLayout line = stack(false);
-            share(line, label("设备码", 16, theme.ink, true));
+            share(line, label("设备码", 18, theme.ink, true));
             portField = field("电脑端口，默认 8443", false, 5);
             portField.setSingleLine(true);
             portField.setInputType(InputType.TYPE_CLASS_NUMBER);
             portField.setText(draftPort);
             portField.setVisibility(draftPort.isEmpty() ? View.GONE : View.VISIBLE);
             TextView portButton = button(draftPort.isEmpty() ? "端口设置" : "使用默认", theme.paper, theme.accent, null);
+            portButton.setTextSize(14);
+            portButton.setPadding(dp(8), 0, 0, 0);
             portButton.setOnClickListener(view -> {
                 boolean visible = portField.getVisibility() == View.VISIBLE;
                 if (visible) {
@@ -393,6 +424,8 @@ public final class MainActivity extends Activity {
             add(card, line, 0);
             deviceIdField = field("输入 8 位设备码", false, 32);
             deviceIdField.setSingleLine(true);
+            deviceIdField.setTextSize(18);
+            deviceIdField.setLetterSpacing(.055f);
             deviceIdField.setRawInputType(InputType.TYPE_CLASS_NUMBER);
             // A numeric keyboard does not constrain clipboard contents. Keep full
             // credentials out of this visible field; the paste action splits them.
@@ -422,7 +455,7 @@ public final class MainActivity extends Activity {
         LinearLayout modes = stack(false);
         modes.setBackground(shape(theme.background, 12));
         modes.setPadding(dp(3), dp(3), dp(3), dp(3));
-        add(card, modes, 16);
+        add(card, modes, 22);
         secret = field("", true, 256);
         secret.setSingleLine(true);
         // Some Android versions replace the password transformation in setSingleLine().
@@ -434,12 +467,24 @@ public final class MainActivity extends Activity {
         });
         add(card, secret, 10);
         showModes(modes, draftMethod);
-        add(card, button("连接电脑", theme.primary, 0xffffffff, this::startControl), 12);
+        TextView connect = button("连接电脑", theme.primary, 0xffffffff, this::startControl);
+        connect.setMinHeight(dp(54));
+        connect.setTextSize(17);
+        add(card, connect, 20);
         if (target != null) add(body, button("更换设备", theme.tint, theme.accent, () -> fromDeviceId("")), 10);
         LinearLayout pair = stack(false);
-        share(pair, button("扫码配对", theme.tint, theme.ink, this::scan));
-        share(pair, button("粘贴令牌", theme.tint, theme.accent, this::paste));
-        add(body, pair, 10);
+        share(pair, pairingOption("扫码配对", R.drawable.home_scan, this::scan));
+        share(pair, pairingOption("粘贴令牌", R.drawable.home_paste, this::paste));
+        add(body, pair, 14);
+    }
+
+    private TextView pairingOption(String title, int glyph, Runnable action) {
+        TextView option = button(title, theme.paper, theme.ink, action);
+        option.setCompoundDrawablesWithIntrinsicBounds(null, icon(glyph, theme.accent), null, null);
+        option.setCompoundDrawablePadding(dp(8));
+        option.setPadding(dp(4), dp(16), dp(4), dp(16));
+        option.setBackground(new RippleDrawable(ColorStateList.valueOf(0x20315be9), sheet(), null));
+        return option;
     }
 
     private void showModes(LinearLayout row, String selected) {
@@ -463,7 +508,7 @@ public final class MainActivity extends Activity {
                     showModes(row, key);
                 });
         v.setSelected(active);
-        v.setMinHeight(dp(44));
+        v.setMinHeight(dp(48));
         v.setPadding(dp(5), dp(6), dp(5), dp(6));
         share(row, v);
     }

@@ -123,6 +123,45 @@ class MetricsTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "Requires Windows Tk or Xvfb")
 class DiagnosticsWindowTests(unittest.TestCase):
+    def test_compact_node_editor_distinguishes_unsaved_probe_and_restores_defaults(self):
+        if os.name != "nt":
+            self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
+        import gui_app as gui
+        app = gui.PureViewGUI.__new__(gui.PureViewGUI)
+        app.root = gui.tk.Tk()
+        self.addCleanup(destroy_tk_root, app.root)
+        app.root.report_callback_exception = Mock()
+        app._theme, app._diagnostics, app._px = "light", None, int
+        app.config, app.host = AppConfig(), Mock()
+        with patch.object(gui.tk.Toplevel, "winfo_screenheight", return_value=480):
+            app._open_node_settings()
+        app.root.update()
+        body = app._node_editor.winfo_children()[0]
+        editor = body.children["peers"]
+        self.assertEqual(int(editor["height"]), 2)
+        editor.delete("1.0", "end")
+        editor.insert("1.0", "  , \n ")
+        body.children["shanghai"].invoke()
+        app.root.update()
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        hint = next(w for w in widgets(body) if isinstance(w, gui.tk.Label) and "可单独测速" in w["text"])
+        actions = {w._text: w for w in widgets(body) if isinstance(w, gui.Action)}
+        with patch.object(gui.messagebox, "showwarning") as warn:
+            actions["保存并生效"].invoke()
+            warn.assert_called_once()
+        actions["恢复默认节点"].invoke()
+        app.root.update()
+        self.assertEqual(editor.get("1.0", "end-1c").splitlines(), DEFAULT_EASYTIER_PEERS)
+        self.assertIn("单节点", hint["text"])
+        self.assertTrue(actions["保存并生效"].winfo_ismapped())
+        app.host.save_settings.assert_not_called()
+        app.root.report_callback_exception.assert_not_called()
+
     def test_unsaved_nodes_retest_theme_and_cancel_without_reconfiguring(self):
         if os.name != "nt":
             self.enterContext(patch.dict(sys.modules, {"input_win": Mock()}))
@@ -157,7 +196,7 @@ class DiagnosticsWindowTests(unittest.TestCase):
             self.assertEqual(captions.count("暂无响应"), 2)
             app._theme = "light"
             app._paint_theme()
-            self.assertEqual(dialog.window["bg"], "#eef2fa")
+            self.assertEqual(dialog.window["bg"], "#f3f6fc")
             started = threading.Event()
 
             def wait_for_cancel(urls, stop):

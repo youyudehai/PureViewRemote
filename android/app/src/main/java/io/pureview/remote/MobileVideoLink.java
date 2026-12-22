@@ -36,7 +36,7 @@ final class MobileVideoLink implements AutoCloseable {
     private DatagramSocket socket;
     private volatile boolean closed;
     private volatile Config requested;
-    private volatile long lost, received;
+    private volatile long lost, received, repaired;
 
     private static final class Config {
         final int generation, codec;
@@ -118,6 +118,7 @@ final class MobileVideoLink implements AutoCloseable {
 
     long lostFrames() { return lost; }
     long receivedFrames() { return received; }
+    long repairedFrames() { return repaired; }
 
     private static long millis() { return System.nanoTime() / 1_000_000L; }
 
@@ -211,8 +212,11 @@ final class MobileVideoLink implements AutoCloseable {
             // also expire a missing reference. Only this thread owns video.
             while (!closed && active == requested) {
                 byte[] frame = video.poll(now);
-                received = video.receivedFrames();
-                lost = video.lostFrames();
+                if (frame != null) {
+                    received = video.receivedFrames();
+                    repaired = video.repairedFrames();
+                }
+                if (lost != video.lostFrames()) lost = video.lostFrames();
                 if (frame == null || closed || active != requested) break;
                 deadline = now + 4000;
                 listener.video(frame, active.generation);

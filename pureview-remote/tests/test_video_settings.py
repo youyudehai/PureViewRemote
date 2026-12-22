@@ -159,6 +159,22 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         await self.host._maybe_stop_pipelines_if_idle()
         self.assertEqual(self.video.config, saved)
 
+    async def test_office_mobile_preset_restores_hq_temporarily_and_keeps_hdr(self):
+        phone = self.only_phone()
+        saved = replace(self.cfg.video)
+        before = self.path.read_bytes()
+        self.video.config = replace(saved, codec="h264", width=1920, height=1080, hdr_mode="sdr")
+        quality = dict(codec="hevc", preset="hq", chroma="420", width=0, height=0, fps=60,
+                       bitrate_mbps=30, gop_seconds=1, auto_bitrate=False)
+        expected = replace(self.video.config, **quality)
+        request = dict(type="set_video", mobile_preset=True, persist=True, **quality,
+                       hdr_mode="off", monitor_index=3, capture_backend="testsrc")
+        await self.host._handle_json_message(phone, json.dumps(request), phone.ws)
+        self.video.restart.assert_awaited_once_with(expected)
+        self.assertEqual(self.video.config, expected)
+        self.assertEqual(self.cfg.video, saved)
+        self.assertEqual(self.path.read_bytes(), before)
+
     async def test_mobile_udp_cursor_preset_does_not_relax_auto_rate_guards(self):
         phone = self.only_phone(mobile=Mock(ready=True))
         saved = replace(self.cfg.video)

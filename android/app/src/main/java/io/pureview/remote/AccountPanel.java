@@ -411,13 +411,13 @@ final class AccountPanel {
         } else signInOptions();
 
         LinearLayout actions = page.card();
-        page.link(actions, online ? "切换账号与登录设置" : "高级登录设置", theme.ink, this::configure);
+        page.link(actions, R.drawable.home_account, online ? "切换账号与登录设置" : "高级登录设置", theme.ink, this::configure);
         if (!online) {
-            page.link(actions, files ? "重新选择文件" : "导入 OneDrive 文件", theme.ink, this::pick);
-            if (files) page.link(actions, "取消关联", theme.warning, this::remove);
+            page.link(actions, R.drawable.home_cloud, files ? "重新选择文件" : "导入 OneDrive 文件", theme.ink, this::pick);
+            if (files) page.link(actions, R.drawable.home_logout, "取消关联", theme.warning, this::remove);
         }
-        page.link(actions, "内置组网与开源许可", theme.ink, ui::license);
-        if (online) page.link(actions, "退出登录", theme.warning, this::remove);
+        page.link(actions, R.drawable.home_info, "内置组网与开源许可", theme.ink, ui::license);
+        if (online) page.link(actions, R.drawable.home_logout, "退出登录", theme.warning, this::remove);
     }
 
     private void fileOption() {

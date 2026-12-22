@@ -1,8 +1,12 @@
 package io.pureview.remote;
 
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.text.Layout;
 import android.view.Gravity;
@@ -11,6 +15,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -21,6 +26,8 @@ import static io.pureview.remote.MainActivity.*;
 
 /** In-app overlay only. Outside the handle, a closed deck never consumes desktop touches. */
 final class RemoteDeck extends FrameLayout {
+    static final int COBALT = 0xff315be9, SKY = 0xff8dabff, INK = 0xff101d38;
+    private static final int KEY = 0xff23365a, TRACK = 0xff0b1730;
     private final MainActivity ui;
     private final DockAnchor anchor = new DockAnchor();
     private final Handle handle;
@@ -40,28 +47,35 @@ final class RemoteDeck extends FrameLayout {
         this.ui = ui;
         SessionPreferences.loadAnchor(ui, anchor);
         this.onOpen = onOpen;
-        panelWidth = ui.dp(340);
+        panelWidth = ui.dp(352);
         setMotionEventSplittingEnabled(false);
         handle = new Handle();
         addView(handle, ui.dp(48), ui.dp(48));
         panel = ui.stack(true);
         panel.setClickable(true);
-        panel.setPadding(ui.dp(14), ui.dp(4), ui.dp(14), ui.dp(8));
-        GradientDrawable shade = ui.shape(0xfa10192b, 22);
-        shade.setStroke(ui.dp(1), 0xff364662);
-        panel.setBackground(shade);
+        panel.setPadding(ui.dp(14), ui.dp(5), ui.dp(14), ui.dp(6));
+        panel.setBackground(surface(ui));
         panel.setVisibility(GONE);
         addView(panel, new LayoutParams(panelWidth, WRAP, Gravity.RIGHT | Gravity.CENTER_VERTICAL));
 
         LinearLayout header = ui.stack(false);
-        ui.share(header, ui.label("远程控制", 18, WHITE, true));
-        TextView end = ui.button("断开", 0xff482937, 0xffffb5b9, disconnect);
+        TextView name = ui.label("远程控制", 18, WHITE, true);
+        name.setCompoundDrawablesRelative(icon(R.drawable.home_devices, 23, SKY), null, null, null);
+        name.setCompoundDrawablePadding(ui.dp(8));
+        name.setPadding(ui.dp(5), 0, 0, 0);
+        ui.share(header, name);
+        TextView end = ui.button("断开", 0xff42283f, 0xffffb4bf, disconnect);
+        end.setCompoundDrawablesRelative(icon(R.drawable.remote_disconnect, 16, 0xffffb4bf), null, null, null);
+        end.setCompoundDrawablePadding(ui.dp(5));
+        end.setTextSize(14);
         end.setMinHeight(ui.dp(40));
         header.addView(end);
-        TextView close = ui.button("×", 0, FADED, this::dismiss);
-        close.setTextSize(23);
+        ImageButton close = new ImageButton(ui);
+        close.setImageDrawable(icon(R.drawable.remote_close, 24, FADED));
+        close.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), ui.shape(0, 14), null));
+        close.setOnClickListener(v -> dismiss());
         close.setContentDescription("收起面板");
-        header.addView(close, ui.dp(46), ui.dp(48));
+        header.addView(close, ui.dp(48), ui.dp(48));
         ui.add(panel, header, 0);
         scroll = new ScrollView(ui);
         scroll.setScrollbarFadingEnabled(false);
@@ -69,8 +83,10 @@ final class RemoteDeck extends FrameLayout {
         LinearLayout body = ui.stack(true);
         scroll.addView(body, FILL, WRAP);
         ui.add(panel, scroll, 0);
-        summary = ui.label("", 13, 0xffbcd0ef, false);
-        summary.setPadding(ui.dp(2), 0, 0, ui.dp(2));
+        summary = ui.label("", 13, 0xffb8cbef, false);
+        summary.setIncludeFontPadding(false);
+        summary.setPadding(ui.dp(5), 0, 0, ui.dp(3));
+        summary.setFontFeatureSettings("tnum");
         ui.add(body, summary, 0);
         tools = ui.stack(true);
         tools.setVisibility(GONE);
@@ -85,6 +101,21 @@ final class RemoteDeck extends FrameLayout {
             return insets;
         });
         bounds(0, 0, 0, 0);
+    }
+
+    static GradientDrawable surface(MainActivity ui) {
+        GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff1a2f57, INK, 0xff0f1a30});
+        shade.setCornerRadius(ui.dp(22));
+        shade.setStroke(ui.dp(1), 0xff3a5278);
+        return shade;
+    }
+
+    private Drawable icon(int id, int size, int color) {
+        Drawable glyph = ui.getDrawable(id).mutate();
+        glyph.setTint(color);
+        glyph.setBounds(0, 0, ui.dp(size), ui.dp(size));
+        return glyph;
     }
 
     void installPad(QuickPad.Actions actions) {
@@ -182,7 +213,7 @@ final class RemoteDeck extends FrameLayout {
         p.gravity = (anchor.right() ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL;
         // Keep the shortcuts within reach on a landscape phone. The body still
         // scrolls on shorter windows and when the user increases the font scale.
-        int caption = MeasureSpec.getSize(h) - safeTop - safeBottom < ui.dp(470) ? GONE : VISIBLE;
+        int caption = MeasureSpec.getSize(h) - safeTop - safeBottom < ui.dp(480) ? GONE : VISIBLE;
         for (TextView label : labels) label.setVisibility(caption);
         if (quickPad != null && shortcuts)
             quickPad.position(anchor.right(), safeLeft, safeTop, safeRight, safeBottom);
@@ -200,7 +231,13 @@ final class RemoteDeck extends FrameLayout {
         }
     }
 
-    void authenticated() { tools.setVisibility(VISIBLE); }
+    void authenticated() {
+        tools.setVisibility(VISIBLE);
+        GradientDrawable dot = ui.shape(MINT, 4);
+        dot.setBounds(0, 0, ui.dp(7), ui.dp(7));
+        summary.setCompoundDrawablesRelative(dot, null, null, null);
+        summary.setCompoundDrawablePadding(ui.dp(7));
+    }
 
     private void open() {
         if (expanded || editing()) return;
@@ -208,7 +245,7 @@ final class RemoteDeck extends FrameLayout {
         expanded = true;
         redrawPad();
         setClickable(true);
-        setBackgroundColor(0x54040a14);
+        setBackgroundColor(0x59050e21);
         handle.setVisibility(INVISIBLE);
         panel.setVisibility(VISIBLE);
         scroll.scrollTo(0, 0);
@@ -233,14 +270,21 @@ final class RemoteDeck extends FrameLayout {
         return row;
     }
 
+    LinearLayout choices() {
+        LinearLayout group = row();
+        group.setBackground(ui.shape(TRACK, 14));
+        return group;
+    }
+
     void label(String text) {
-        TextView caption = ui.label(text, 12, FADED, false);
+        TextView caption = ui.label(text, 12, SKY, true);
+        caption.setPadding(ui.dp(5), 0, 0, 0);
         labels.add(caption);
         ui.add(tools, caption, 10);
     }
 
     TextView button(LinearLayout row, String label, Runnable action) {
-        TextView button = ui.button(label, SURFACE, WHITE, () -> {
+        TextView button = ui.button(label, row.getBackground() == null ? KEY : 0, WHITE, () -> {
             if (dismiss()) action.run();
         });
         button.setTextSize(14);
@@ -250,10 +294,28 @@ final class RemoteDeck extends FrameLayout {
         return button;
     }
 
+    TextView tool(LinearLayout row, String label, int drawable, Runnable action) {
+        TextView button = button(row, label, action);
+        button.setCompoundDrawables(null, icon(drawable, 21, SKY), null, null);
+        button.setCompoundDrawablePadding(ui.dp(2));
+        button.setIncludeFontPadding(false);
+        button.setTextSize(12);
+        button.setPadding(0, ui.dp(4), 0, ui.dp(4));
+        return button;
+    }
+
     void selected(TextView button, boolean active) {
+        if (button.isSelected() == active) return;
         button.setSelected(active);
         button.setTextColor(active ? 0xffffffff : WHITE);
-        button.setBackground(ui.shape(active ? 0xff475bdd : SURFACE, 13));
+        if (button.getCompoundDrawables()[1] != null) {
+            button.getCompoundDrawables()[1].setTint(active ? 0xffffffff : SKY);
+        }
+        boolean grouped = ((View) button.getParent()).getBackground() != null;
+        GradientDrawable fill = ui.shape(active ? COBALT : grouped ? 0 : KEY, 11);
+        if (active) fill.setStroke(ui.dp(1), 0xff597eff);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
+                grouped ? new InsetDrawable(fill, ui.dp(3)) : fill, null));
     }
 
     private final class Handle extends View {
@@ -273,12 +335,12 @@ final class RemoteDeck extends FrameLayout {
         @Override protected void onDraw(Canvas canvas) {
             float d = getWidth() / 48f;
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xff10192b);
-            canvas.drawCircle(24*d, 24*d, 20*d, paint);
+            paint.setColor(INK);
+            canvas.drawRoundRect(3*d, 3*d, 45*d, 45*d, 15*d, 15*d, paint);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(1.3f*d);
-            paint.setColor(0xff91aaf3);
-            canvas.drawCircle(24*d, 24*d, 20*d, paint);
+            paint.setColor(SKY);
+            canvas.drawRoundRect(3*d, 3*d, 45*d, 45*d, 15*d, 15*d, paint);
             paint.setStrokeWidth(2*d);
             paint.setStrokeCap(Paint.Cap.ROUND);
             for (int line = 0; line < 3; line++) {

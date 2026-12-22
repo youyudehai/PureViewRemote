@@ -1,7 +1,6 @@
 package io.pureview.remote;
 
 import android.content.res.ColorStateList;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
@@ -28,7 +27,7 @@ final class AccountPage extends ScrollView {
         theme = ui.theme();
         setVerticalScrollBarEnabled(false);
         content = ui.stack(true);
-        content.setPadding(ui.dp(20), ui.dp(14), ui.dp(20), ui.dp(24));
+        content.setPadding(ui.dp(18), ui.dp(14), ui.dp(18), ui.dp(24));
         addView(content, new FrameLayout.LayoutParams(FILL, WRAP));
     }
 
@@ -54,20 +53,22 @@ final class AccountPage extends ScrollView {
 
     LinearLayout card() {
         LinearLayout card = ui.stack(true);
-        card.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(16));
-        GradientDrawable border = ui.shape(theme.paper, 20);
-        border.setStroke(ui.dp(1), theme.edge);
-        card.setBackground(border);
+        card.setPadding(ui.dp(18), ui.dp(12), ui.dp(18), ui.dp(14));
+        card.setBackground(ui.sheet());
         ui.add(content, card, 14);
         return card;
     }
 
     void accountStatus(LinearLayout card, boolean loggedIn, boolean available, String directory, int devices) {
         LinearLayout row = ui.stack(false);
-        ui.share(row, ui.label("微软账号", 18, theme.ink, true));
+        TextView title = ui.label("微软账号", 18, theme.ink, true);
+        title.setCompoundDrawablesRelativeWithIntrinsicBounds(ui.icon(R.drawable.home_cloud, theme.accent),
+                null, null, null);
+        title.setCompoundDrawablePadding(ui.dp(10));
+        ui.share(row, title);
         String state = !loggedIn ? "未登录" : available ? "已登录" : "已保存登录信息";
-        TextView badge = ui.label(state, 13, loggedIn ? theme.accent : theme.muted, true);
-        badge.setBackground(ui.shape(loggedIn ? theme.tint : theme.background, 10));
+        TextView badge = ui.label(state, 13, loggedIn && available ? theme.online : theme.muted, true);
+        badge.setBackground(ui.shape(loggedIn && available ? theme.positive : theme.background, 16));
         badge.setPadding(ui.dp(10), ui.dp(5), ui.dp(10), ui.dp(5));
         row.addView(badge);
         ui.add(card, row, 3);
@@ -77,18 +78,21 @@ final class AccountPage extends ScrollView {
         }
     }
 
-    void link(LinearLayout group, String title, int color, Runnable click) {
+    void link(LinearLayout group, int icon, String title, int color, Runnable click) {
         if (group.getChildCount() > 0) {
             View divider = new View(ui);
             divider.setBackgroundColor(theme.edge);
             group.addView(divider, FILL, ui.dp(1));
         }
         LinearLayout row = ui.stack(false);
-        row.setMinimumHeight(ui.dp(50));
-        row.setFocusable(true);
+        row.setMinimumHeight(ui.dp(56));
         row.setOnClickListener(v -> click.run());
+        row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x183c5bff), ui.shape(theme.paper, 10), null));
         TextView button = ui.button(title, theme.paper, color, click);
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                ui.icon(icon, color == theme.warning ? color : theme.accent), null, null, null);
+        button.setCompoundDrawablePadding(ui.dp(12));
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         button.setPadding(0, ui.dp(6), ui.dp(6), ui.dp(6));
         ui.share(row, button);

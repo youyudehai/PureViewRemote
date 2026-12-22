@@ -18,9 +18,9 @@ FIELD = "#0d1525"
 INK = "#f1f5ff"
 SECONDARY = "#9daec8"
 BLUE = "#96b7ff"
-PRIMARY = "#5363e8"
+PRIMARY = "#315be9"
 ACTIVE = "#2a3856"
-HERO = "#20346a"
+HERO = "#17388e"
 
 
 def scale(widget):
@@ -45,55 +45,73 @@ def _rounded(size, radius, fill, edge, outside):
     return im
 
 
-@lru_cache(maxsize=3)
-def _art(width, height):
-    """A satellite display with orbital paths, drawn entirely from local primitives."""
-    s = 3
-    w, h = width * s, height * s
-    im = Image.new("RGB", (w, h), HERO)
-    d = ImageDraw.Draw(im)
+# Sky, horizon, distant range, shaded ridge, foreground, water, moonlight.
+_LANDSCAPES = (
+    ("#133785", "#7cddff", "#479ede", "#2672c6", "#12316d", "#327adc", "#e0ffff"),
+    ("#0b405c", "#83f5df", "#32bfb0", "#138094", "#0a415a", "#238d95", "#e1fff8"),
+    (HERO, "#8bbfff", "#7295fa", "#3964d4", "#102761", "#507df1", "#e3fdff"),
+    ("#432c86", "#ffc5bd", "#be88dd", "#7c57ce", "#372373", "#9366d9", "#fff2de"),
+)
 
-    def xy(x, y):
-        return round(x * w / 200), round(y * h / 140)
 
-    def box(a, b, c, e):
-        return (*xy(a, b), *xy(c, e))
+@lru_cache(maxsize=8)
+def _art(width, height, scene=2):
+    """Local vector landscape. A fixed aspect keeps the moon round on resize."""
+    sky, mist, far, ridge, shore, water, light = _LANDSCAPES[scene]
+    w, h = 540, 300
+    horizon = 207
+    im = Image.new("RGB", (w, h), sky)
+    ramp = Image.linear_gradient("L")
+    for y, end, a, b in ((0, horizon, sky, mist), (horizon, h, mist, water)):
+        size = (w, end - y)
+        im.paste(Image.composite(Image.new("RGB", size, b), Image.new("RGB", size, a),
+                                 ramp.resize(size)), (0, y))
+    d = ImageDraw.Draw(im, "RGBA")
+    cx, cy = (341, 74) if scene != 3 else (370, 85)
+    for radius, opacity in ((103, 8), (81, 14), (61, 23), (47, 42), (36, 255)):
+        d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=light + f"{opacity:02x}")
+    for i in range(43):
+        x, y = (23 + i * 149) % w, (31 + i * i * 13) % 115
+        r = 2 if i % 5 == 0 else 1
+        d.ellipse((x-r, y-r, x+r, y+r), fill=light + "bb")
+    for x, y in ((272, 58), (473, 33)):
+        d.polygon([(x, y - 8), (x+2, y-2), (x+7, y), (x+2, y+2), (x, y+8),
+                   (x-2, y+2), (x-7, y), (x-2, y-2)], fill=light)
+    for x, y, length in ((154, 76, 61), (350, 95, 71), (443, 70, 42)):
+        d.line((x, y, x+length, y-3), fill=light + "75", width=2)
 
-    for i in range(115, 0, -1):
-        t = (1 - i / 115) ** 1.5
-        d.ellipse(
-            box(139 - i, 57 - i, 139 + i, 57 + i),
-            fill=(32 + round(56 * t), 52 + round(53 * t), 106 + round(127 * t)),
-        )
-    for i in (60, 82, 102):
-        d.ellipse(box(130 - i, 62 - i, 130 + i, 62 + i), outline="#3f5596", width=s)
-    for y in (109, 117):
-        d.ellipse(box(49, y - 13, 187, y + 12), outline="#546ec4", width=s)
-    d.ellipse(box(75, 98, 160, 118), fill="#182d65")
-    for x, y, r in ((59, 36, 3), (177, 32, 2), (49, 95, 2), (158, 122, 2), (35, 64, 1)):
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill="#84defa")
+    def range_layer(points, color):
+        d.polygon([(0, horizon), *points, (w, horizon)], fill=color)
 
-    def poly(points, color):
-        d.polygon([xy(*p) for p in points], fill=color)
-
-    poly([(98, 104), (131, 99), (147, 106), (110, 112)], "#829ae9")
-    poly([(112, 83), (128, 81), (128, 105), (112, 107)], "#5672c4")
-    poly([(118, 87), (128, 86), (128, 105), (118, 106)], "#c5daff")
-    poly([(72, 33), (163, 19), (170, 24), (170, 84), (77, 99), (71, 94)], "#9fbaff")
-    poly([(77, 38), (170, 24), (170, 84), (77, 99)], "#394e98")
-    poly([(80, 40), (167, 27), (167, 80), (80, 94)], "#152b67")
-    for k in range(22):
-        points = [
-            xy(x, 60 - (x - 80) * 0.15 + 10 * math.sin(x / 14 + k / 20) + k * 0.77) for x in range(81, 167)
-        ]
-        d.line(points, fill=(87 + k * 5, 230 - k * 6, 253), width=max(1, s // 2))
-    poly([(136, 65), (158, 73), (149, 78), (154, 89), (148, 91), (143, 81), (137, 88)], "#f0fbff")
-    # Feather the right edge of the painted halo into the device card.
-    for i in range(24 * s):
-        alpha = (24 * s - i) / (24 * s)
-        tint = ImageDraw.Draw(im, "RGBA")
-        tint.line((w - 1 - i, 0, w - 1 - i, h), fill=(32, 52, 106, int(alpha * 255)))
+    range_layer([(0, 100), (116, 139), (205, 94), (262, 133), (287, 122), (350, 151),
+                 (410, 117), (433, 119), (490, 77), (540, 120)], far)
+    d.polygon([(457, 102), (490, 77), (520, 103), (494, 92), (489, 98), (481, 95)], fill=light+"b0")
+    range_layer([(0, 123), (135, 87), (233, 153), (253, 151), (367, 203),
+                 (429, 160), (454, 155), (540, 103)], ridge)
+    range_layer([(0, 140), (90, 123), (164, 170), (213, 178), (307, 207),
+                 (376, 207), (429, 190), (465, 187), (540, 141)], shore)
+    for i in range(21):
+        y = horizon + 3 + i*4
+        x = cx + round(14 * math.sin(i * 2))
+        r = 7 + (i * 13) % 40
+        d.line((x - r, y, x + r, y), fill=light+"bf", width=2)
+        x = (i * 179) % w
+        d.line((x, y, x+54, y), fill=water+"9c", width=2)
+    d.polygon([(w, 202), (493, 235), (457, 244), (401, 278), (287, 300), (w, h)], fill=shore)
+    for x, y, height_px in ((482, 243, 83), (517, 246, 136), (442, 268, 49), (465, 257, 58)):
+        for i in range(3):
+            base = y - (2-i)*height_px//4
+            r = height_px * (i+3)//24
+            d.polygon([(x-r, base), (x, base-height_px//2), (x+r, base)], fill=shore)
     return im.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def device_icon(parent, did, size=40):
+    # Match DeviceArt.forDevice on Android using the Java hash of the ASCII ID.
+    key = 0
+    for digit in did:
+        key = (31 * key + ord(digit)) & 0xffffffff
+    return icon(parent, "device" + str((key ^ (key >> 16)) & 3), size=size)
 
 
 class Surface(tk.Canvas):
@@ -121,13 +139,18 @@ class Surface(tk.Canvas):
             return
         im = _rounded((w, h), self._radius, self["bg"], themed(self, self._edge), themed(self, self._outside))
         if self._hero:
-            # Keep the entire illustration to the right of the device code
-            # when the launcher shares its width with the sidebar.
+            # Tk text occupies an opaque rectangle. Feather the scenery to
+            # the right of that block without distorting it at narrow widths.
             occupied = max((child.winfo_reqwidth() for child in self.winfo_children()), default=0)
-            aw = min(round(h * 1.44), int(w * 0.47), w - occupied - 2 * self._radius)
+            aw = min(round(h * 1.8), w - occupied - self._radius - 3)
             if aw > 40:
-                ah = min(h - 4, aw)
-                im.paste(_art(aw, ah), (w - aw - self._radius, (h - ah) // 2))
+                scene = _art(round(h * 1.8), h)
+                left = round((scene.width - aw) * 0.63)
+                mask = _rounded((w, h), self._radius, "white", None, "black").convert("L")
+                alpha = Image.linear_gradient("L").transpose(Image.Transpose.ROTATE_90)
+                fade = max(1, aw // 2)
+                mask.paste(alpha.resize((fade, h)), (w-aw, 0))
+                im.paste(scene.crop((left, 0, left+aw, h)), (w - aw, 0), mask.crop((w-aw, 0, w, h)))
         self._photo = ImageTk.PhotoImage(im, master=self)
         self.delete("panel")
         self.create_image(0, 0, image=self._photo, anchor="nw", tags="panel")
@@ -145,7 +168,19 @@ def _symbol(name, size, color):
     def rect(x, y, w, h):
         d.rounded_rectangle((4 * x, 4 * y, 4 * w, 4 * h), 8, outline=color, width=7)
 
-    if name == "screen":
+    if name in ("device0", "device1", "device2", "device3"):
+        scene = int(name[-1])
+        d.rounded_rectangle((0, 0, 95, 95), 24, fill=_LANDSCAPES[scene][0])
+        im.paste(_art(74, 48, scene), (11, 19))
+        d.rounded_rectangle((8, 16, 88, 70), 7, outline="#f4faff", width=5)
+        d.line((36, 80, 60, 80), fill="#f4faff", width=5)
+    elif name == "lock":
+        d.arc((24, 7, 72, 60), 180, 360, fill=color, width=7)
+        line(6, 8, 6, 11)
+        line(18, 8, 18, 11)
+        rect(3, 10, 21, 22)
+        line(12, 14, 12, 18)
+    elif name == "screen":
         rect(2, 3, 22, 17)
         line(12, 16, 12, 21)
         line(7, 21, 17, 21)
@@ -174,6 +209,19 @@ def _symbol(name, size, color):
             line(2, y, x - 3, y)
             line(x + 3, y, 22, y)
             d.ellipse((4 * x - 10, 4 * y - 10, 4 * x + 10, 4 * y + 10), outline=color, width=6)
+    elif name == "game":
+        line(3, 9, 6, 6, 18, 6, 21, 9, 23, 18, 20, 20, 15, 15, 9, 15, 4, 20, 1, 18, 3, 9)
+        line(8, 9, 8, 14)
+        line(5, 11, 11, 11)
+        d.ellipse((57, 42, 66, 51), fill=color)
+        d.ellipse((68, 33, 77, 42), fill=color)
+    elif name == "ultra":
+        line(3, 9, 7, 4, 17, 4, 22, 9, 12, 21, 2, 9, 22, 9)
+        line(8, 9, 12, 4, 16, 9, 12, 20, 8, 9)
+    elif name == "wan":
+        line(3, 20, 3, 16, 6, 16, 6, 20, 3, 20)
+        line(10, 20, 10, 10, 13, 10, 13, 20, 10, 20)
+        line(17, 20, 17, 4, 20, 4, 20, 20, 17, 20)
     elif name == "speed":
         d.arc((6, 11, 90, 95), 146, 394, fill=color, width=7)
         line(4, 19, 20, 19)
@@ -231,6 +279,32 @@ def icon(parent, name, color=BLUE, size=18):
     return _Icon(parent, name, color, size)
 
 
+class Switch(tk.Checkbutton):
+    """Keep Tk's checkbutton state, keyboard handling and native invoke semantics."""
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, indicatoron=False, compound="left", relief="flat", offrelief="flat",
+                         overrelief="flat", padx=3, pady=0, takefocus=True, **kw)
+        self._theme_changed()
+
+    def _theme_changed(self):
+        def track(on):
+            image = Image.new("RGBA", (116, 60))
+            pen = ImageDraw.Draw(image)
+            pen.rounded_rectangle((1, 2, 94, 57), 28, fill=PRIMARY if on else themed(self, "#667595"))
+            left = 48 if on else 8
+            pen.ellipse((left, 9, left+40, 50), fill="white")
+            size = scale(self)
+            return ImageTk.PhotoImage(image.resize((round(33*size), round(17*size)), Image.Resampling.LANCZOS),
+                                      master=self)
+        self._off, self._on = track(False), track(True)
+        self.configure(image=self._off, selectimage=self._on, selectcolor=self["bg"])
+
+    def destroy(self):
+        self._off = self._on = None
+        super().destroy()
+
+
 class Action(tk.Canvas):
     """Keyboard and mouse button with a drawn background and optional line icon."""
 
@@ -250,8 +324,10 @@ class Action(tk.Canvas):
         bold=False,
         padx=12,
         radius=8,
+        stacked=False,
     ):
         self._scale = scale(parent)
+        self._stacked = stacked
         self._font = font.Font(root=parent, family=family, size=size, weight="bold" if bold else "normal")
         self._command, self._over, self._down, self._enabled = command, False, False, True
         self._text, self._fill, self._hover, self._fg, self._symbol = text, fill, hover, fg, symbol
@@ -283,7 +359,7 @@ class Action(tk.Canvas):
 
     def _content_width(self):
         return max(self._font.measure(line) for line in self._text.split("\n")) + (
-            round((23 if self._text else 16) * self._scale) if self._symbol else 0
+            round((23 if self._text else 16) * self._scale) if self._symbol and not self._stacked else 0
         )
 
     def style(self, *, text=None, fill=None, hover=None, fg=None, symbol=None, enabled=None):
@@ -330,14 +406,26 @@ class Action(tk.Canvas):
         color = themed(self, self._fg if self._enabled else "#667595")
         fill = themed(self, self._hover if self._over and self._enabled else self._fill)
         border = themed(self, BLUE) if self.focus_get() is self else None
-        self._bg = ImageTk.PhotoImage(_rounded((w, h), self._radius, fill, border, self["bg"]), master=self)
+        background = _rounded((w, h), self._radius, fill, border, self["bg"])
+        if fill == PRIMARY and w >= h * 2:
+            # Keep the focus ring visible around large primary actions.
+            mask = _rounded((w, h), self._radius, "white", "black" if border else None, "black")
+            ramp = Image.linear_gradient("L").transpose(Image.Transpose.ROTATE_90).resize((w, h))
+            tint = Image.composite(Image.new("RGB", (w, h), "#5342dc"),
+                                   Image.new("RGB", (w, h), "#225dea"), ramp)
+            background.paste(tint, mask=mask.convert("L"))
+        self._bg = ImageTk.PhotoImage(background, master=self)
         self.create_image(0, 0, anchor="nw", image=self._bg)
         x, y = w // 2, h // 2 + int(self._down and self._over)
         if self._symbol:
             n = round(16 * self._scale)
             self._img = ImageTk.PhotoImage(_symbol(self._symbol, n, color), master=self)
-            self.create_image((w - self._content_width() + n) // 2, y, image=self._img)
-            x += round(11.5 * self._scale)
+            if self._stacked:
+                self.create_image(x, y-round(20*self._scale), image=self._img)
+                y += round(11*self._scale)
+            else:
+                self.create_image((w - self._content_width() + n) // 2, y, image=self._img)
+                x += round(11.5 * self._scale)
         if self._text:
             self.create_text(x, y, text=self._text, fill=color, justify="center", font=self._font)
 

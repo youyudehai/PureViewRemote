@@ -4,6 +4,10 @@ import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -38,18 +42,24 @@ final class RemoteSettings {
 
     private void open() {
         LinearLayout header = ui.stack(false);
-        TextView title = ui.label("设置", 23, colors.ink, true);
+        TextView title = ui.label("设置", 22, colors.ink, true);
+        Drawable gear = ui.getDrawable(R.drawable.home_settings).mutate();
+        gear.setTint(colors.accent);
+        title.setCompoundDrawablesRelativeWithIntrinsicBounds(gear, null, null, null);
+        title.setCompoundDrawablePadding(ui.dp(9));
         title.setPadding(ui.dp(5), 0, 0, 0);
         ui.share(header, title);
-        header.addView(ui.button("完成", colors.background, colors.accent, dialog::dismiss));
+        TextView done = ui.button("完成", colors.tint, colors.accent, dialog::dismiss);
+        done.setMinWidth(ui.dp(67));
+        done.setMinHeight(ui.dp(42));
+        header.addView(done);
         ui.add(page, header, 0);
         ScrollView scroll = new ScrollView(ui);
         LinearLayout body = ui.stack(true);
         scroll.addView(body);
         page.addView(scroll, new LinearLayout.LayoutParams(FILL, WRAP, 1f));
         LinearLayout appearance = section(body, "外观");
-        LinearLayout themes = ui.stack(false);
-        themes.setBaselineAligned(false);
+        LinearLayout themes = track();
         for (Theme option : Theme.values()) {
             TextView button = segment(option.text, option == saved.theme, () -> {
                 if (option == saved.theme) return;
@@ -71,35 +81,28 @@ final class RemoteSettings {
         ui.add(session, quality, 0);
         line(session);
         ui.add(session, ui.label("操作方式", 16, colors.ink, true), 13);
-        LinearLayout input = ui.stack(false);
-        input.setBaselineAligned(false);
+        LinearLayout input = track();
         int selected = SessionPreferences.shortcuts(ui) ? 2 : saved.trackpad ? 1 : 0;
         String[] choices = {"直接触控", "触控板", "快捷操作"};
         for (int i = 0; i < choices.length; i++) {
             int index = i;
             ui.share(input, segment(choices[i], selected == i, () -> {
-                if (index == selected) return;
-                SessionPreferences.rememberInput(ui, index == 2 ? saved.trackpad : index == 1, index == 2);
-                dialog.dismiss();
-                show(ui);
+                if (input.getChildAt(index).isSelected()) return;
+                boolean relative = index == 2 ? SessionPreferences.read(ui).trackpad : index == 1;
+                SessionPreferences.rememberInput(ui, relative, index == 2);
+                highlight(input, index);
             }));
         }
         ui.add(session, input, 12);
         ui.add(session, ui.label("指针大小", 16, colors.ink, true), 13);
-        LinearLayout sizes = ui.stack(false);
-        sizes.setBaselineAligned(false);
+        LinearLayout sizes = track();
         String[] sizeNames = {"小", "中", "大"};
         int cursor = SessionPreferences.cursorSize(ui);
         for (int i = 0; i < sizeNames.length; i++) {
             int index = i;
             ui.share(sizes, segment(sizeNames[i], cursor == i, () -> {
                 SessionPreferences.rememberCursorSize(ui, index);
-                for (int j = 0; j < sizes.getChildCount(); j++) {
-                    TextView option = (TextView) sizes.getChildAt(j);
-                    option.setSelected(index == j);
-                    option.setTextColor(index == j ? Color.WHITE : colors.accent);
-                    option.setBackground(ui.shape(index == j ? colors.primary : colors.tint, 13));
-                }
+                highlight(sizes, index);
             }));
         }
         ui.add(session, sizes, 10);
@@ -109,7 +112,7 @@ final class RemoteSettings {
         line(display);
         toggle(display, "显示性能数据", saved.stats, false);
 
-        TextView reset = ui.button("恢复默认设置", colors.background, colors.accent, this::reset);
+        TextView reset = ui.button("恢复默认设置", colors.background, colors.muted, this::reset);
         ui.add(body, reset, 14);
         ui.present(dialog);
         Window window = dialog.getWindow();
@@ -127,8 +130,27 @@ final class RemoteSettings {
         show(ui);
     }
 
+    static LinearLayout qualityTitle(MainActivity ui, String title, String hint, int ink, int muted) {
+        LinearLayout group = ui.stack(true);
+        group.setPadding(ui.dp(24), ui.dp(18), ui.dp(24), ui.dp(8));
+        ui.add(group, ui.label(title, 20, ink, true), 0);
+        ui.add(group, ui.label(hint, 13, muted, false), 4);
+        return group;
+    }
+
+    static void showQuality(MainActivity ui, AlertDialog picker, int surface, int accent) {
+        ui.present(picker);
+        Window window = picker.getWindow();
+        if (window == null) return;
+        int available = ui.getResources().getDisplayMetrics().widthPixels - ui.dp(24);
+        window.setBackgroundDrawable(ui.shape(surface, 22));
+        window.setLayout(Math.min(ui.dp(460), Math.max(1, available)), WRAP);
+        picker.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(accent);
+        picker.getListView().setDivider(null);
+    }
+
     private void chooseQuality() {
-        Mode[] choices = {Mode.ORIGINAL, Mode.SMART, Mode.ECONOMY, Mode.BALANCED, Mode.QHD, Mode.UHD, Mode.COMPATIBLE};
+        Mode[] choices = {Mode.ORIGINAL, Mode.SMART, Mode.OFFICE, Mode.ECONOMY, Mode.BALANCED, Mode.QHD, Mode.UHD, Mode.COMPATIBLE};
         String[] titles = new String[choices.length];
         int selected = 0;
         for (int i = 0; i < choices.length; i++) {
@@ -136,7 +158,8 @@ final class RemoteSettings {
             if (saved.quality == choices[i]) selected = i;
         }
         dialog.dismiss();
-        AlertDialog picker = new AlertDialog.Builder(ui, colors.dialogTheme).setTitle("默认画质")
+        AlertDialog picker = new AlertDialog.Builder(ui, colors.dialogTheme)
+                .setCustomTitle(qualityTitle(ui, "默认画质", "已单独设置过画质的电脑会保留原选择。", colors.ink, colors.muted))
                 .setSingleChoiceItems(titles, selected, (d, which) -> {
                     SessionPreferences now = SessionPreferences.read(ui);
                     new SessionPreferences(now.theme, choices[which], now.trackpad, now.awake, now.stats).save(ui);
@@ -144,15 +167,16 @@ final class RemoteSettings {
                     show(ui);
                 }).setNegativeButton("取消", (d, i) -> show(ui))
                 .setOnCancelListener(d -> show(ui)).create();
-        ui.present(picker);
+        showQuality(ui, picker, colors.paper, colors.accent);
     }
 
     private void reset() {
         dialog.dismiss();
         ui.present(new AlertDialog.Builder(ui, colors.dialogTheme).setTitle("恢复默认设置？")
-                .setMessage("重置本页偏好、鼠标布局和画面显示方式。账号、设备和配对记录都会保留。")
+                .setMessage("重置本页偏好、每台电脑的画质、鼠标布局和显示方式。账号、设备和配对记录都会保留。")
                 .setPositiveButton("恢复", (d, i) -> {
                     SessionPreferences.resetDisplay(ui);
+                    SessionPreferences.resetQuality(ui);
                     SessionPreferences.resetInput(ui);
                     replace(SessionPreferences.DEFAULTS);
                 })
@@ -160,11 +184,30 @@ final class RemoteSettings {
                 .setOnCancelListener(d -> show(ui)).create());
     }
 
-    private TextView segment(String label, boolean selected, Runnable action) {
-        TextView choice = ui.button(label, selected ? colors.primary : colors.tint,
-                selected ? Color.WHITE : colors.accent, action);
-        choice.setTextSize(14);
+    private LinearLayout track() {
+        LinearLayout track = ui.stack(false);
+        track.setBaselineAligned(false);
+        track.setBackground(ui.shape(colors.background, 14));
+        return track;
+    }
+
+    private void style(TextView choice, boolean selected) {
         choice.setSelected(selected);
+        choice.setTextColor(selected ? Color.WHITE : colors.muted);
+        choice.setBackground(new RippleDrawable(ColorStateList.valueOf(0x304d70ff),
+                new InsetDrawable(ui.shape(selected ? colors.primary : Color.TRANSPARENT, 11), ui.dp(3)), null));
+    }
+
+    private void highlight(LinearLayout track, int selected) {
+        for (int i = 0; i < track.getChildCount(); i++) {
+            style((TextView) track.getChildAt(i), selected == i);
+        }
+    }
+
+    private TextView segment(String label, boolean selected, Runnable action) {
+        TextView choice = ui.button(label, 0, colors.muted, action);
+        choice.setTextSize(14);
+        style(choice, selected);
         choice.setPadding(ui.dp(3), ui.dp(7), ui.dp(3), ui.dp(7));
         return choice;
     }
@@ -174,7 +217,9 @@ final class RemoteSettings {
         caption.setPadding(ui.dp(5), 0, 0, 0);
         ui.add(body, caption, 13);
         LinearLayout box = ui.stack(true);
-        box.setBackground(ui.shape(colors.paper, 17));
+        GradientDrawable card = ui.shape(colors.paper, 18);
+        card.setStroke(ui.dp(1), colors.edge);
+        box.setBackground(card);
         box.setPadding(ui.dp(13), ui.dp(10), ui.dp(13), ui.dp(10));
         ui.add(body, box, 7);
         return box;

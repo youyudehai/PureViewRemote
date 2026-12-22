@@ -67,7 +67,7 @@ class AppearanceTests(unittest.TestCase):
             return result
 
         with patch.object(m.asyncio, "run_coroutine_threadsafe", side_effect=run):
-            for mode, bg in (("light", "#eef2fa"), ("dark", m.BG)):
+            for mode, bg in (("light", "#f3f6fc"), ("dark", m.BG)):
                 g.btn_theme.invoke()
                 g.root.update()
                 self.assertEqual(appearance.read_theme(), mode)

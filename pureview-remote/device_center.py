@@ -16,7 +16,7 @@ from appearance import apply_theme, color
 from cloud_directory import new_key
 from cloud_errors import UserSyncError
 from cloud_sync import ACCOUNT_MODES, KEY_MODES, Snapshot, SyncService, retry_delay
-from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface, icon
+from desktop_widgets import BG, BLUE, CARD, FIELD, INK, LINE, PRIMARY, SECONDARY, SOFT, Surface, device_icon, icon
 from device_presence import Presence
 from pairing import format_device_id
 from version_info import MICROSOFT_CLIENT_ID, PRODUCT_NAME, VERSION
@@ -710,9 +710,9 @@ class DeviceCenter:
             msg = "没有匹配的设备" if query else "列表为空。点击「添加本机」即可在其他电脑上看到这台设备。"
             self.caption(self.rows, msg).pack(pady=p(38))
         for did, name in items[self.page * 4:self.page * 4 + 4]:
-            row = Surface(self.rows, radius=10)
+            row = Surface(self.rows, radius=13)
             row.pack(fill="x", pady=(0, p(7)))
-            icon(row, "screen", size=22).pack(side="left", padx=(p(17), p(13)))
+            device_icon(row, did, size=34).pack(side="left", padx=(p(13), p(10)))
             remove = self._button(row, "", partial(self._remove, did), symbol="trash", padx=8,
                                   fill=CARD, fg=SECONDARY)
             remove.pack(side="right", padx=(0, p(10)))
@@ -729,7 +729,7 @@ class DeviceCenter:
                             fg=BLUE, bold=True).pack(side="right", padx=p(3))
             labels = tk.Frame(row, bg=CARD)
             labels.pack(side="left", expand=True, fill="x", pady=p(9))
-            self.caption(labels, name, size=11, bold=True, fg=INK, anchor="w").pack(fill="x")
+            self.caption(labels, name, size=11, bold=True, fg=INK, anchor="w", width=1).pack(fill="x")
             hint = ""
             if not local and self.state.mode != "account_graph":
                 saved = self._recent(did).get("protected_credential")
