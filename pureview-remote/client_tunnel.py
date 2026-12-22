@@ -37,7 +37,8 @@ from udp_proto import C_HELLO, MAGIC, S_HELLO_OK, disable_udp_connreset
 log = logging.getLogger("pureview.client_tunnel")
 
 MESH_TIMEOUT = 30.0
-DIRECT_GRACE = 2.0
+INITIAL_ROUTE_TIMEOUT = 0.45
+DIRECT_RECHECK_WINDOW = 2.0
 
 
 def _client_ip(target: str, previous: str = "") -> str:
@@ -512,7 +513,8 @@ class EasyTierClientTunnel:
         net_name, net_secret = derive_easytier_credentials(self.device_id, mesh_pin)
         self._connect_mesh(core, net_name, net_secret, auto_open_window)
 
-    def _inspect_easytier_progress(self, deadline: float, *, check_connector: bool = True):
+    def _inspect_easytier_progress(self, deadline: float, *, check_connector: bool = True,
+                                   quick_recheck: bool = False):
         def query(command):
             left = deadline - time.monotonic()
             if self._stop_evt.is_set() or left < 0.05:
@@ -520,7 +522,8 @@ class EasyTierClientTunnel:
             return self._query_cli_json(command, timeout=min(left, 1.0))
 
         public, found, direct, summary = inspect_peers(query("peer"), self.remote_ip)
-        adaptive = (self._auth_reported and self._relays is not None and self._relays.adaptive
+        # Early route checks must not count as extra adaptive quality samples.
+        adaptive = (not quick_recheck and self._auth_reported and self._relays is not None and self._relays.adaptive
                     and not check_connector)
         if direct or not found or summary == UNKNOWN_ROUTE:
             self._relay_label = ""
@@ -677,25 +680,23 @@ class EasyTierClientTunnel:
         return "direct" if direct else "relay"
 
     def _mesh_ready(self, auto_open: bool, deadline: float) -> None:
-        # Never hold up a working connection for a long hole-punch attempt.
-        # The same port forward remains valid when EasyTier finds a shorter path.
-        grace = min(deadline, time.monotonic() + DIRECT_GRACE)
-        mode, label = "", UNKNOWN_ROUTE
-        while not self._stop_evt.is_set():
-            _, found, direct, summary = self._inspect_easytier_progress(grace, check_connector=False)
-            if found and summary != UNKNOWN_ROUTE:
-                mode, label = self._route_mode(direct, summary), summary
-            if direct or time.monotonic() >= grace:
-                break
-            self._stop_evt.wait(min(0.45, max(0, grace - time.monotonic())))
+        # UDP HELLO succeeded. Take one bounded snapshot for the initial video
+        # profile, then let the viewer start while EasyTier keeps trying P2P.
         if self._stop_evt.is_set():
             return
+        now = time.monotonic()
+        _, found, direct, summary = self._inspect_easytier_progress(
+            min(deadline, now + INITIAL_ROUTE_TIMEOUT), check_connector=False)
+        if self._stop_evt.is_set():
+            return
+        mode = self._route_mode(direct, summary) if found else ""
+        recheck_until = min(deadline, now + DIRECT_RECHECK_WINDOW) if mode != "direct" else now
         self._channel = RouteChannel()
-        self._set_route(mode, label)
+        self._set_route(mode, summary if mode else UNKNOWN_ROUTE)
         if auto_open and not self.open_window():
             return
         pending = ""
-        next_route_check = time.monotonic() + (0.25 if mode == "relay" else 2.5)
+        next_route_check = time.monotonic() + (2.5 if mode == "direct" else 0.25)
         published = True
         selected = 0
         automatic = True
@@ -732,12 +733,15 @@ class EasyTierClientTunnel:
             if remaining > 0:
                 self._stop_evt.wait(min(0.1, remaining) if self._viewer_proc is not None else remaining)
                 continue
-            _, found, direct, summary = self._inspect_easytier_progress(time.monotonic() + 1, check_connector=False)
+            now = time.monotonic()
+            quick = now < recheck_until and self._mode != "direct"
+            _, found, direct, summary = self._inspect_easytier_progress(
+                now + (INITIAL_ROUTE_TIMEOUT if quick else 1.0), check_connector=False, quick_recheck=quick)
             if not self._viewer_active():
                 return
             if self._relays and self._relays.selected:
                 continue
-            next_route_check = time.monotonic() + 2.5
+            next_route_check = time.monotonic() + (0.45 if quick else 2.5)
             candidate = self._route_mode(direct, summary) if found else ""
             if not candidate or self._stop_evt.is_set():
                 # Clear the last node on a failed snapshot. Preserve the video

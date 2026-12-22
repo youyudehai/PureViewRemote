@@ -1,6 +1,7 @@
 """Personal OneDrive public-client login. The caller protects all cache data."""
 from __future__ import annotations
 
+from copy import deepcopy
 import logging
 from uuid import UUID
 
@@ -12,12 +13,32 @@ from cloud_errors import UserSyncError
 
 
 _AUTHORITY = "https://login.microsoftonline.com/consumers"
+_DISCOVERY_GET = f"GET {_AUTHORITY}/v2.0/.well-known/openid-configuration "
+_discovery = {}
 _PERSONAL_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
 _SCOPE = "Files.ReadWrite.AppFolder"
 _LOGIN_AGAIN = "OneDrive 登录已失效，请重新登录个人 Microsoft 账户。"
 _WRONG_ACCOUNT = "Microsoft 账户与当前设备目录不匹配，请使用原个人账户重新登录。"
 _APP_SETTINGS = "请检查 Microsoft 应用的客户端 ID、个人账户支持、桌面重定向地址和应用文件夹权限。"
 _TEMPORARY = "暂时无法连接 Microsoft 登录服务，请检查网络后重试。"
+
+
+def _remember_discovery(http_cache):
+    """Publish only MSAL's successful public discovery GET and its original expiry."""
+    global _discovery
+    # MSAL 1.40 keeps its expiry index beside the responses. A changed cache
+    # format or any additional request just disables this optimization.
+    if len(http_cache) != 2 or "_index_" not in http_cache:
+        return
+    (key,) = http_cache.keys() - {"_index_"}
+    response = http_cache[key]
+    if (not isinstance(key, str) or not key.startswith(_DISCOVERY_GET)
+            or set(getattr(response, "__dict__", {})) != {"status_code", "text", "headers"}
+            or response.status_code != 200 or not isinstance(response.text, str)):
+        return
+    snapshot = deepcopy(http_cache)
+    snapshot[key].headers = {}  # No cookies or request identifiers between workers.
+    _discovery = snapshot
 
 
 def _access_token(result: dict | None) -> str:
@@ -63,10 +84,15 @@ class MicrosoftLogin:
         cache = msal.SerializableTokenCache()
         if state:
             cache.deserialize(state)
-        return msal.PublicClientApplication(
+        # Workers must never share a mutable cache or a client. Snapshot the
+        # public metadata before OAuth can add account-specific HTTP results.
+        http_cache = deepcopy(_discovery)
+        app = msal.PublicClientApplication(
             client_id, authority=_AUTHORITY, token_cache=cache, timeout=(5, 15),
-            instance_discovery=False, enable_pii_log=False,
+            instance_discovery=False, enable_pii_log=False, http_cache=http_cache,
         )
+        _remember_discovery(http_cache)
+        return app
 
     def sign_in(self) -> None:
         """Open the system browser only in response to an explicit sign-in."""

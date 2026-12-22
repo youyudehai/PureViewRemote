@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import re
@@ -30,6 +30,7 @@ _IDENTITY = account_privacy.IDENTITY
 _INVALID = "账号授权信息无效，请重新发起连接。（AC-DATA）"
 _NETWORK = "暂时无法访问 OneDrive 账号授权文件，请稍后重试。"
 _FIELDS = "id,name,parentReference,eTag,size,file,folder,deleted,remoteItem,shared,createdBy,lastModifiedBy,lastModifiedDateTime"
+_DOWNLOAD = "@microsoft.graph.downloadUrl"
 
 
 def _check_tag(tag: str) -> None:
@@ -44,6 +45,8 @@ class _Entry:
     size: int
     tag: str
     modified: str
+    # A short-lived download URL is sensitive. Never log or persist it.
+    download: str = field(default="", repr=False, compare=False)
 
 
 def _body(response, limit: int) -> bytes:
@@ -69,6 +72,7 @@ class Mailbox:
         self.pool = None
         self._owner = None
         self._pending = None
+        self._select_download = True
 
     @contextmanager
     def _connection(self):
@@ -127,14 +131,24 @@ class Mailbox:
             if (entry.item_id, entry.tag, entry.size) != (meta.item_id, meta.tag, meta.size):
                 raise UserSyncError(graph._CHANGED, retryable=True)
             return entry
-        return _Entry(meta.item_id, meta.size, meta.tag, item.get("lastModifiedDateTime"))
+        link = item.get(_DOWNLOAD)
+        return _Entry(meta.item_id, meta.size, meta.tag, item.get("lastModifiedDateTime"),
+                      link if graph._download_host(link) else "")
 
-    def _lookup(self, session, token, previous="", *, fresh=False) -> _Entry | None:
+    def _lookup(self, session, token, previous="", *, fresh=False, download=False) -> _Entry | None:
         headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity", "Cache-Control": "no-cache"}
         if previous:
             headers["If-None-Match"] = previous
-        with session.request("GET", self._path + "?$select=" + _FIELDS, headers=headers,
+        direct = download and self._select_download
+        fields = _FIELDS + ("," + _DOWNLOAD if direct else "")
+        with session.request("GET", self._path + "?$select=" + fields, headers=headers,
                              stream=True, timeout=(5, 12), allow_redirects=False) as response:
+            if direct and response.status_code == 400:
+                # Some providers reject computed properties in $select.
+                # Retry only the read, once, with the original validator.
+                self._select_download = False
+                response.close()
+                return self._lookup(session, token, previous, fresh=fresh)
             if response.status_code == 404:
                 return None
             if response.status_code == 304 and previous:
@@ -163,7 +177,7 @@ class Mailbox:
             raise UserSyncError(_IDENTITY)
         with self._connection() as (session, token):
             try:
-                meta = self._lookup(session, token, previous)
+                meta = self._lookup(session, token, previous, download=True)
             except _Unchanged:
                 return None
             if meta is None:
@@ -175,6 +189,39 @@ class Mailbox:
             return text, meta.tag
 
     def _download(self, session, token, meta):
+        # Graph can supply the very same preauthenticated CDN link that
+        # /content would return. It is usable only for this verified item.
+        if meta.download:
+            session.cookies.clear()
+            with session.request("GET", meta.download, headers={"Accept-Encoding": "identity"},
+                                 stream=True, timeout=(5, 12), allow_redirects=False) as response:
+                if response.status_code not in (401, 403, 404, 410):
+                    _expect(response, 200, cdn=True)
+                    data = _body(response, meta.size)
+                else:
+                    data = None  # Expired CDN grant. Retry via the original conditional read.
+            session.cookies.clear()
+        else:
+            data = None
+        if data is None:
+            data = self._content(session, token, meta)
+        if len(data) != meta.size:
+            raise UserSyncError(graph._CHANGED, retryable=True)
+        if not data.isascii():
+            raise UserSyncError(_INVALID)
+        text = data.decode("ascii")
+        if not _TEXT.fullmatch(text):
+            raise UserSyncError(_INVALID)
+        # Neither CDN route guarantees If-Match. Recheck version and authorship
+        # before consuming a grant. For requests write() checks before the PUT.
+        if text.startswith("ok|"):
+            current = self._lookup(session, token)
+            if not current or (current.item_id, current.tag, current.size) != (meta.item_id, meta.tag, meta.size):
+                raise UserSyncError(graph._CHANGED, retryable=True)
+        return text
+
+    @staticmethod
+    def _content(session, token, meta):
         url = graph._ITEMS + meta.item_id + "/content"
         headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity", "If-Match": meta.tag}
         for hop in range(2):
@@ -189,23 +236,7 @@ class Mailbox:
                     headers = {"Accept-Encoding": "identity"}
                     continue
                 _expect(response, 200, cdn=bool(hop))
-                data = _body(response, meta.size)
-                if len(data) != meta.size:
-                    raise UserSyncError(graph._CHANGED, retryable=True)
-                if not data.isascii():
-                    raise UserSyncError(_INVALID)
-                text = data.decode("ascii")
-                if not _TEXT.fullmatch(text):
-                    raise UserSyncError(_INVALID)
-                break
-        # The CDN redirect need not honor If-Match. Recheck the version and
-        # authorship of a grant before passing it to the session. For requests
-        # the host does this in write() immediately before the conditional PUT.
-        if text.startswith("ok|"):
-            current = self._lookup(session, token)
-            if not current or (current.item_id, current.tag, current.size) != (meta.item_id, meta.tag, meta.size):
-                raise UserSyncError(graph._CHANGED, retryable=True)
-        return text
+                return _body(response, meta.size)
 
     def _confirm(self, session, token, receipt, text, etag, current):
         # A successful Graph PUT can omit fields. Correlate the receipt to the
@@ -226,7 +257,7 @@ class Mailbox:
             if tag == etag:
                 raise UserSyncError(_RECEIPT)
         account_privacy.actors(receipt, self._owner)
-        saved = self._lookup(session, token)
+        saved = self._lookup(session, token, download=True)
         if not saved or item_id != saved.item_id or saved.tag == etag:
             raise UserSyncError(_RECEIPT)
         content = self._download(session, token, saved)

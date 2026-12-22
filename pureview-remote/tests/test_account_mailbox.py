@@ -234,6 +234,55 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(self.check(4, "GET", FILE + "/content")["headers"]["If-Match"], TWO)
         self.check(5, "GET", DOWNLOAD.split("?")[0])
 
+    def test_inline_download_skips_redirect_without_sending_graph_credentials(self):
+        direct = {"@microsoft.graph.downloadUrl": DOWNLOAD}
+        self.request.side_effect = [info(ASK, eTag=TWO, **direct), reply(ASK.encode())]
+        self.assertEqual(self.box.read(ONE), (ASK, TWO))
+        self.assertEqual(self.request.call_count, 2)
+        self.assertIn("@microsoft.graph.downloadUrl", self.request.call_args_list[0].args[2])
+        self.assertEqual(self.check(0, "GET", PATH)["headers"]["If-None-Match"], ONE)
+        self.check(1, "GET", DOWNLOAD.split("?")[0])
+        self.assertNotIn(DOWNLOAD, repr(vars(self.box)))
+
+    def test_inline_grant_still_rechecks_authors_and_version_after_download(self):
+        for after in (info(OK, eTag=THREE), info(OK, eTag=TWO, lastModifiedBy={"user": {"id": "other"}})):
+            self.request.reset_mock()
+            self.request.side_effect = [info(OK, eTag=TWO, **{"@microsoft.graph.downloadUrl": DOWNLOAD}),
+                                        reply(OK.encode()), after]
+            with self.assertRaises(UserSyncError):
+                self.box.read(ONE)
+            self.check(2, "GET", PATH)
+            self.assertFalse(self.box.file_id)
+
+    def test_unsupported_projection_retries_once_and_preserves_poll_validator(self):
+        self.request.side_effect = [reply(status=400), reply(status=304), reply(status=304)]
+        self.assertIsNone(self.box.read(ONE))
+        self.assertIsNone(self.box.read(ONE))
+        for i in range(3):
+            self.assertEqual(self.check(i, "GET", PATH)["headers"]["If-None-Match"], ONE)
+            self.assertEqual("@microsoft.graph.downloadUrl" in self.request.call_args_list[i].args[2], i == 0)
+
+    def test_unusable_inline_url_falls_back_to_graph_conditional_content(self):
+        for url, intermediate in (("https://untrusted.example.com/data", []), (DOWNLOAD, [reply(status=403)])):
+            self.request.reset_mock()
+            self.request.side_effect = [info(ASK, **{"@microsoft.graph.downloadUrl": url}),
+                                        *intermediate, reply(ASK.encode())]
+            self.assertEqual(self.box.read(), (ASK, ONE))
+            self.assertEqual(self.request.call_count, 2 + len(intermediate))
+            self.assertEqual(self.check(-1, "GET", FILE + "/content")["headers"]["If-Match"], ONE)
+
+    def test_inline_url_does_not_redirect_or_bypass_throttling(self):
+        for status in (302, 429):
+            self.request.reset_mock()
+            self.request.side_effect = [info(ASK, **{"@microsoft.graph.downloadUrl": DOWNLOAD}),
+                                        reply(status=status, Location=DOWNLOAD, **{"Retry-After": "61"})]
+            with self.assertRaises(UserSyncError) as caught:
+                self.box.read()
+            self.assertEqual(self.request.call_count, 2)
+            self.assertNotIn("fake-never-show", str(caught.exception))
+            if status == 429:
+                self.assertEqual(caught.exception.retry_after, 61)
+
     def test_rejects_replacement_and_stale_requests_after_pc_has_been_offline(self):
         self.box.file_id = "A!2"
         for item in (info(ASK, id="replaced"), info(ASK, lastModifiedDateTime=None),

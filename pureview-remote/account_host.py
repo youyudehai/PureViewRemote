@@ -290,9 +290,9 @@ class Monitor:
                                       directory=lambda: session.check(pool))
                 self._ensure_current(service, run)
                 run.ready, run.warning = True, ""
-                # Reuse the conditional GET and pool. Limit idle checks to
-                # fifteen per minute, with provider backoff below on failure.
-                delay = 4
+                # A sleeping host delays every controller, including phones.
+                # One conditional GET at a time, at most 30 idle polls/minute.
+                delay = 2
             except _Changed as error:
                 self.grants.revoke(run.epoch)
                 run.ready, run.warning = False, str(error)

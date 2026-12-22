@@ -29,6 +29,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     private static final String ROOT = DRIVE + "special/approot?$select=id,folder,shared,file,remoteItem,deleted";
     private static final String FIELDS = "?$select=id,name,file,size,eTag,parentReference,folder,shared,"
             + "remoteItem,deleted,createdBy,lastModifiedBy";
+    private static final String DOWNLOAD_URL = "@microsoft.graph.downloadUrl";
     private static final int MAX_METADATA = 32 * 1024;
     private static final int MAX_TEXT = 1024;
     private static final Pattern ASK = Pattern.compile("ask\\|[0-9a-f]{32}\\|[0-9a-f]{64}");
@@ -40,6 +41,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     private String stage = "AC-INIT";
     private Item pending;
     private boolean submitted;
+    private boolean projectUrl = true;
 
     static final class Item {
         final String text, etag;
@@ -81,7 +83,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             if (previous == null || (!previous.isEmpty() && !previous.equals(version))) throw new SyncError(CHANGED);
             if (folder == null) {
                 stage = "AC-ROOT";
-                JSONObject root = metadata(request(ROOT), false);
+                JSONObject root = metadata(request(ROOT));
                 String id = GraphDirectory.itemId(root);
                 String account = GraphPrivacy.rootOwner(root);
                 owner = account != null ? account : probe(id);
@@ -92,7 +94,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             if (item == null) return null;
             Entry file = validate(item);
             if (file.tag.equals(previous)) return null;
-            return download(file);
+            return download(file, item);
         } catch (SyncError | AccountAccess.Failure safe) {
             throw failure(safe.getMessage());
         } catch (IOException network) {
@@ -103,14 +105,26 @@ final class AccountMailbox implements AccountAccess.Mailbox {
     }
 
     private JSONObject lookup(String previous) throws IOException, JSONException {
-        Request.Builder query = request(ITEMS + folder + ":/" + name + FIELDS);
-        if (!previous.isEmpty()) query.header("If-None-Match", previous);
-        return metadata(query, !previous.isEmpty());
+        String url = ITEMS + folder + ":/" + name + FIELDS;
+        boolean conditional = !previous.isEmpty();
+        while (true) {
+            Request.Builder query = request(projectUrl ? url + "," + DOWNLOAD_URL : url);
+            if (conditional) query.header("If-None-Match", previous);
+            Request lookup = query.build();
+            try (Response response = client.newCall(lookup).execute()) {
+                // A rejected optional projection costs one extra GET at most per attempt.
+                if (response.code() != 400 || !projectUrl) return parseMetadata(lookup, response, conditional);
+                projectUrl = false;
+            }
+        }
     }
 
-    private Item download(Entry file) throws IOException, JSONException {
+    private Item download(Entry file, JSONObject item) throws IOException, JSONException {
         stage = "AC-CONTENT";
-        String text = new String(GraphDirectory.download(client, token, file), StandardCharsets.US_ASCII);
+        // Only the just-validated metadata GET can supply a link. Never retain
+        // it on the mailbox or use links from a partial write receipt.
+        byte[] data = GraphDirectory.download(client, token, file, item.opt(DOWNLOAD_URL));
+        String text = new String(data, StandardCharsets.US_ASCII);
         String[] marker = AccountAccess.marker(text);
         if (epoch != null && !epoch.equals(marker[1])) throw new SyncError(CHANGED);
         // A preauthenticated CDN redirect may outlive the Graph version it described.
@@ -133,7 +147,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
             RequestBody body = RequestBody.create(text.getBytes(StandardCharsets.US_ASCII),
                     MediaType.get("application/octet-stream"));
             Request.Builder put = request(ITEMS + itemId + "/content").header("If-Match", version).put(body);
-            JSONObject receipt = metadata(put, false);
+            JSONObject receipt = metadata(put);
             if (abbreviated(receipt)) return confirm(receipt, text);
             Entry saved = validate(receipt);
             if (saved.size != text.length() || saved.tag.equals(version)) throw new SyncError(CHANGED);
@@ -162,13 +176,13 @@ final class AccountMailbox implements AccountAccess.Mailbox {
         if (file.size == ask.length()) {
             if (tag != null && !tag.equals(file.tag)) throw new SyncError(CHANGED);
             // Two concurrent asks have the exact same size. Only accept this attempt's bytes.
-            if (!download(file).text.equals(ask)) throw new SyncError(CHANGED);
+            if (!download(file, item).text.equals(ask)) throw new SyncError(CHANGED);
             return version;
         }
         // The PC may already have replaced our ask with its encrypted response.
         // Buffer the verified item instead of making its version the next conditional GET.
         if (file.size < ask.length() || file.tag.equals(tag)) throw new SyncError(CHANGED);
-        Item reply = download(file);
+        Item reply = download(file, item);
         if (!reply.text.startsWith("ok|" + ask.substring(4) + "|")) throw new SyncError(CHANGED);
         pending = reply;
         return READY;
@@ -211,7 +225,7 @@ final class AccountMailbox implements AccountAccess.Mailbox {
 
     private void recheck(Entry file) throws IOException, JSONException {
         stage = "AC-AUTH";
-        JSONObject item = metadata(request(ITEMS + file.id), false);
+        JSONObject item = metadata(request(ITEMS + file.id));
         Entry live = entry(item, folder, name, file.id);
         if (!live.tag.equals(file.tag) || live.size != file.size) throw new SyncError(CHANGED);
         if (!GraphPrivacy.verified(item, owner)) throw new SyncError(IDENTITY);
@@ -237,13 +251,13 @@ final class AccountMailbox implements AccountAccess.Mailbox {
         String url = ITEMS + directory + ":/" + filename + ":/content?@microsoft.graph.conflictBehavior=fail";
         byte[] bytes = randomHex(random).getBytes(StandardCharsets.US_ASCII);
         RequestBody body = RequestBody.create(bytes, MediaType.get("application/octet-stream"));
-        JSONObject receipt = metadata(client, request(token, url).header("If-None-Match", "*").put(body), false);
+        JSONObject receipt = metadata(client, request(token, url).header("If-None-Match", "*").put(body));
         String id = GraphDirectory.itemId(receipt);
         if (id.equals(directory)) throw new SyncError(INVALID);
         String tag = checkReceipt(receipt, directory, filename, bytes.length);
         String writer = GraphPrivacy.probeWriter(receipt);
         JSONObject item = abbreviated(receipt) || writer == null
-                ? metadata(client, request(token, ITEMS + id), false) : receipt;
+                ? metadata(client, request(token, ITEMS + id)) : receipt;
         Entry created = entry(item, directory, filename, id);
         if (created.size != bytes.length || (tag != null && !tag.equals(created.tag))) throw new SyncError(CHANGED);
         String identity = GraphPrivacy.probeWriter(item);
@@ -268,29 +282,34 @@ final class AccountMailbox implements AccountAccess.Mailbox {
                 .header("Accept-Encoding", "identity").header("Cache-Control", "no-cache");
     }
 
-    private JSONObject metadata(Request.Builder query, boolean conditional) throws IOException, JSONException {
-        return metadata(client, query, conditional);
+    private JSONObject metadata(Request.Builder query) throws IOException, JSONException {
+        return metadata(client, query);
     }
 
-    private static JSONObject metadata(Call.Factory client, Request.Builder query, boolean conditional)
+    private static JSONObject metadata(Call.Factory client, Request.Builder query)
             throws IOException, JSONException {
         Request request = query.build();
         try (Response response = client.newCall(request).execute()) {
-            int status = response.code();
-            if (conditional && status == 304) return null;
-            if (status == 401 || status == 403) throw new SyncError(LOGIN);
-            if (status == 404) throw new SyncError(UNAVAILABLE);
-            if (status == 409 || status == 412) throw new SyncError(CHANGED);
-            if (status == 429 || status >= 500) throw new SyncError("OneDrive 繁忙，请稍后重试。");
-            ResponseBody body = response.body();
-            boolean put = "PUT".equals(request.method());
-            boolean create = put && "*".equals(request.header("If-None-Match"));
-            boolean success = create ? status == 201 : status == 200 || (put && status == 201);
-            if (!success || body == null || body.contentLength() > MAX_METADATA
-                    || !"identity".equalsIgnoreCase(response.header("Content-Encoding", "identity"))
-                    || body.source().request(MAX_METADATA + 1L)) throw new SyncError(INVALID);
-            byte[] bytes = body.source().readByteArray();
-            return new JSONObject(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
+            return parseMetadata(request, response, false);
         }
+    }
+
+    private static JSONObject parseMetadata(Request request, Response response, boolean conditional)
+            throws IOException, JSONException {
+        int status = response.code();
+        if (conditional && status == 304) return null;
+        if (status == 401 || status == 403) throw new SyncError(LOGIN);
+        if (status == 404) throw new SyncError(UNAVAILABLE);
+        if (status == 409 || status == 412) throw new SyncError(CHANGED);
+        if (status == 429 || status >= 500) throw new SyncError("OneDrive 繁忙，请稍后重试。");
+        ResponseBody body = response.body();
+        boolean put = "PUT".equals(request.method());
+        boolean create = put && "*".equals(request.header("If-None-Match"));
+        boolean success = create ? status == 201 : status == 200 || (put && status == 201);
+        if (!success || body == null || body.contentLength() > MAX_METADATA
+                || !"identity".equalsIgnoreCase(response.header("Content-Encoding", "identity"))
+                || body.source().request(MAX_METADATA + 1L)) throw new SyncError(INVALID);
+        byte[] bytes = body.source().readByteArray();
+        return new JSONObject(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
     }
 }

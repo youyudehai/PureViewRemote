@@ -182,7 +182,7 @@ public final class GraphDirectory {
     }
 
     private static JSONObject json(Call.Factory client, String token, String url) throws IOException, JSONException {
-        byte[] bytes = fetch(client, token, url, null);
+        byte[] bytes = fetch(client, token, url, null, null);
         return new JSONObject(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
     }
 
@@ -224,16 +224,31 @@ public final class GraphDirectory {
     }
 
     static byte[] download(Call.Factory client, String token, Entry file) throws IOException {
-        byte[] data = fetch(client, token, ITEMS + file.id + "/content", file);
+        return download(client, token, file, null);
+    }
+
+    static byte[] download(Call.Factory client, String token, Entry file, Object projected) throws IOException {
+        HttpUrl direct = null;
+        if (projected instanceof String) {
+            try {
+                direct = downloadUrl((String) projected);
+            } catch (SyncError unsupported) {
+                // Ignore unsupported hints; the normal /content path enforces the same allowlist.
+            }
+        }
+        byte[] data = fetch(client, token, ITEMS + file.id + "/content", file, direct);
         if (data.length != file.size) throw new SyncError(CHANGED);
         return data;
     }
 
-    private static byte[] fetch(Call.Factory client, String token, String url, Entry file) throws IOException {
+    private static byte[] fetch(Call.Factory client, String token, String url, Entry file, HttpUrl direct)
+            throws IOException {
         if (!url.startsWith(DRIVE)) throw new SyncError(GRAPH);
-        HttpUrl current = HttpUrl.get(url);
+        HttpUrl current = direct != null ? direct : HttpUrl.get(url);
         int limit = file == null ? MAX_PAGE : file.size;
-        for (int hop = 0; hop < 2; hop++) {
+        // -1 is an optional preauthenticated CDN read, 0 is Graph, 1 is its CDN redirect.
+        // Only hop 0 may receive Graph credentials or supply a redirect.
+        for (int hop = direct == null ? 0 : -1; hop < 2; hop++) {
             if (Thread.currentThread().isInterrupted()) throw new SyncError("已取消读取 OneDrive。");
             Request.Builder request = new Request.Builder().url(current).header("Accept-Encoding", "identity");
             if (hop == 0) {
@@ -243,6 +258,11 @@ public final class GraphDirectory {
             }
             try (Response response = client.newCall(request.build()).execute()) {
                 int status = response.code();
+                if (hop < 0 && (status == 401 || status == 403 || status == 404 || status == 410)) {
+                    // An expired hint can fall back once to the immutable ID and original If-Match.
+                    current = HttpUrl.get(url);
+                    continue;
+                }
                 if (status == 302 && hop == 0 && file != null) {
                     if (response.headers("Location").size() != 1) throw new SyncError(DOWNLOAD);
                     current = downloadUrl(response.header("Location"));

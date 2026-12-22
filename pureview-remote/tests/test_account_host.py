@@ -91,7 +91,7 @@ class HostTests(GraphFixture, unittest.TestCase):
         manager._proc = SimpleNamespace(returncode=None)
         self.assertTrue(self.schedule())
         with patch.object(manager, "_query_cli_json") as cli, patch.object(manager, "get_status") as diagnostics:
-            self.assertEqual(self.poll(iterations=2), [0, 4, 4])
+            self.assertEqual(self.poll(iterations=2), [0, 2, 2])
             self.assertTrue(self.monitor.ready)
             manager._proc.returncode = 0
             with self.assertRaises(UserSyncError):
@@ -211,7 +211,7 @@ class HostTests(GraphFixture, unittest.TestCase):
         self.schedule()
         with patch.object(self.store, "read_all",
                           side_effect=[UserSyncError("busy", retry_after=37), self.records.copy()]):
-            self.assertEqual(self.poll(iterations=2), [0, 37, 4])
+            self.assertEqual(self.poll(iterations=2), [0, 37, 2])
         self.assertTrue(self.monitor.ready, self.monitor.warning)
         self.assertEqual(self.box.writes, ["open|" + self.monitor.epoch])
 

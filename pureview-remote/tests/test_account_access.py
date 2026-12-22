@@ -59,7 +59,7 @@ class AccessTests(unittest.TestCase):
         stages = []
         self.assertEqual(self.exchange(progress=stages.append).did, DID)
         self.assertEqual(stages, ["verify", "send", "wait", "confirm"])
-        self.assertEqual([call.args[0] for call in self.cancel.wait.call_args_list], [.5, 1])
+        self.assertEqual([call.args[0] for call in self.cancel.wait.call_args_list], [.4, .6])
 
     def test_verified_response_during_submission_needs_no_extra_wait(self):
         self.assertEqual(self.exchange(ready=True).did, DID)
@@ -170,6 +170,10 @@ class AccessTests(unittest.TestCase):
              self.assertRaisesRegex(UserSyncError, "未及时响应"):
             access.request(self.box, DID, self.cancel)
         self.assertEqual(elapsed, 45)
+        delays = [call.args[0] for call in self.cancel.wait.call_args_list]
+        self.assertLessEqual(max(delays[:7]), 1)
+        self.assertEqual(delays[8:11], [2, 2, 2])
+        self.assertLessEqual(len(delays), 28)
         self.box.write.assert_called_once()
         self.box.reset_mock()
         self.box.read.side_effect = lambda: setattr(self.cancel.is_set, "return_value", True) or (OPEN, '"1"')

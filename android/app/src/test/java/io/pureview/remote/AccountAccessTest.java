@@ -129,7 +129,7 @@ public final class AccountAccessTest {
         assertEquals(0, box.writes);
     }
 
-    @Test public void fastFirstReplyCheckWithoutMorePollingOnTimeout() {
+    @Test public void fastInitialReplyChecksStayWithinFortyFiveSecondPollBudget() {
         int elapsed = 0, checks = 0;
         while (elapsed < AccountAccess.TIMEOUT_MS) {
             int delay = AccountAccess.replyDelayMs(checks);
@@ -138,7 +138,9 @@ public final class AccountAccessTest {
             if (elapsed >= AccountAccess.TIMEOUT_MS) break;
             checks++;
         }
-        assertTrue(AccountAccess.replyDelayMs(0) < 1000);
+        for (int i = 0; i < 5; i++) assertTrue(AccountAccess.replyDelayMs(i) <= 1000);
+        assertEquals(500, AccountAccess.replyDelayMs(0));
+        assertEquals(2500, AccountAccess.replyDelayMs(8));
         assertTrue(checks <= AccountAccess.TIMEOUT_MS / 2000);
     }
 }

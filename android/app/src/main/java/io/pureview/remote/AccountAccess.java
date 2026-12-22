@@ -55,15 +55,16 @@ final class AccountAccess {
         return left;
     }
 
-    // Front-load the checks during a normal connection. Back off for a slow
-    // host so the 45-second deadline never generates more traffic than before.
+    // Keep polling gaps at most a second during the usual host response window.
+    // Back off for slow hosts and keep the 45-second budget below 23 polls.
     static int replyDelayMs(int attempt) {
         return switch (attempt) {
-            case 0 -> 600;
-            case 1 -> 900;
-            case 2 -> 1200;
-            case 3 -> 1500;
-            case 4 -> 1800;
+            case 0 -> 500;
+            case 1 -> 750;
+            case 2, 3, 4 -> 1000;
+            case 5 -> 1250;
+            case 6 -> 1500;
+            case 7 -> 2000;
             default -> 2500;
         };
     }

@@ -122,6 +122,61 @@ class StartupTests(unittest.TestCase):
         self.assertIn("P2P", self.messages[-1][1])
         self.assertEqual(self.client._mode, "direct")
 
+    def test_account_relay_opens_after_one_snapshot_and_upgrades_in_background(self):
+        c = self.client
+        c._account_mode = True
+        c.auth_code, c._account_seed, c._account_mesh = "", "a" * 64, "b" * 24
+        self.probe.return_value = True
+        launches = []
+
+        def open_viewer():
+            launches.append((self.now, c._mode, c._query_cli_json.call_count))
+            return True
+
+        def query(command, **kwargs):
+            self.now += 0.05
+            return [RELAY] if not launches else [DIRECT]
+
+        def wait(pause):
+            if c._mode == "direct":
+                c.cancel()
+                return True
+            return self.wait(pause)
+
+        c.open_window.side_effect = open_viewer
+        c._query_cli_json.side_effect = query
+        c._stop_evt.wait.side_effect = wait
+        c._worker(True)
+        self.discover.assert_not_called()
+        self.probe.assert_called_once()
+        self.assertEqual(launches, [(0.05, "relay", 1)])
+        self.assertEqual(c._query_cli_json.call_count, 3)  # two direct snapshots
+        self.assertEqual(c._mode, "direct")
+        self.assertLess(self.now, 1.0)
+
+    def test_slow_route_lookup_cannot_block_hello_ready_viewer(self):
+        self.probe.return_value = True
+
+        def timeout(command, timeout):
+            self.now += timeout
+            return None
+
+        self.client._query_cli_json.side_effect = timeout
+        self.client._worker(True)
+        self.client.open_window.assert_called_once()
+        self.assertLessEqual(self.now, 0.45)
+        self.assertEqual(self.client._mode, "")
+        self.assertIn(tunnel.UNKNOWN_ROUTE, self.messages[-1][1])
+
+    def test_cancel_during_initial_route_query_does_not_open_viewer(self):
+        self.probe.return_value = True
+        self.client._query_cli_json.side_effect = lambda *a, **kw: self.client.cancel()
+        self.client._worker(True)
+        self.client.open_window.assert_not_called()
+        self.assertFalse(self.client.connected)
+        self.assertEqual(len(self.processes), 1)
+        self.processes[0].terminate.assert_called_once()
+
     def test_relay_is_usable_then_stable_direct_upgrades_without_relaunch(self):
         self.probe.return_value = True
         self.rows = [RELAY, LOCAL]

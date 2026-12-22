@@ -1,8 +1,11 @@
 """Microsoft sign-in with synthetic accounts and no browser or real endpoints."""
+import json
 import logging
+import time
 import unittest
 from unittest.mock import patch
 
+import requests
 from requests.exceptions import ConnectionError
 
 import onedrive_auth as auth
@@ -16,10 +19,61 @@ SCOPE = ["Files.ReadWrite.AppFolder"]
 MARKER = "synthetic-sensitive-value"
 
 
+class DiscoveryTests(unittest.TestCase):
+    """Use the real MSAL HTTP cache against a synthetic public authority."""
+
+    def setUp(self):
+        logger = logging.getLogger("msal")
+        self.addCleanup(logger.setLevel, logger.level)
+        self.enterContext(patch.object(auth, "_discovery", {}))
+        self.send = self.enterContext(patch.object(requests.Session, "request", autospec=True))
+        self.metadata = self.response(200, {
+            "authorization_endpoint": auth._AUTHORITY + "/oauth2/v2.0/authorize",
+            "token_endpoint": auth._AUTHORITY + "/oauth2/v2.0/token",
+        })
+
+    @staticmethod
+    def response(status, data):
+        reply = requests.Response()
+        reply.status_code = status
+        reply._content = json.dumps(data).encode()
+        reply.headers["Set-Cookie"] = MARKER
+        return reply
+
+    def test_repeat_discovery_skips_one_get_without_sharing_credentials_or_post_cache(self):
+        self.send.side_effect = [self.metadata, self.response(400, {"error": MARKER}), self.response(200, {})]
+        first = auth.MicrosoftLogin(APP)._client(json.dumps({"Account": {"first": PERSONAL}}))
+        url = first.authority.token_endpoint
+        self.assertEqual(first.http_client.post(url, data={"code": MARKER}).status_code, 400)
+        second = auth.MicrosoftLogin(APP)._client("")
+        self.assertIsNot(first.token_cache, second.token_cache)
+        self.assertNotIn(PERSONAL["home_account_id"], second.token_cache.serialize())
+        self.assertEqual(second.http_client.post(url, data={"code": MARKER}).status_code, 200)
+        self.assertEqual([c.args[1] for c in self.send.call_args_list], ["GET", "POST", "POST"])
+        discovery_url = auth._AUTHORITY + "/v2.0/.well-known/openid-configuration"
+        self.assertEqual(self.send.call_args_list[0].args[2], discovery_url)
+        self.assertFalse(second.http_client.get(discovery_url).headers)
+
+    def test_failed_fetch_is_not_cached_and_success_expires_on_msals_schedule(self):
+        self.send.side_effect = [ConnectionError(MARKER), self.metadata, self.metadata]
+        with self.assertRaises(ConnectionError):
+            auth.MicrosoftLogin(APP)._client("")
+        self.assertFalse(auth._discovery)
+        now = time.time()
+        auth.MicrosoftLogin(APP)._client("")
+        with patch("time.time", return_value=now + 23 * 3600):
+            auth.MicrosoftLogin(APP)._client("")
+            self.assertEqual(self.send.call_count, 2)
+        with patch("time.time", return_value=now + 25 * 3600):
+            auth.MicrosoftLogin(APP)._client("")
+            self.assertEqual(self.send.call_count, 3)
+
+
 class MicrosoftLoginTests(unittest.TestCase):
     def setUp(self):
         logger = logging.getLogger("msal")
         self.addCleanup(logger.setLevel, logger.level)
+        self.enterContext(patch.object(auth, "_discovery", {}))
         self.container = self.enterContext(patch.object(auth, "_is_inside_docker", return_value=False))
         self.client = self.enterContext(patch.object(auth.msal, "PublicClientApplication", autospec=True))
         self.cache = self.enterContext(patch.object(auth.msal, "SerializableTokenCache", autospec=True))
@@ -39,7 +93,7 @@ class MicrosoftLoginTests(unittest.TestCase):
         self.cache.return_value.deserialize.assert_not_called()
         self.client.assert_called_once_with(
             APP, authority="https://login.microsoftonline.com/consumers", token_cache=self.cache.return_value,
-            timeout=(5, 15), instance_discovery=False, enable_pii_log=False,
+            timeout=(5, 15), instance_discovery=False, enable_pii_log=False, http_cache={},
         )
         options = self.app.acquire_token_interactive.call_args.kwargs
         self.assertEqual(options["scopes"], SCOPE)

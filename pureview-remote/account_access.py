@@ -30,6 +30,9 @@ from pairing import derive_easytier_credentials
 _INVALID = "无法验证同账号连接信息，请核对设备并刷新列表。"
 _CHANGED = "本次同账号连接请求已失效或被替换，请重新连接。"
 _TIMEOUT = "电脑未及时响应。请确认两端已登录同一微软个人账号，且被控服务正在运行。"
+# Only during an outstanding request. Check often through the first few
+# host polling cycles, then resume the two-second interval for offline hosts.
+_REPLY_DELAYS = (0.4, 0.6, 0.8, 1, 1, 1, 1, 1.5)
 _KEY = re.compile("[0-9a-f]{64}")
 _MARKER = re.compile(r"(?:open\|[0-9a-f]{32}|ask\|[0-9a-f]{32}\|[0-9a-f]{64}"
                      r"|ok\|[0-9a-f]{32}\|[0-9a-f]{64}\|[0-9a-f]{64}\|[0-9a-f]{24}\|[A-Za-z0-9_-]{22,768})")
@@ -138,7 +141,8 @@ def request(box, did: str, cancel: Event, progress=None, *, root=None) -> Connec
     stage("wait")
     # A sparse PUT receipt may have already delivered the host's verified
     # reply. Otherwise use short initial checks, backing off to the old rate.
-    delay = 0 if getattr(box, "reply_ready", False) is True else 0.5
+    delays = iter(_REPLY_DELAYS)
+    delay = 0 if getattr(box, "reply_ready", False) is True else next(delays)
     while True:
         if delay:
             cancel.wait(min(delay, remaining()))
@@ -146,7 +150,7 @@ def request(box, did: str, cancel: Event, progress=None, *, root=None) -> Connec
         reply = box.read(submitted)
         remaining()
         if reply is None or reply[0] == ask:
-            delay = min(2.0, delay + 0.5)
+            delay = next(delays, 2)
             continue
         if not reply[1] or reply[1] == submitted:
             raise UserSyncError(_CHANGED)

@@ -25,6 +25,7 @@ public final class AccountMailboxTest {
     private static final String ASK = "ask|" + EPOCH + "|" + "a".repeat(64);
     private static final String OK = "ok|" + ASK.substring(4) + "|" + "b".repeat(64) + "|" + "c".repeat(24)
             + "|fake_cipher-textBBBBBBBB";
+    private static final String URL = "@microsoft.graph.downloadUrl";
     private static final String CDN = "https://my.microsoftpersonalcontent.com:443/file?signature=" + TOKEN;
 
     private static final class Script {
@@ -328,7 +329,7 @@ public final class AccountMailboxTest {
     @Test public void diagnosticsSeparateFolderFileWriteAndPermissionErrors() throws Exception {
         IOException rootError = assertThrows(IOException.class, () -> new Script().response(400, TOKEN).box().read(""));
         IOException fileError = assertThrows(IOException.class, () -> new Script().ok(root())
-                .response(400, TOKEN).box().read(""));
+                .response(400, TOKEN).response(400, TOKEN).box().read(""));
         IOException privacy = assertThrows(IOException.class, () -> new Script().ok(root()
                 .put("shared", new JSONObject().put("owner", owner("Anonymous")))).box().read(""));
         AccountMailbox box = opened().response(400, TOKEN).box();
@@ -339,6 +340,58 @@ public final class AccountMailboxTest {
         assertTrue(fileError.getMessage().contains("AC-FILE"));
         assertTrue(write.getMessage().contains("AC-PUT"));
         assertTrue(privacy.getMessage().contains("AC-USER"));
+    }
+
+    @Test public void projectedDownloadsAvoidTwoGraphRedirectsButStillAuthenticateTheReply() throws Exception {
+        Script script = new Script().ok(root()).ok(file(OPEN, TAG).put(URL, CDN)).ok(OPEN)
+                .ok(file(ASK, ASK_TAG)).ok(file(OK, OK_TAG).put(URL, CDN)).ok(OK).ok(file(OK, OK_TAG));
+        AccountMailbox box = script.box();
+        assertEquals(ASK_TAG, box.write(ASK, box.read("").etag));
+        assertEquals(OK, box.read(ASK_TAG).text);
+        assertEquals(7, script.sent.size());
+        for (int i : new int[]{1, 4}) {
+            assertTrue(script.sent.get(i).url().queryParameter("$select").contains(URL));
+            assertEquals("my.microsoftpersonalcontent.com", script.sent.get(i + 1).url().host());
+        }
+        assertEquals("PUT", script.sent.get(3).method());
+        assertEquals(TAG, script.sent.get(3).header("If-Match"));
+        assertEquals(ASK_TAG, script.sent.get(4).header("If-None-Match"));
+        assertEquals(GraphDirectory.ITEMS + FILE, script.sent.get(6).url().toString());
+    }
+
+    @Test public void unsupportedProjectionRetriesOnlyTheConditionalGetAndOnlyOnce() throws Exception {
+        Script script = opened().ok(file(ASK, ASK_TAG)).response(400, TOKEN)
+                .response(304, "").response(304, "");
+        AccountMailbox box = script.box();
+        box.write(ASK, box.read("").etag);
+        assertNull(box.read(ASK_TAG));
+        assertNull(box.read(ASK_TAG));
+        assertEquals(7, script.sent.size());
+        for (int i = 4; i <= 6; i++) {
+            Request poll = script.sent.get(i);
+            assertEquals(ASK_TAG, poll.header("If-None-Match"));
+            assertEquals(i == 4, poll.url().queryParameter("$select").contains(URL));
+        }
+    }
+
+    @Test public void unsupportedOrExpiredHintsFallBackToVersionBoundContent() throws Exception {
+        for (String hint : new String[]{"https://bad.example/" + TOKEN, "http://files.live.com/file", CDN}) {
+            Script script = new Script().ok(root()).ok(file(OPEN, TAG).put(URL, hint));
+            if (CDN.equals(hint)) script.response(403, TOKEN);
+            script.redirect(CDN).ok(OPEN);
+            assertEquals(OPEN, script.box().read("").text);
+            Request fallback = script.sent.get(script.sent.size() - 2);
+            assertEquals(GraphDirectory.ITEMS + FILE + "/content", fallback.url().toString());
+            assertEquals(TAG, fallback.header("If-Match"));
+        }
+    }
+
+    @Test public void directReadsRejectRedirectsOversizeThrottlingAndChangedVersions() throws Exception {
+        new Script().ok(root()).ok(file(OPEN, TAG).put(URL, CDN)).redirect(CDN).denied();
+        new Script().ok(root()).ok(file(OPEN, TAG).put(URL, CDN)).ok(OPEN + "x").denied();
+        new Script().ok(root()).ok(file(OPEN, TAG).put(URL, CDN)).response(429, TOKEN).denied();
+        new Script().ok(root()).ok(file(OPEN, TAG).put(URL, CDN).put("lastModifiedBy", owner("bob"))).denied();
+        new Script().ok(root()).ok(file(OK, OK_TAG).put(URL, CDN)).ok(OK).ok(file(OK, TAG)).denied();
     }
 
     @Test public void checksAppRootWritersAndWritesOneConditionalPublicRequest() throws Exception {
