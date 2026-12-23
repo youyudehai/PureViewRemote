@@ -25,6 +25,10 @@ public final class VideoDatagramsTest {
         return packets(key, generation, 1, id, sample(id, 1, 12)).get(0);
     }
 
+    static List<byte[]> hevcKeyPackets(byte[] key, int generation, int id) throws GeneralSecurityException {
+        return packets(key, generation, 3, id, sample(id, 3, 2600));
+    }
+
     static byte[] deltaPacket(byte[] key, int generation, int id) throws GeneralSecurityException {
         return packets(key, generation, 0, id, sample(id, 0, 12)).get(0);
     }

@@ -3,6 +3,7 @@ import asyncio
 import hmac
 import json
 import unittest
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from config import AppConfig
@@ -184,6 +185,55 @@ class MobileBridgeTests(MobileBridgeFixture):
         self.host._close_mobile(self.sess)
         await self.host._handle_json_message(self.sess, ping, self.ws)
         self.assertNotIn("mobile_last_id", self.messages()[-1])
+
+    async def test_hdr_restart_publishes_native_idr_once_and_preserves_udp_session(self):
+        path = self.attach()
+        self.sess.mobile_annex_b = True
+        self.video.init_info = self.info
+        await self.host._on_video_init(self.info, {"native_nvenc": True})
+        await self.confirm(path)
+        # A viewer joining an existing stream still needs a clean reference.
+        self.video.request_idr.assert_called_once()
+        await self.phone_frame(1, key=True)
+        self.video.request_idr.reset_mock()
+        self.sess.next_mobile_idr = float("inf")  # Prior encoder remains on cooldown.
+        self.video.init_info = replace(self.info)
+        await self.host._on_video_init(self.video.init_info, {"native_nvenc": True, "backend": "hdr_gpu"})
+        before, after = self.messages()
+        self.assertEqual(after["stream"]["stream_gen"], after["generation"])
+        self.assertNotEqual(before["generation"], after["generation"])
+        self.assertIs(self.sess.mobile, path)
+        await self.phone_frame(2, key=True)
+        self.assertEqual(path.last_id, 2)
+        self.video.request_idr.assert_not_called()
+        for _ in range(2):
+            await self.host._handle_json_message(self.sess, '{"type":"request_keyframe"}', self.ws)
+        self.video.request_idr.assert_called_once()
+
+    async def test_wss_only_hdr_restart_at_same_format_advances_decoder_generation(self):
+        self.prepare_phone_wss()
+        self.sess.last_init = None
+        for backend in ("nvenc_d3d11", "hdr_gpu", "nvenc_d3d11"):
+            self.video.init_info = replace(self.info)
+            await self.host._on_video_init(self.video.init_info, {"native_nvenc": True, "backend": backend})
+        self.assertEqual([msg["stream"]["stream_gen"] for msg in self.messages()], [1, 2, 3])
+        self.assertTrue(all("mobile_recovery" not in msg for msg in self.messages()))
+        self.video.request_idr.assert_not_called()
+        await self.phone_frame(1, key=True)
+        self.assertEqual(self.sess.sent_frames, 1)
+
+    async def test_manual_mobile_hdr_and_420_share_a_single_session_only_restart(self):
+        self.prepare_phone_wss()
+        saved = replace(self.cfg.video)
+        for codec in ("hevc", "h264"):
+            self.video.config.chroma = "444"
+            self.video.restart.reset_mock()
+            request = dict(type="set_video", persist=False, codec=codec, chroma="420", hdr_mode="sdr")
+            await self.host._handle_json_message(self.sess, json.dumps(request), self.ws)
+            expected = replace(self.video.config, codec=codec, chroma="420", hdr_mode="sdr")
+            self.video.restart.assert_awaited_once_with(expected)
+            self.assertIs(self.host.clients[self.ws], self.sess)
+            self.assertEqual(self.cfg.video, saved)
 
     async def test_desktop_and_mobile_convert_once_and_packetize_separately(self):
         path = self.attach()

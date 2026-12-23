@@ -96,6 +96,41 @@ final class VideoFormat {
         }
     }
 
+    // Some device decoders require an explicit configuration at configure()
+    // time even with in-band Annex B. Keep only the headers for a retry, never
+    // the picture. Limit scanning to the prefix of the first key of this stream.
+    VideoFormat withInBandConfig(byte[] key) {
+        if (lengthBytes != -1 || !valid(key) || key[1] != 1) return this;
+        boolean hevc = mime.equals("video/hevc");
+        byte[][] sets = new byte[hevc ? 3 : 2][];
+        int limit = Math.min(key.length, HEADER + MAX_DESCRIPTION);
+        int start = -1, count = 0;
+        for (int i = HEADER + 2; i < limit; i++) {
+            if (key[i] != 1 || key[i - 1] != 0 || key[i - 2] != 0) continue;
+            if (start >= 0) {
+                int end = i - 2;
+                while (end > start && key[end - 1] == 0) end--;
+                if (end - start < (hevc ? 3 : 2)) return this;
+                int type = hevc ? (key[start] >> 1) & 63 : key[start] & 31;
+                int slot = hevc ? type - 32 : type - 7;
+                if (slot >= 0 && slot < sets.length && sets[slot] == null) {
+                    byte[] nal = new byte[4 + end - start];
+                    nal[3] = 1;
+                    System.arraycopy(key, start, nal, 4, end - start);
+                    sets[slot] = nal;
+                    if (++count == sets.length) {
+                        if (!hevc) return new VideoFormat(mime, sets[0], sets[1], -1);
+                        ByteBuffer csd = ByteBuffer.allocate(sets[0].length + sets[1].length + sets[2].length);
+                        for (byte[] set : sets) csd.put(set);
+                        return new VideoFormat(mime, csd.array(), null, -1);
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        return this;
+    }
+
     static boolean valid(byte[] packet) {
         return packet != null && packet.length > HEADER && packet.length <= MAX_PACKET
                 && packet[0] == 1 && (packet[1] & ~1) == 0 && packet[10] >= 0;
@@ -157,6 +192,16 @@ final class VideoFormat {
             bytes = 0;
             drainUntil = 0;
             needsKey = true;
+        }
+
+        // A decoder that failed to start may still have a fresh, unconsumed
+        // keyframe. Otherwise a new decoder cannot use any queued deltas.
+        void forRestart(long now) {
+            Frame first = queue.peekFirst();
+            if (first == null || (first.packet[1] & 1) == 0 || expired(now)) {
+                discard();
+                requests = 0;
+            }
         }
 
         private boolean expired(long now) {

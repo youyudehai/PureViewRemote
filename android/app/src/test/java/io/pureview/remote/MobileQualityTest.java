@@ -262,4 +262,81 @@ public class MobileQualityTest {
             assertArrayEquals(raw, converted.array());
         }
     }
+
+    private static JSONObject hdrMonitor() throws Exception {
+        return new JSONObject().put("device", "display-1").put("index", 0).put("name", "HDR");
+    }
+
+    @Test public void hdrUses420AndOnlyConfirmsAfterConversionOnTheRequestedScreen() throws Exception {
+        MobileVideoState state = new MobileVideoState();
+        state.update(new JSONObject().put("codec", "hevc").put("chroma", "444").put("hdr_mode", "off"),
+                new JSONObject().put("backend", "ddagrab").put("monitor", hdrMonitor()));
+        String display = state.displayKey();
+        assertNotNull(display);
+        JSONObject request = state.toggleHdr(100);
+        assertEquals("420", request.getString("chroma"));
+        assertFalse(request.has("codec"));
+        assertFalse(request.has("width"));
+        assertFalse(request.has("mobile_preset"));
+        state.hdrSent(true);
+        state.update(new JSONObject().put("hdr_mode", "sdr"), null);
+        assertNull(state.confirmedDisplay());
+        state.update(null, new JSONObject().put("backend", "hdr_gpu"));
+        assertEquals(display, state.confirmedDisplay());
+        assertNull(state.confirmedDisplay());
+        assertFalse(state.toggleHdr(101).has("chroma"));
+        state.hdrSent(false);
+        assertNull(state.confirmedDisplay());
+
+        state.hdrSent(true);
+        state.update(null, new JSONObject().put("backend", "hdr_gpu")
+                .put("monitor", hdrMonitor().put("index", 1)));
+        assertNull(state.confirmedDisplay());
+        state.hdrSent(true);
+        state.update(null, new JSONObject().put("backend", "ddagrab").put("hdr_fallback", true));
+        assertNull(state.confirmedDisplay());
+        state.update(null, new JSONObject().put("backend", "hdr_gpu"));
+        assertNull(state.confirmedDisplay());
+    }
+
+    @Test public void hdrRecoveryKeeps4kFirstAndNeverOverwritesPreferences() throws Exception {
+        MobileVideoState state = new MobileVideoState();
+        JSONObject stream = new JSONObject().put("codec", "hvc1").put("width", 3840).put("height", 2160);
+        state.update(new JSONObject().put("hdr_mode", "sdr").put("codec", "hevc").put("fps", 60),
+                new JSONObject().put("backend", "hdr_gpu").put("viewer_count", 2));
+        assertNull(state.recoverHdr(stream));
+        state.update(null, new JSONObject().put("viewer_count", 1));
+        JSONObject avc = state.recoverHdr(stream);
+        assertTrue(avc.getBoolean("mobile_preset"));
+        assertFalse(avc.getBoolean("persist"));
+        assertFalse(avc.has("width"));
+        assertFalse(avc.has("fps"));
+        assertFalse(avc.has("hdr_mode"));
+        assertEquals("h264", avc.getString("codec"));
+        assertEquals("420", avc.getString("chroma"));
+        assertNull(state.recoverHdr(stream));
+        state.update(avc, new JSONObject().put("backend", "hdr_gpu"));
+        stream.put("codec", "avc1");
+        JSONObject smaller = state.recoverHdr(stream);
+        assertEquals(1920, smaller.getInt("width"));
+        assertEquals(1080, smaller.getInt("height"));
+        assertEquals(30, smaller.getInt("fps"));
+        assertFalse(smaller.getBoolean("persist"));
+        assertNull(state.recoverHdr(stream));
+    }
+
+    @Test public void noAutomaticTierChangeForNormalDesktopOrAlreadySmallAvc() throws Exception {
+        MobileVideoState state = new MobileVideoState();
+        JSONObject stream = new JSONObject().put("codec", "avc1").put("width", 720).put("height", 1280);
+        state.update(new JSONObject().put("hdr_mode", "sdr").put("fps", 60),
+                new JSONObject().put("backend", "ddagrab").put("viewer_count", 1));
+        assertNull(state.recoverHdr(stream));
+        state.update(new JSONObject().put("fps", 30), new JSONObject().put("backend", "hdr_gpu"));
+        assertNull(state.recoverHdr(stream));
+        state.update(new JSONObject().put("fps", 60), null);
+        JSONObject retry = state.recoverHdr(stream);
+        assertEquals(720, retry.getInt("width"));
+        assertEquals(1280, retry.getInt("height"));
+        assertEquals(30, retry.getInt("fps"));
+    }
 }

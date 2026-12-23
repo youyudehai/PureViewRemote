@@ -571,7 +571,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     private JSONObject startupPatch(JSONObject patch) throws JSONException {
         patch.put("mobile_preset", true);
-        if (restoreHdr()) patch.put("restore_hdr_monitor", video.monitor());
+        if (restoreHdr()) video.mobileColor(patch).put("restore_hdr_monitor", video.monitor());
         return patch;
     }
 
@@ -732,6 +732,8 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onFirstFrame() {
         active(() -> {
+            String display = video.confirmedDisplay();
+            if (display != null && pc != null) SessionPreferences.rememberHdr(ui, pc.deviceId, display, true);
             stage.removeCallbacks(videoDeadline);
             startStats(false);
             status.setVisibility(View.GONE);
@@ -743,6 +745,15 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
 
     @Override public void onVideoError(String text) {
         active(() -> {
+            try {
+                JSONObject patch = video.recoverHdr(metadata);
+                if (patch != null && socket != null && socket.sendJson(patch)) {
+                    ++qualityTicket;
+                    waitForVideo(patch.has("width") ? "正在保留 SDR 校色，临时降低解码负载…"
+                            : "正在保留 SDR 校色，用 H.264 恢复画面…");
+                    return;
+                }
+            } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
             stage.removeCallbacks(videoDeadline);
             stage.removeCallbacks(statsTick);
             if (videoWidth > 0) title.setText(sourceTitle());
@@ -820,14 +831,17 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
     private void hdrSettings() {
         String action = video.toggleOff() ? "关闭转换" : "转为 SDR";
         ui.present(new AlertDialog.Builder(ui).setTitle("HDR 色彩")
-                .setMessage(video.hdr(elapsedRealtime()) + "\n\n手机会记住这台电脑的转换选择。下次单独连接并检测到同一屏幕开启 HDR 时恢复。切换可能短暂停帧。")
+                .setMessage(video.hdr(elapsedRealtime()) + "\n\n校色画面显示后，手机会记住这块屏幕的选择。下次单独连接且屏幕仍开启 HDR 时恢复。切换可能短暂停帧。")
                 .setPositiveButton(action, (d, which) -> {
                     if (socket == null) return;
                     try {
                         JSONObject patch = video.toggleHdr(elapsedRealtime());
-                        if (patch != null && socket.sendJson(patch) && pc != null)
-                            SessionPreferences.rememberHdr(ui, pc.deviceId, video.displayKey(),
-                                    "sdr".equals(patch.optString("hdr_mode")));
+                        if (patch != null && socket.sendJson(patch)) {
+                            boolean enable = "sdr".equals(patch.optString("hdr_mode"));
+                            video.hdrSent(enable);
+                            if (!enable && pc != null)
+                                SessionPreferences.rememberHdr(ui, pc.deviceId, video.displayKey(), false);
+                        }
                     } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
                 }).setNegativeButton("取消", null).create());
     }
@@ -901,6 +915,7 @@ final class ControlScreen implements TextureView.SurfaceTextureListener, RemoteS
                 // Pointer rendering is negotiated independently for this viewer.
                 patch.remove("draw_mouse");
                 if (preset) startupPatch(patch);
+                else if (video.converting()) video.mobileColor(patch);
                 if (!socket.sendJson(patch)) return;
                 selected = mode;
                 adaptive.reset(elapsedRealtime(), patch.optInt("bitrate_mbps"),

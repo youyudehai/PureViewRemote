@@ -31,6 +31,7 @@ final class MobileVideoLink implements AutoCloseable {
 
     private static final int RETRY_MS = 350;
     private static final int KEEPALIVE_MS = 30_000;
+    private static final int EARLY_MS = 150, EARLY_PACKETS = 1024;
     private static final byte[] C_HELLO = {'P', 'V', 0x05};
     private static final int MAX_PACKET = 1200;
     private final InetSocketAddress destination;
@@ -247,6 +248,8 @@ final class MobileVideoLink implements AutoCloseable {
             throws IOException {
         long sent = millis(), retry = sent + RETRY_MS, deadline = sent + 6000;
         long nextKey = sent, lastSent = sent;
+        ArrayList<byte[]> early = new ArrayList<>();
+        long earlyUntil = 0;
         Config active = null;
         listener.ready();
         while (!closed && millis() < deadline) {
@@ -263,6 +266,7 @@ final class MobileVideoLink implements AutoCloseable {
             if (closed || now >= deadline) return;
             if (latest == null) continue;
             lastSent = keepMeshAlive(link, lastSent, now);
+            if (!early.isEmpty() && now >= earlyUntil) early.clear();
             if (active != latest) {
                 if (active == null) {
                     link.setSoTimeout(15);
@@ -272,10 +276,28 @@ final class MobileVideoLink implements AutoCloseable {
                 // first new reference the usual deadline, once per output.
                 if (video.deliveredId() != 0) deadline = now + 4000;
                 video.configure(latest.generation, latest.codec);
+                // Only mobile_init selects the generation. Reapply all normal
+                // frame validation, authentication and replay checks.
+                for (byte[] bytes : early) video.accept(bytes, bytes.length, now);
+                early.clear();
                 active = latest;
                 nextKey = Math.max(nextKey, now + 300);
             }
-            if (size > 0 && size <= MAX_PACKET) video.accept(packet.getData(), size, now);
+            if (size > 17 && size <= MAX_PACKET) {
+                byte[] data = packet.getData();
+                // An HDR/codec restart can send its keyframe over UDP before
+                // mobile_init arrives on WSS. Hold at most 1.2 MiB of sealed
+                // packets for the next generation without blocking live video.
+                if ((data[4] & 255) == ((active.generation + 1) & 255)
+                        && data[0] == 'P' && data[1] == 'V'
+                        && (data[2] == (byte)0x91 || data[2] == (byte)0x93)
+                        && early.size() < EARLY_PACKETS) {
+                    if (early.isEmpty()) earlyUntil = now + EARLY_MS;
+                    early.add(Arrays.copyOf(data, size));
+                } else {
+                    video.accept(data, size, now);
+                }
+            }
             // A repair can release several dependent frames. An idle tick can
             // also expire a missing reference. Only this thread owns video.
             while (!closed && active == requested) {

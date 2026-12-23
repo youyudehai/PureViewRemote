@@ -282,6 +282,46 @@ public final class MobileVideoLinkTest {
         }
     }
 
+    @Test public void hdrRestartKeepsEarlyKeyAndDeltasUntilControlConfirmsNewCodec() throws Exception {
+        try (Peer peer = new Peer()) {
+            peer.connect();
+            peer.link.configure(255, 1);
+            for (byte[] bytes : VideoDatagramsTest.hevcKeyPackets(KEY, 255, 1)) peer.send(bytes);
+            peer.expect(1);
+            // HDR restart changes codec and wraps generation. UDP wins the
+            // race with mobile_init, followed by an old reordered packet.
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 0, 2));
+            peer.send(VideoDatagramsTest.deltaPacket(KEY, 0, 3));
+            for (byte[] bytes : VideoDatagramsTest.hevcKeyPackets(KEY, 255, 1)) peer.send(bytes);
+            assertNull(peer.frames.poll(40, TimeUnit.MILLISECONDS));
+            peer.link.configure(0, 0);
+            peer.expect(2);
+            peer.expect(3);
+            assertEquals(0, peer.lastGeneration);
+            assertEquals(0, peer.link.lostFrames());
+        }
+    }
+
+    @Test public void earlyPacketsCannotInterruptVideoOrBypassControlAndAuthentication() throws Exception {
+        try (Peer peer = new Peer()) {
+            peer.connect();
+            peer.link.configure(7, 0);
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 7, 1));
+            peer.expect(1);
+            byte[] bad = VideoDatagramsTest.keyPacket(KEY, 8, 3);
+            bad[bad.length - 1] ^= 1;
+            peer.send(bad);
+            for (byte[] bytes : VideoDatagramsTest.hevcKeyPackets(KEY, 8, 4)) peer.send(bytes);
+            peer.send(VideoDatagramsTest.deltaPacket(KEY, 7, 2));
+            peer.expect(2);
+            peer.link.configure(8, 0);
+            assertNull(peer.frames.poll(40, TimeUnit.MILLISECONDS));
+            peer.send(VideoDatagramsTest.keyPacket(KEY, 8, 5));
+            peer.expect(5);
+            assertEquals(3, peer.link.receivedFrames());
+        }
+    }
+
     @Test public void onlyConfiguredGenerationFromConnectedPeerCanDeliverFrames() throws Exception {
         try (Peer peer = new Peer(); DatagramSocket other = new DatagramSocket(0, InetAddress.getByName(LOCAL))) {
             peer.connect();

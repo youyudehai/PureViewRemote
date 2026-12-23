@@ -260,4 +260,51 @@ public class VideoFormatTest {
         assertFalse(frames.offer(packet(11,false,65), 504));
         assertTrue(frames.takeRecovery(504));
     }
+
+    @Test public void annexBRetryUsesOnlyTheCurrentStreamsHeaders() {
+        byte[] raw = packet(1, true, 0,0,1,9,16, 0,0,0,1,103,66,1, 0,0,1,104,60, 0,0,1,101,7);
+        VideoFormat avc = VideoFormat.parse("avc1", new byte[0]).withInBandConfig(raw);
+        assertArrayEquals(new byte[]{0,0,0,1,103,66,1}, avc.csd0);
+        assertArrayEquals(new byte[]{0,0,0,1,104,60}, avc.csd1);
+        ByteBuffer out = ByteBuffer.allocate(raw.length - VideoFormat.HEADER);
+        avc.writeSample(raw, out);
+        assertArrayEquals(Arrays.copyOfRange(raw, VideoFormat.HEADER, raw.length), out.array());
+
+        byte[] sets = b64(HEVC_CSD);
+        byte[] hevcKey = ByteBuffer.allocate(VideoFormat.HEADER + sets.length + 6)
+                .put(packet(1, true)).put(sets).put(new byte[]{0,0,1,38,1,8}).array();
+        VideoFormat hevc = VideoFormat.parse("hvc1", new byte[0]).withInBandConfig(hevcKey);
+        assertArrayEquals(sets, hevc.csd0);
+        assertNull(hevc.csd1);
+        assertSame(hevc, hevc.withInBandConfig(raw));
+    }
+
+    @Test public void missingOrOversizedInBandHeadersNeverBecomeDecoderConfig() {
+        VideoFormat fmt = VideoFormat.parse("avc1", new byte[0]);
+        assertSame(fmt, fmt.withInBandConfig(packet(1, false, 0,0,1,103,1, 0,0,1,104,2, 0,0,1,101)));
+        assertSame(fmt, fmt.withInBandConfig(packet(1, true, 0,0,1,103,66,1, 0,0,1,101,7)));
+        byte[] big = Arrays.copyOf(packet(1, true, 0,0,1,103,66), VideoFormat.MAX_DESCRIPTION + 100);
+        ByteBuffer.wrap(big, big.length - 9, 9).put(new byte[]{0,0,1,104,2, 0,0,1,101});
+        assertSame(fmt, fmt.withInBandConfig(big));
+        VideoFormat mp4 = VideoFormat.parse("avc1", b64(AVC));
+        assertSame(mp4, mp4.withInBandConfig(packet(1, true, 0,0,1,103,1, 0,0,1,104,2, 0,0,1,101)));
+    }
+
+    @Test public void restartingCodecReusesOnlyFreshUnconsumedKeys() {
+        VideoFormat.Frames frames = new VideoFormat.Frames();
+        byte[] fresh = packet(2, true, 101);
+        assertTrue(frames.offer(fresh, 0));
+        assertTrue(frames.offer(packet(3, false, 65), 10));
+        frames.forRestart(50);
+        assertFalse(frames.takeRecovery(50));
+        assertSame(fresh, frames.poll(100).packet);
+        frames.forRestart(110);
+        assertNull(frames.poll(110));
+        assertTrue(frames.takeRecovery(111));
+        assertFalse(frames.takeRecovery(120));
+        assertTrue(frames.offer(fresh, 130));
+        frames.forRestart(311);
+        assertNull(frames.poll(312));
+        assertTrue(frames.takeRecovery(312));
+    }
 }

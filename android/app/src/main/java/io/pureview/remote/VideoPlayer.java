@@ -27,7 +27,7 @@ public final class VideoPlayer implements AutoCloseable {
         void onMissingKeyFrame();
     }
 
-    private static final String DECODE_ERROR = "手机无法解码当前视频，请改用 H.264、4:2:0 或较低画质。";
+    private static final String DECODE_ERROR = "手机解码器未能恢复当前视频。";
     private final Surface surface;
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -55,6 +55,10 @@ public final class VideoPlayer implements AutoCloseable {
         final VideoTimeline timing = new VideoTimeline();
         long lastPacketMs = Long.MIN_VALUE, receivingSince;
         volatile boolean failed;
+        // Decoder worker only. A transport switch cannot reset the retry budget.
+        boolean compatibility;
+        VideoFormat bootstrap;
+        int requiredInput;
 
         Stream(JSONObject meta) {
             width = meta.optInt("width");
@@ -87,7 +91,8 @@ public final class VideoPlayer implements AutoCloseable {
     // Some device codecs accept a high chroma profile, then produce neither output nor an error.
     // Arm only after queueing the initial keyframe, never while waiting for the network or a GOP.
     private final Runnable firstFrameTimeout = () -> {
-        if (waitingForOutput && active != null && active == current) fail(active, DECODE_ERROR);
+        if (waitingForOutput && active != null && active == current)
+            decoderIssue(active, "已收到关键帧，但手机解码器未输出画面。");
     };
     private final Runnable feed = () -> {
         synchronized (gate) { pumpPosted = false; }
@@ -148,8 +153,10 @@ public final class VideoPlayer implements AutoCloseable {
     private void recoverIfBroken(Stream s) {
         synchronized (gate) {
             long now = millis();
-            if (s != current || s.lastPacketMs == Long.MIN_VALUE
-                    || now - s.lastPacketMs > 400 || !s.frames.takeRecovery(now)) return;
+            // A decoder restart on an idle desktop may have no recent deltas.
+            boolean restarting = s.compatibility && !firstFrame;
+            if (s != current || (!restarting && (s.lastPacketMs == Long.MIN_VALUE
+                    || now - s.lastPacketMs > 400)) || !s.frames.takeRecovery(now)) return;
         }
         // Never call the session while holding the queue lock. An arriving key
         // cancels any pending retry.
@@ -169,7 +176,7 @@ public final class VideoPlayer implements AutoCloseable {
             }
         }
         if (action == VideoTimeline.Recovery.INCOMPATIBLE) {
-            fail(s, DECODE_ERROR);
+            decoderIssue(s, DECODE_ERROR);
             return;
         }
         if (action == VideoTimeline.Recovery.RESET) {
@@ -205,22 +212,31 @@ public final class VideoPlayer implements AutoCloseable {
             return;
         }
         try {
-            format = VideoFormat.parse(s.codec, Base64.decode(s.description, Base64.DEFAULT), s.annexB);
-            if (current != s || !surface.isValid()) return;
+            format = s.bootstrap != null ? s.bootstrap
+                    : VideoFormat.parse(s.codec, Base64.decode(s.description, Base64.DEFAULT), s.annexB);
+        } catch (RuntimeException malformed) {
+            fail(s, "电脑发送的视频格式无法识别。");
+            return;
+        }
+        if (current != s || !surface.isValid()) return;
+        try {
             MediaFormat spec = MediaFormat.createVideoFormat(format.mime, s.width, s.height);
             if (format.csd0.length != 0) spec.setByteBuffer("csd-0", ByteBuffer.wrap(format.csd0));
             if (format.csd1 != null) spec.setByteBuffer("csd-1", ByteBuffer.wrap(format.csd1));
-            spec.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,
-                    Math.max(524_288, Math.min(4_194_304, s.width * s.height / 2)));
-            String preferred = capabilities.find(format.mime, s.width, s.height, 60);
-            if (preferred == null) preferred = capabilities.find(format.mime, s.width, s.height, 0);
-            if (preferred != null) {
-                try { decoder = MediaCodec.createByCodecName(preferred); }
-                catch (IOException | RuntimeException unavailable) { /* Fall back to system selection. */ }
+            int capacity = Math.max(524_288, Math.min(4_194_304, s.width * s.height / 2));
+            spec.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(s.requiredInput, capacity));
+            if (!s.compatibility) {
+                String preferred = capabilities.find(format.mime, s.width, s.height, 60);
+                if (preferred == null) preferred = capabilities.find(format.mime, s.width, s.height, 0);
+                if (preferred != null) {
+                    try { decoder = MediaCodec.createByCodecName(preferred); }
+                    catch (IOException | RuntimeException unavailable) { /* Fall back to system selection. */ }
+                }
             }
             if (decoder == null) decoder = MediaCodec.createDecoderByType(format.mime);
             s.decoderLabel = DecoderSupport.label(decoder.getCodecInfo());
-            if (Build.VERSION.SDK_INT >= 30 && decoder.getCodecInfo().getCapabilitiesForType(format.mime)
+            if (s.compatibility) s.decoderLabel += " · 普通模式";
+            else if (Build.VERSION.SDK_INT >= 30 && decoder.getCodecInfo().getCapabilitiesForType(format.mime)
                     .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
                 spec.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                 s.decoderLabel += " · 低延迟";
@@ -230,8 +246,9 @@ public final class VideoPlayer implements AutoCloseable {
             decoder.start();
             worker.postDelayed(watchdog, 200);
             reportSize(s, s.width, s.height);
+            if (s.compatibility) recoverIfBroken(s);
         } catch (IOException | RuntimeException e) {
-            fail(s, DECODE_ERROR);
+            decoderIssue(s, "手机无法启动当前格式的解码器。");
         }
     }
 
@@ -251,17 +268,21 @@ public final class VideoPlayer implements AutoCloseable {
                 ByteBuffer target = decoder.getInputBuffer(index);
                 if (target == null) throw new IllegalStateException();
                 target.clear();
+                if (!s.compatibility && !firstFrame && s.bootstrap == null && packet[1] == 1)
+                    s.bootstrap = format.withInBandConfig(packet);
+                if (packet.length - VideoFormat.HEADER > target.remaining())
+                    s.requiredInput = packet.length - VideoFormat.HEADER;
                 long pts = format.writeSample(packet, target);
                 int flags = (packet[1] & 1) == 1 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                 decoder.queueInputBuffer(index, 0, target.position(), pts, flags);
                 s.timing.submit(pts, frame.receivedMs, millis());
                 if (!firstFrame && !waitingForOutput && flags != 0) {
                     waitingForOutput = true;
-                    worker.postDelayed(firstFrameTimeout, 5_000);
+                    worker.postDelayed(firstFrameTimeout, s.compatibility ? 5_000 : 2_500);
                 }
             }
         } catch (RuntimeException e) {
-            fail(s, DECODE_ERROR);
+            decoderIssue(s, DECODE_ERROR);
             return;
         }
         // A full queue can break on offer, a stale queue on poll. Recover on
@@ -293,7 +314,7 @@ public final class VideoPlayer implements AutoCloseable {
                     });
                 }
             } catch (RuntimeException e) {
-                fail(s, DECODE_ERROR);
+                decoderIssue(s, DECODE_ERROR);
             }
         }
 
@@ -314,9 +335,29 @@ public final class VideoPlayer implements AutoCloseable {
         }
 
         @Override public void onError(MediaCodec codec, MediaCodec.CodecException error) {
-            if (codec == decoder) fail(active, DECODE_ERROR);
+            if (codec == decoder) decoderIssue(active, DECODE_ERROR);
         }
     };
+
+    // A newly started Android codec may reject low latency or still be releasing
+    // the previous surface. Retry once with system defaults on the same stream.
+    private void decoderIssue(Stream s, String message) {
+        if (s != current || s != active) return;
+        if (s.compatibility || !surface.isValid()) {
+            fail(s, message);
+            return;
+        }
+        s.compatibility = true;
+        s.decoderLabel = "正在重试解码";
+        synchronized (gate) {
+            s.frames.forRestart(millis());
+            s.timing.clear();
+        }
+        releaseDecoder();
+        synchronized (gate) {
+            if (current == s) worker.postDelayed(restart, 100);
+        }
+    }
 
     private void fail(Stream s, String message) {
         s.failed = true;

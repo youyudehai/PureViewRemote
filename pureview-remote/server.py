@@ -1125,7 +1125,8 @@ class PureViewServer:
                     asyncio.create_task(self._send_stream(sess, self.video.init_info))
             return
 
-    async def _send_stream(self, sess: ClientSession, info: StreamInitInfo) -> None:
+    async def _send_stream(self, sess: ClientSession, info: StreamInitInfo, *,
+                           keyframe_pending: bool = False) -> None:
         if (self._stopping or self.clients.get(sess.ws) is not sess or sess.last_init is info
                 or self.video.init_info is not None and self.video.init_info is not info):
             return
@@ -1152,11 +1153,17 @@ class PureViewServer:
                 msg.update(type="mobile_init", generation=self.udp._stream_gen, codec_id=codec, mobile_nack=1)
             elif recovery:
                 msg.update(mobile_recovery=1, generation=self.udp._stream_gen, codec_id=codec)
-                msg["stream"]["stream_gen"] = self.udp._stream_gen
         elif info.init_segment:
             msg = {"type": "video_init", "stream": info.to_meta_dict()}
         else:
             return
+        if path is not None or sess.mobile_annex_b:
+            # HDR changes restart the encoder and its PTS clock even at identical
+            # size/codec. Identify that boundary on WSS too, including when UDP
+            # recovery wasn't negotiated. A transport handover keeps the same ID.
+            msg["stream"]["stream_gen"] = self.udp._stream_gen
+            if keyframe_pending:
+                sess.next_mobile_idr = 0.0  # The previous encoder's cooldown no longer applies.
         if sess.mobile_annex_b:
             self._clear_wss_video(sess)
         sess.last_init = info
@@ -1165,7 +1172,7 @@ class PureViewServer:
         if sess.mobile_annex_b:
             runtime["mobile_hdr_restore"] = True
         await self._send_json(sess.ws, {**msg, "video_config": asdict(self.video.config), "runtime": runtime})
-        if sess.mobile is path and (path is not None or sess.mobile_annex_b):
+        if not keyframe_pending and sess.mobile is path and (path is not None or sess.mobile_annex_b):
             self.video.request_idr()
 
     async def _on_video_init(self, info: StreamInitInfo, runtime_meta: dict) -> None:
@@ -1176,8 +1183,12 @@ class PureViewServer:
             self.udp.notify_video_settings(update)
             await self._broadcast_json(update)
         self.udp.on_video_init(info, runtime_meta)
+        # native_encode.samples validates the first IDR with its parameter
+        # sets before publishing init. Forcing another here doubles the
+        # startup burst and consumes the 500 ms recovery budget.
+        keyframe_pending = runtime_meta.get("native_nvenc", False)
         for sess in list(self.clients.values()):
-            await self._send_stream(sess, info)
+            await self._send_stream(sess, info, keyframe_pending=keyframe_pending)
 
     async def _on_video_error(self, message: str) -> None:
         await self._broadcast_json({"type": "notice", "level": "warn", "message": message})
