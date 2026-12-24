@@ -12,7 +12,7 @@ from version_info import PRODUCT_NAME, VERSION
 ZIP_NAME = "PureView-Remote-双端便携包.zip"
 USAGE = f"""{PRODUCT_NAME} v{VERSION} · Windows 64 位
 
-1. 请在被控电脑旁升级两端。分别解压并打开 PureViewRemote.exe。便携包不含配对信息，
+1. 在需要更新的电脑上解压并打开 PureViewRemote.exe。便携包不含配对信息，
    替换 EXE 会沿用本机配置。仅在可信局域网或加密的 EasyTier 通道内使用。
 2. 控制端输入设备码和授权码。被控端核对请求后选「允许本次连接」，或先断开其他连接，
    选「允许并长期授权」。该设备再用有效授权码登录可免确认。可在「长期授权」逐台撤销。
@@ -37,8 +37,9 @@ USAGE = f"""{PRODUCT_NAME} v{VERSION} · Windows 64 位
     其他电脑用同一密钥加入。两种同步方式都不授予远控权限，无人值守请预先设置连接密码。
 14. 主页可直接连接同步的其他电脑。默认「被控端原画」，可选择「适配控制端」或用 F8
     临时切换串流尺寸。不会切换 Windows 显示模式，多人同时观看会共用画质。
-15. 安卓控制端请从同一版本的 Releases 下载 APK，在电脑端点「扫码」。
+15. 安卓控制端请从 GitHub Releases 下载最新版 APK，在电脑端点「扫码」。
     手机流量选择「手机流量 · 内置组网」，扫码后输入连接密码或授权码。
+16. Windows 和安卓独立更新。点主窗口顶部版本号 → 检查更新，下载后手动替换 EXE。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

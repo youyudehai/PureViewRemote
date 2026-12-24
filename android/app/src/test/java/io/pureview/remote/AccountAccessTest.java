@@ -95,7 +95,7 @@ public final class AccountAccessTest {
         AccountAccess.Failure missing = assertThrows(AccountAccess.Failure.class, () ->
                 AccountAccess.request(box, DID, null, null, () -> true));
         for (String message : new String[]{missing.getMessage(), AccountAccess.TIMEOUT}) {
-            assertTrue(message.contains("更新两端"));
+            assertFalse(message.contains("更新两端"));
             assertTrue(message.contains("同一微软个人账号"));
             assertTrue(message.contains("被控服务"));
             assertFalse(message.contains("开启同账号"));

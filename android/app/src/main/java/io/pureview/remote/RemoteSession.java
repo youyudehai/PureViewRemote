@@ -371,7 +371,7 @@ public final class RemoteSession implements AutoCloseable {
                 return;
             }
             finish(proof != null && proof.isAccount()
-                    ? "账号授权无效或已过期。请更新两端，登录同一微软个人账号，并确认电脑的被控服务正在运行。"
+                    ? "账号授权无效或已过期。请确认手机和电脑已登录同一微软个人账号，并确认电脑的被控服务正在运行。"
                     : "连接未获授权，请检查凭据或在电脑端确认。");
         } else if ("auth_challenge".equals(type)) {
             AuthProof proof;

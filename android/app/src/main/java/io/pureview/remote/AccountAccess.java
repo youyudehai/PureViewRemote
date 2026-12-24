@@ -20,8 +20,8 @@ import org.bouncycastle.util.encoders.Hex;
 /** Single-use request to an opted-in host in the signed-in user's Graph app folder. */
 final class AccountAccess {
     static final int TIMEOUT_MS = 45_000;
-    static final String TIMEOUT = "电脑未及时响应。请更新两端，登录同一微软个人账号，并保持电脑的被控服务运行。";
-    private static final String DISABLED = "无法确认电脑的同账号连接状态。请更新两端，登录同一微软个人账号，并检查电脑的被控服务。";
+    static final String TIMEOUT = "电脑未及时响应。请确认手机和电脑已登录同一微软个人账号，并保持电脑的被控服务运行。";
+    private static final String DISABLED = "无法确认电脑的同账号连接状态。请确认手机和电脑已登录同一微软个人账号，并检查电脑的被控服务。";
     private static final String INVALID = "电脑授权未通过验证，请核对设备和证书指纹后刷新列表。";
 
     interface Mailbox {

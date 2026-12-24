@@ -32,7 +32,7 @@ final class DeviceHome extends LinearLayout {
     private final ImageButton refresh;
     private final ProgressBar progress;
     private final DeviceRefreshLayout pull;
-    private final LinearLayout footer;
+    private final LinearLayout footer, updates;
     private final Cards cards = new Cards();
 
     DeviceHome(MainActivity ui, AccountPanel directory) {
@@ -68,6 +68,13 @@ final class DeviceHome extends LinearLayout {
         list.setClipToPadding(false);
         pull = new DeviceRefreshLayout(ui, list, this::requestRefresh);
         addView(pull, new LayoutParams(FILL, 0, 1));
+        updates = ui.stack(false);
+        updates.setVisibility(GONE);
+        updates.setBackground(ui.shape(theme.tint, 16));
+        updates.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        LayoutParams strip = new LayoutParams(FILL, WRAP);
+        strip.setMargins(dp(18), dp(4), dp(18), dp(10));
+        addView(updates, strip);
         status = ui.label("", 14, theme.warning, false);
         status.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setPadding(dp(5), dp(6), dp(5), dp(4));
@@ -87,6 +94,23 @@ final class DeviceHome extends LinearLayout {
     }
 
     private int dp(int value) { return ui.dp(value); }
+
+    // Place the offer below the list, so an asynchronous check never shifts
+    // a device card beneath a finger. It cannot cover a connection or playback.
+    void showUpdate(AndroidRelease next) {
+        updates.removeAllViews();
+        updates.setVisibility(next == null ? GONE : VISIBLE);
+        if (next == null) return;
+        TextView download = ui.button("安卓 v" + next.version + "  ·  下载 APK", 0, theme.accent,
+                () -> ui.updates.download(next));
+        download.setContentDescription("从 GitHub 下载安卓新版 " + next.version);
+        if (!compact()) download.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                ui.icon(R.drawable.home_arrow, theme.accent), null, null, null);
+        ui.share(updates, download);
+        TextView ignore = ui.button("忽略本版", 0, theme.muted, () -> ui.updates.ignore(next));
+        ignore.setTextSize(13);
+        updates.addView(ignore);
+    }
 
     void revealStatus() { list.setSelection(0); }
 

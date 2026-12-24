@@ -72,6 +72,7 @@ public final class MainActivity extends Activity {
     private AlertDialog deviceChooser;
     private boolean resumed;
     private AccountPanel directory;
+    AppUpdates updates;
     private TextView status;
     private AlertDialog dialog;
     private ImmersiveMode immersive;
@@ -96,6 +97,7 @@ public final class MainActivity extends Activity {
         preferences = getPreferences(MODE_PRIVATE);
         profile = new AppProfile(this);
         directory = new AccountPanel(this);
+        updates = new AppUpdates(this);
         recent = new RecentPairings(preferences.getString(RECENT, ""), preferences.getString(LAST, ""));
         if (preferences.contains(LAST)) saveRecent();
         home("");
@@ -370,6 +372,16 @@ public final class MainActivity extends Activity {
         status = devices.status;
         updateDevices();
         if (!message.isEmpty()) notice(message);
+        resumeUpdates();
+    }
+
+    void refreshUpdates() {
+        if (deviceListVisible()) devices.showUpdate(updates.banner());
+    }
+
+    private void resumeUpdates() {
+        refreshUpdates();
+        updates.schedule();
     }
 
     void updateDevices() {
@@ -925,7 +937,10 @@ public final class MainActivity extends Activity {
             if (deviceChooser == window) deviceChooser = null;
             if (dialog != window) return;
             dialog = null;
-            if (atHome()) root.post(this::updateDevices);
+            if (atHome()) {
+                root.post(this::updateDevices);
+                resumeUpdates();
+            }
             if (immersive != null && !isDestroyed()) immersive.hide();
         });
         window.show();
@@ -963,12 +978,14 @@ public final class MainActivity extends Activity {
         if (control == null) directory.preconnect.leave();
         directory.resumed();
         updateDevices();
+        resumeUpdates();
         if (manualOrigin != null && !directory.validOrigin(manualOrigin))
             home("登录状态或设备信息已更改，请重新选择电脑。");
     }
 
     @Override protected void onPause() {
         resumed = false;
+        updates.pause();
         rememberManualPort();
         directory.preconnect.stop();
         if (control != null) control.releaseInput();
@@ -985,6 +1002,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        updates.close();
         directory.close();
         profile.close();
         ControlScreen previous = control;

@@ -2,9 +2,18 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.6](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.6/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.6](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.6/PureViewRemote.apk)**
+**[下载 Windows x64 EXE · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.apk)**
 
 [最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.8.7 · Windows 和安卓独立更新
+
+- **Windows** 有新版时，主窗口右下角显示「下载新版」和「稍后」。点击顶部版本号或「关于与帮助」，选择「检查更新」即可手动查询。
+- **安卓** 「我的设备」列表下方显示新版下载提示，可选择「忽略本版」。打开「设置 → 应用更新」可再次检查并下载已忽略的版本。
+- **独立更新** 每个客户端只检查自己的正式安装包。只更新手机时电脑不会提示，只更新电脑时手机也不会提示。两端版本号可不同。个别新功能需要对方也支持时，会在更新说明中注明。
+- **手动安装** 应用空闲时每天后台检查一次，查询失败不会打断远控。点击下载才会在浏览器中打开 GitHub 上对应的 EXE 或 APK。检查更新无需登录，不上传设备码或账号信息。
+
+v2.8.6 及更早的版本没有应用内提示。首次使用这项功能，请在需要提醒的设备上手动安装 v2.8.7。Windows 从系统托盘退出旧版后替换 EXE，安卓直接覆盖安装。
 
 ## v2.8.6 · 修复安卓开启 HDR 校色后解码失败的问题
 
@@ -155,7 +164,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 **从 v2.3 系列或更早版本升级会改变已登录电脑的访问权限。** 如果 PureView 已登录微软个人账号并运行被控服务，其他能登录同一账号的设备可直接控制这台电脑。请只在可信设备上登录，启用微软两步验证。要停止这种访问，请在被控电脑暂停服务或在「我的设备」点「退出账号」。收至托盘会继续运行。
 
 1. 从 Windows 系统托盘退出旧版，替换 EXE，打开被控服务。在「我的设备」使用「登录微软账号」，确认本机已列出。
-2. 另一台电脑和安卓手机也更新到 v2.8.6，在应用内登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
+2. 在使用的电脑或安卓手机上打开应用，登录同一微软个人账号，使用同一应用 ID 和应用专属目录。Windows 点同步设备旁的「连接」，安卓点设备卡片。首次连接在线核实账号，后续优先使用信任设备快连。网络仍按实际情况选择直连或中继。
 3. 连接密码和授权码都可继续使用。在 Windows 右侧切换方式，或在安卓点设备卡片上的「⋯」。同账号验证失败时由你改选，程序不会自动尝试其他凭据。
 
 首次验证和重新验证时，软件通过微软返回的账号身份核对请求。OneDrive 显示共享链接时不再直接报 AC-SHARE。共享链接、同步文件和设备码本身都不能授权远控。[连接、撤销和排查](pureview-remote/ONEDRIVE.md#同账号连接)
@@ -194,7 +203,7 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 手机输入设备码，免扫码连接
 
-**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。建议安卓和 Windows 都使用 v2.8.6 或更新版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
+**在手机上输入电脑的 8 位设备码，再选授权码或连接密码即可发起跨网连接。** 无需微软账号或单独安装 VPN。手机和电脑无需使用相同版本。电脑端先从系统托盘退出旧程序，替换 EXE 后重新打开。
 
 1. **电脑**打开「扫码 → 手机流量 · 内置组网」，查看设备码、端口和四组安全码。无需打开手机相机。
 2. **手机**在「手动连接」填入设备码。端口默认 8443，如有修改请点「端口设置」。选择「授权码」或「连接密码」，输入对应凭据后点「连接电脑」。
@@ -295,19 +304,29 @@ Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 E
 
 ## 发布新版本
 
-在本页顶部更新版本说明和下载链接。发布流程会自动链接到对应标签下的说明，无需为每个版本修改工作流。
+Windows 的版本由 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION` 决定，安卓由 [build.gradle](android/app/build.gradle) 中的 `versionName` 和递增的 `versionCode` 决定。只修改有产品变更的一端。功能兼容性仍按双方实际支持的协议判断。
 
-更新 [version_info.py](pureview-remote/version_info.py) 中的 `VERSION`，例如 `2.8.6`，提交到 `main`。在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 页面点击 **Run workflow**，选择 `main`，在 `version` 填写对应且未使用的版本号，例如 `v2.8.6`，再点击 **Run workflow**。留空只做构建检查。
+### 准备补丁
 
-也可从本地推送对应版本标签，指向准备发布的提交。以下两条命令与网页发布方式二选一。
+先获取发布标签，将新文件加入 Git。在仓库根目录运行 `python tools/prepare_patch.py`，可预览相对各端上一次发布有变动的客户端和建议标签。加 `--write` 只会递增对应端的补丁号，安卓同步递增安装版本码。仅改文档、截图、测试或发布工作流时不升版。也可自行填写下个版本号。发布前更新本页和对应端说明里的下载链接和更新记录，提交到 `main`。
 
-```bash
-git tag v2.8.6
-git push origin refs/tags/v2.8.6
-```
+| 变动范围 | 发布方式 | 示例标签 |
+| --- | --- | --- |
+| 仅 Windows | 发布新 EXE，保留安卓原版 | `v2.8.8` |
+| 仅安卓 | 发布新 APK，保留 Windows 原版 | `android-v2.8.8` |
+| 两端均改且版本号相同 | 先发布 EXE，再把同一提交的 APK 追加到该发布页 | `v2.8.8` |
+| 两端均改且版本号不同 | 各自使用独立发布流程 | `v2.8.9` 和 `android-v2.8.8` |
 
-普通代码提交到 main 会按路径触发测试和构建。发布时，GitHub Actions 会在 Windows 上运行离线测试、打包、检查内置组件并运行 EXE 自检。全部通过后，独立作业用 EXE 的 SHA-256 生成 GitHub 构建证明。证明成功后，发布任务会核对 SHA-256，上传 EXE 至草稿并核对上传结果，再公开 Release。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
+### Windows 发布
 
-安卓 APK 需另行构建并签名。通过[安卓发布工作流](.github/workflows/android-release.yml)校验签名和版本后，追加到相同标签的 Windows Release。[安卓构建说明](android/README.md#从源码构建)
+在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 中选择 **Run workflow**，选择 `main`，在 `version` 填写与 Windows 源码一致的未发布版本号。留空只做构建检查。也可以推送对应的 `vX.Y.Z` 标签到 GitHub，两个入口任选其一。
+
+普通提交按路径触发构建。正式发布需要通过 Windows 测试、EXE 自检和 GitHub 构建证明验证。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
+
+### 安卓发布
+
+按[安卓构建说明](android/README.md#从源码构建)打包并在本地签名。将签名后的 APK 作为 Git blob 上传，在[安卓发布工作流](.github/workflows/android-release.yml)填写对应标签、blob SHA 和 APK 的 SHA-256。该流程检查包名、签名证书、安装版本码、版本号和文件摘要。不要上传私钥或签名密码。
+
+独立发布使用 `android-vX.Y.Z`，只包含 APK，保留 Windows 的 Latest 下载入口。联合发布使用已有的 `vX.Y.Z`，要求标签与本次构建对应同一提交，且发布页有 EXE、无 APK。只发安卓时即使 Windows 已有相同数字的版本，也用独立标签。
 
 已发布的同名版本或同名草稿不会被覆盖。若中途失败，请检查 Actions 日志和 Releases 草稿，核对版本标签所指提交。如果是标签构建通过、仅发布步骤失败，可在原标签下准备一份空草稿，在正文写入原任务中经过校验的 EXE SHA-256。使用[恢复 Windows 附件](.github/workflows/restore-windows.yml)，输入标签构建的运行 ID 和该 SHA-256。它只会向对应的空草稿补传原始程序。确认校验值和标签后再手动发布。若程序内容需要改动，请使用新版本号。

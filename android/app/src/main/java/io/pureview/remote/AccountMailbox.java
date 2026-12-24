@@ -20,7 +20,7 @@ import io.pureview.remote.GraphDirectory.SyncError;
 
 /** One connection attempt on a worker thread. Only the host creates its authorization file. */
 final class AccountMailbox implements AccountAccess.Mailbox {
-    private static final String UNAVAILABLE = "请更新两端，登录同一微软个人账号，并保持电脑的被控服务运行。";
+    private static final String UNAVAILABLE = "请确认手机和电脑已登录同一微软个人账号，并保持电脑的被控服务运行。";
     private static final String CHANGED = "同账号连接请求已变更，请重新连接。";
     private static final String INVALID = "OneDrive 返回的同账号连接信息不完整或格式异常，请重新连接。";
     private static final String IDENTITY = "无法核实 OneDrive 文件的创建者和修改者，已停止同账号连接。";

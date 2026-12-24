@@ -23,7 +23,6 @@ from pairing import format_device_id
 from version_info import MICROSOFT_CLIENT_ID, PRODUCT_NAME, VERSION
 
 _HELP = "https://github.com/youyudehai/PureViewRemote/blob/main/pureview-remote/ONEDRIVE.md"
-_RELEASES = "https://github.com/youyudehai/PureViewRemote/releases/latest"
 _WARN = "#eab963"
 _OK = "#59dcb1"
 _PRESENCE = {"online": ("●  在线", _OK), "offline": ("○  离线", SECONDARY),
@@ -1006,8 +1005,12 @@ class DeviceCenter:
         dialog.bind("<Destroy>", lambda e: self.root.after_cancel(timer) if e.widget == dialog else None)
 
     def about(self):
+        if getattr(self, "_about", None) is not None and self._about.winfo_exists():
+            self._about.deiconify()
+            self._about.lift()
+            return
         p = self.p
-        box = tk.Toplevel(self.root, bg=BG)
+        box = self._about = tk.Toplevel(self.root, bg=BG)
         box.title("关于与帮助")
         box.transient(self.root)
         box.resizable(False, False)
@@ -1019,6 +1022,7 @@ class DeviceCenter:
         if self.app._hardware:
             self.caption(body, self.app._hardware[0], fg=BLUE, wraplength=p(400), justify="left").pack(
                 anchor="w", pady=(p(11), 0))
+        self.app._updates.about(body)
         close_action = "收至托盘" if self.app.tray.available else "最小化"
         for line in ("远程窗口按 F8 调整画质、HDR 和连接线路。",
                      f"主窗口点 × 可{close_action}。关闭远程画面会结束当前连接。",
@@ -1026,7 +1030,6 @@ class DeviceCenter:
             self.caption(body, line).pack(anchor="w", pady=(p(11), 0))
         tk.Frame(body, height=1, bg=LINE).pack(fill="x", pady=p(18))
         self.action(body, "同步指南", lambda: webbrowser.open(_HELP), symbol="cloud").pack(side="left")
-        self.action(body, "查看新版", lambda: webbrowser.open(_RELEASES), symbol="arrow").pack(side="left", padx=p(9))
         self.action(body, "关闭", box.destroy, fill=CARD, fg=BLUE).pack(side="right")
         self.action(body, "退出程序", self.app._quit, fill=CARD, fg=SECONDARY).pack(side="right", padx=p(6))
         box.bind("<Escape>", lambda _: box.destroy())

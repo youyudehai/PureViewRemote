@@ -133,6 +133,8 @@ final class RemoteSettings {
         line(display);
         toggle(display, "显示性能数据", saved.stats, false);
 
+        updateSection(section(body, "应用更新"));
+
         TextView reset = ui.button("恢复默认设置", colors.background, colors.muted, this::reset);
         ui.add(body, reset, 14);
         ui.present(dialog);
@@ -142,6 +144,45 @@ final class RemoteSettings {
             int width = ui.getResources().getDisplayMetrics().widthPixels;
             window.setLayout(Math.min(ui.dp(452), width - ui.dp(24)), WRAP);
         }
+    }
+
+    private void updateSection(LinearLayout section) {
+        LinearLayout row = ui.stack(false);
+        ui.share(row, ui.label("安卓 v" + BuildConfig.VERSION_NAME, 16, colors.ink, true));
+        TextView check = ui.button("检查更新", colors.tint, colors.accent, null);
+        row.addView(check);
+        ui.add(section, row, 0);
+        TextView status = ui.label("", 14, colors.muted, false);
+        status.setVisibility(View.GONE);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ui.add(section, status, 8);
+        TextView download = ui.button("", colors.primary, Color.WHITE, null);
+        ui.add(section, download, 8);
+        showDownload(download);
+        check.setOnClickListener(v -> {
+            check.setEnabled(false);
+            check.setText("检查中…");
+            status.setVisibility(View.GONE);
+            download.setVisibility(View.GONE);
+            ui.updates.check(result -> {
+                if (!dialog.isShowing()) return;
+                check.setText("检查更新");
+                check.setEnabled(true);
+                if (result == null || ui.updates.available() == null) {
+                    status.setText(result == null ? "暂时无法检查 GitHub 更新，请稍后再试。" : "已是最新版本");
+                    status.setVisibility(View.VISIBLE);
+                }
+                showDownload(download);
+            });
+        });
+    }
+
+    private void showDownload(TextView button) {
+        AndroidRelease next = ui.updates.available();
+        button.setVisibility(next == null ? View.GONE : View.VISIBLE);
+        if (next == null) return;
+        button.setText("从 GitHub 下载 v" + next.version + " APK");
+        button.setOnClickListener(v -> ui.updates.download(next));
     }
 
     /** Shared by the home settings and the live remote panel. Only the latter owns a pointer. */

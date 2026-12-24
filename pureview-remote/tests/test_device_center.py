@@ -375,6 +375,74 @@ class DeviceCenterTests(unittest.TestCase):
                 else:
                     transfer.assert_not_called()
 
+    def test_windows_update_badge_deferred_and_manual_download(self):
+        import windows_update as updates
+        g, dc = self.gui, self.center
+        g.host.server = None
+        panel = g._updates
+        self.enterContext(patch.object(updates, "_CACHE", self.folder / "updates"))
+        opened = self.enterContext(patch.object(updates.webbrowser, "open"))
+        checked = self.enterContext(patch.object(updates, "latest_windows", return_value="v300.10.1"))
+
+        def complete():
+            until = time.monotonic() + 5
+            while panel.busy and time.monotonic() < until:
+                g.root.update()
+                time.sleep(.01)
+            g.root.update()
+            self.assertFalse(panel.busy)
+
+        g.client_tunnel = Mock()
+        panel.tick()
+        self.assertFalse(panel.busy)
+        g.client_tunnel = None
+        g.host.server = Mock()
+        panel.tick()
+        self.assertFalse(panel.busy)
+        g.host.server = None
+        panel.tick()
+        self.assertTrue(panel.busy)
+        g.client_tunnel = Mock()
+        complete()
+        self.assertIsNone(panel.offer)
+        g.client_tunnel = None
+        panel.tick()
+        g.root.update()
+        self.assertTrue(panel.offer.winfo_ismapped())
+        self.assertIn("v300.10.1", panel.offer._text)
+        opened.assert_not_called()
+        panel.offer.invoke()
+        opened.assert_called_once_with(updates.download_url("v300.10.1"))
+        with patch.object(updates.Update, "save"):
+            panel.later.invoke()
+        g.root.update()
+        self.assertFalse(panel.offer.winfo_ismapped())
+        checked.assert_called_once_with()
+        dc.about()
+        g.root.update()
+        panel.button.invoke()
+        panel.manual()
+        complete()
+        self.assertEqual(checked.call_count, 2)
+        self.assertTrue(panel.get.winfo_ismapped())
+        panel.get.invoke()
+        self.assertEqual(opened.call_count, 2)
+        checked.side_effect = OSError("offline")
+        panel.button.invoke()
+        complete()
+        self.assertIn("稍后", panel.status["text"])
+        self.assertFalse(panel.get.winfo_ismapped())
+        checked.side_effect = None
+        checked.return_value = "v1.0"
+        panel.button.invoke()
+        dc._about.destroy()
+        complete()
+        dc.about()
+        g.root.update()
+        self.assertIn("最新", panel.status["text"])
+        self.assertFalse(panel.offer.winfo_ismapped())
+        self.assertEqual(opened.call_count, 2)
+
     def test_help_and_header_fit_under_constrained_width(self):
         g = self.gui
         g._fit_hardware(("Long hardware label" * 15, "1920×1080"))

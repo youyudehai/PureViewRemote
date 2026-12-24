@@ -54,6 +54,7 @@ from preconnect import Preconnect
 from server import PureViewServer
 from tray_icon import TrayIcon
 from version_info import PRODUCT_NAME, VERSION
+from windows_update import WindowsUpdates
 
 log = logging.getLogger("pureview.gui")
 
@@ -449,6 +450,7 @@ class PureViewGUI:
                     self._host_state_from_thread("warn", et.note)
             threading.Thread(target=_check, daemon=True).start()
         self.root.after(6000, self._poll_host_easytier_status)
+        self._updates.tick()
 
     # ---------------- UI Construction ----------------
     def _make_btn(
@@ -606,6 +608,7 @@ class PureViewGUI:
         footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
         self._action(footer, "关于与帮助", lambda: self._devices().about(), fill=BG, fg=MUTED,
                      pixels=28, padx=6).pack(side="right")
+        self._updates = WindowsUpdates(self, footer)
         self.lbl_log = self._caption(footer, "就绪", anchor="w", width=1)
         self.lbl_log.pack(side="left", fill="x", expand=True)
 
