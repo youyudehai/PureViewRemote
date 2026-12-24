@@ -1,12 +1,10 @@
 package io.pureview.remote;
 
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
-import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.widget.Toast;
 
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
@@ -23,8 +21,13 @@ final class AppUpdates {
     private Consumer<AndroidRelease> manual;
     private final Runnable automatic = this::autoCheck;
 
-    AppUpdates(MainActivity ui) {
+    private static final String WAITING = "installing-update";
+    private ApkInstaller installer;
+    private String interruptedGrant;
+
+    AppUpdates(MainActivity ui, Bundle state) {
         this.ui = ui;
+        interruptedGrant = state == null ? null : state.getString(WAITING);
         saved = ui.getSharedPreferences("app_updates", Context.MODE_PRIVATE);
         latest = AndroidRelease.parse(saved.getString("latest", ""));
     }
@@ -44,12 +47,25 @@ final class AppUpdates {
     }
 
     void download(AndroidRelease version) {
-        if (version == null || !version.newerThan(BuildConfig.VERSION_NAME)) return;
-        try {
-            ui.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(version.downloadUrl()))
-                    .addCategory(Intent.CATEGORY_BROWSABLE));
-        } catch (RuntimeException unavailable) {
-            Toast.makeText(ui, "没有可用的浏览器，无法打开 GitHub 下载链接。", Toast.LENGTH_LONG).show();
+        if (version == null || !version.newerThan(BuildConfig.VERSION_NAME) || !ui.canInstallUpdate(null)) return;
+        if (installer != null) installer.close();
+        pause();
+        installer = new ApkInstaller(ui, version);
+        installer.start();
+    }
+
+    void save(Bundle state) {
+        if (installer != null) state.putString(WAITING, installer.waitingTag());
+    }
+
+    void resume() {
+        if (installer != null) installer.resume();
+        // Some ROMs recreate the activity when the user allows this source.
+        // Recheck the official metadata, cached bytes and package before installing.
+        if (interruptedGrant != null) {
+            String tag = interruptedGrant;
+            interruptedGrant = null;
+            if (ui.deviceListVisible() && available() != null && latest.tag.equals(tag)) download(latest);
         }
     }
 
@@ -70,6 +86,7 @@ final class AppUpdates {
 
     void close() {
         pause();
+        if (installer != null) installer.close();
         if (worker != null) worker.interrupt();
         manual = null;
     }
@@ -84,6 +101,7 @@ final class AppUpdates {
         if (worker != null) return;
         worker = new Thread(() -> {
             try {
+                ApkDownload.prune(ui.getCacheDir(), BuildConfig.VERSION_NAME);
                 AndroidRelease result = AndroidRelease.latest();
                 main.post(() -> finished(result));
             } catch (IOException | RuntimeException unavailable) {

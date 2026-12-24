@@ -101,9 +101,9 @@ final class DeviceHome extends LinearLayout {
         updates.removeAllViews();
         updates.setVisibility(next == null ? GONE : VISIBLE);
         if (next == null) return;
-        TextView download = ui.button("安卓 v" + next.version + "  ·  下载 APK", 0, theme.accent,
+        TextView download = ui.button("安卓 v" + next.version + "  ·  下载更新", 0, theme.accent,
                 () -> ui.updates.download(next));
-        download.setContentDescription("从 GitHub 下载安卓新版 " + next.version);
+        download.setContentDescription("下载并安装安卓新版 " + next.version);
         if (!compact()) download.setCompoundDrawablesRelativeWithIntrinsicBounds(
                 ui.icon(R.drawable.home_arrow, theme.accent), null, null, null);
         ui.share(updates, download);

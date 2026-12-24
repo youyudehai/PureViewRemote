@@ -25,10 +25,16 @@ final class AndroidRelease implements Comparable<AndroidRelease> {
             + "(?:\\." + NUMBER + ")?");
     private static final int MAX_BYTES = 1024 * 1024;
 
-    final String tag, version;
+    private static final long MAX_APK = 256L * 1024 * 1024;
+    private static final Pattern DIGEST = Pattern.compile("sha256:[a-f0-9]{64}");
+
+    final String tag, version, digest;
+    final long size;
     private final int major, minor, patch;
 
-    private AndroidRelease(String tag, Matcher parsed) {
+    private AndroidRelease(String tag, Matcher parsed, long size, String digest) {
+        this.size = size;
+        this.digest = digest;
         this.tag = tag;
         version = tag.substring(tag.indexOf('v') + 1);
         major = Integer.parseInt(parsed.group(1));
@@ -39,7 +45,7 @@ final class AndroidRelease implements Comparable<AndroidRelease> {
     static AndroidRelease parse(String tag) {
         if (tag == null || tag.length() > 40) return null;
         Matcher match = TAG.matcher(tag);
-        return match.matches() ? new AndroidRelease(tag, match) : null;
+        return match.matches() ? new AndroidRelease(tag, match, 0, "") : null;
     }
 
     String downloadUrl() {
@@ -66,16 +72,25 @@ final class AndroidRelease implements Comparable<AndroidRelease> {
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.optJSONObject(i);
             if (asset != null && APK.equals(asset.opt("name")) && "uploaded".equals(asset.opt("state"))
-                    && asset.opt("size") instanceof Number size && size.longValue() > 0
-                    && version.downloadUrl().equals(asset.opt("browser_download_url"))) return version;
+                    && version.downloadUrl().equals(asset.opt("browser_download_url"))
+                    && (asset.opt("size") instanceof Integer || asset.opt("size") instanceof Long)
+                    && asset.optLong("size") > 0 && asset.optLong("size") <= MAX_APK
+                    && asset.opt("digest") instanceof String digest && DIGEST.matcher(digest).matches()) {
+                Matcher parsed = TAG.matcher(version.tag);
+                if (parsed.matches()) return new AndroidRelease(version.tag, parsed, asset.optLong("size"), digest);
+            }
         }
         return null;
     }
 
-    static AndroidRelease latest() throws IOException {
-        return latest(new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    static OkHttpClient client() {
+        return new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
                 .retryOnConnectionFailure(false).connectTimeout(5, TimeUnit.SECONDS)
-                .callTimeout(9, TimeUnit.SECONDS).build());
+                .callTimeout(9, TimeUnit.SECONDS).build();
+    }
+
+    static AndroidRelease latest() throws IOException {
+        return latest(client());
     }
 
     // A more recent EXE-only release can be listed first. Only request further

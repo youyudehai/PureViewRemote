@@ -375,23 +375,33 @@ class DeviceCenterTests(unittest.TestCase):
                 else:
                     transfer.assert_not_called()
 
+    def wait_update(self):
+        panel = self.gui._updates
+        until = time.monotonic() + 5
+        while (panel.busy or panel.transfer) and time.monotonic() < until:
+            self.gui.root.update()
+            time.sleep(.01)
+        self.gui.root.update()
+        self.assertFalse(panel.busy or panel.transfer)
+
+    def windows_update(self):
+        import windows_update as updates
+        g = self.gui
+        g.host.server = None
+        g._quit = Mock()
+        self.enterContext(patch.object(updates, "_CACHE", self.folder / "updates"))
+        self.enterContext(patch.object(updates, "edition", return_value="便携版"))
+        self.download = self.enterContext(patch.object(updates, "download_update", return_value=self.folder / "package.bin"))
+        self.apply = self.enterContext(patch.object(updates, "apply_update"))
+        self.discard = self.enterContext(patch.object(updates, "discard_update"))
+        self.latest = self.enterContext(patch.object(updates, "latest_windows", return_value="v300.10.1"))
+        self.addCleanup(g._updates.close)
+        return g._updates
+
     def test_windows_update_badge_deferred_and_manual_download(self):
         import windows_update as updates
         g, dc = self.gui, self.center
-        g.host.server = None
-        panel = g._updates
-        self.enterContext(patch.object(updates, "_CACHE", self.folder / "updates"))
-        opened = self.enterContext(patch.object(updates.webbrowser, "open"))
-        checked = self.enterContext(patch.object(updates, "latest_windows", return_value="v300.10.1"))
-
-        def complete():
-            until = time.monotonic() + 5
-            while panel.busy and time.monotonic() < until:
-                g.root.update()
-                time.sleep(.01)
-            g.root.update()
-            self.assertFalse(panel.busy)
-
+        panel = self.windows_update()
         g.client_tunnel = Mock()
         panel.tick()
         self.assertFalse(panel.busy)
@@ -403,45 +413,158 @@ class DeviceCenterTests(unittest.TestCase):
         panel.tick()
         self.assertTrue(panel.busy)
         g.client_tunnel = Mock()
-        complete()
+        self.wait_update()
         self.assertIsNone(panel.offer)
         g.client_tunnel = None
         panel.tick()
         g.root.update()
         self.assertTrue(panel.offer.winfo_ismapped())
         self.assertIn("v300.10.1", panel.offer._text)
-        opened.assert_not_called()
         panel.offer.invoke()
-        opened.assert_called_once_with(updates.download_url("v300.10.1"))
+        g.root.update()
+        self.assertTrue(panel.get.winfo_ismapped())
+        self.download.assert_not_called()
+        panel.box.destroy()
         with patch.object(updates.Update, "save"):
             panel.later.invoke()
         g.root.update()
         self.assertFalse(panel.offer.winfo_ismapped())
-        checked.assert_called_once_with()
+        self.latest.assert_called_once_with()
         dc.about()
         g.root.update()
-        panel.button.invoke()
+        body = dc._about.winfo_children()[0].winfo_children()[0]
+        next(w for row in body.winfo_children() for w in row.winfo_children()
+             if getattr(w, "_text", "") == "检查更新").invoke()
         panel.manual()
-        complete()
-        self.assertEqual(checked.call_count, 2)
+        self.wait_update()
+        self.assertEqual(self.latest.call_count, 2)
         self.assertTrue(panel.get.winfo_ismapped())
-        panel.get.invoke()
-        self.assertEqual(opened.call_count, 2)
-        checked.side_effect = OSError("offline")
+        self.latest.side_effect = OSError("offline")
         panel.button.invoke()
-        complete()
+        self.wait_update()
         self.assertIn("稍后", panel.status["text"])
         self.assertFalse(panel.get.winfo_ismapped())
-        checked.side_effect = None
-        checked.return_value = "v1.0"
+        self.latest.side_effect = None
+        self.latest.return_value = "v1.0"
         panel.button.invoke()
         dc._about.destroy()
-        complete()
-        dc.about()
-        g.root.update()
+        self.wait_update()
         self.assertIn("最新", panel.status["text"])
         self.assertFalse(panel.offer.winfo_ismapped())
-        self.assertEqual(opened.call_count, 2)
+        self.download.assert_not_called()
+
+    def test_update_download_requires_click_and_restarts_when_idle(self):
+        panel = self.windows_update()
+        panel.show()
+        self.wait_update()
+        self.download.assert_not_called()
+        self.assertIn("自动重启", panel.note["text"])
+        panel.get.invoke()
+        self.wait_update()
+        self.assertEqual(self.download.call_args.args[0], self.latest.return_value)
+        self.apply.assert_called_once_with(self.download.return_value)
+        self.gui._quit.assert_called_once_with()
+        self.assertFalse(self.gui.update_gate.enter())
+        panel.close()
+        self.discard.assert_not_called()
+
+    def test_update_defers_if_host_busy_and_rechecks_on_confirmation(self):
+        g, panel = self.gui, self.windows_update()
+        panel.show()
+        self.wait_update()
+        self.assertTrue(g.update_gate.enter())
+        panel.get.invoke()
+        self.wait_update()
+        panel.get.invoke()
+        self.apply.assert_not_called()
+        g.update_gate.leave()
+        panel._render()
+        self.assertEqual(panel.get._text, "确认重启")
+        g.client_tunnel = Mock()
+        panel.get.invoke()
+        self.apply.assert_not_called()
+        g.client_tunnel = None
+        panel._render()
+        g._quit.assert_not_called()
+        panel.get.invoke()
+        self.apply.assert_called_once()
+        g._quit.assert_called_once()
+
+    def test_update_files_only_and_manual_exit_discard_pending_package(self):
+        g, panel = self.gui, self.windows_update()
+        g.client_tunnel = Mock()
+        g._files_only = True
+        panel.show()
+        self.wait_update()
+        panel.get.invoke()
+        self.wait_update()
+        self.assertIn("会话结束", panel.note["text"])
+        g._reset_client()
+        until = time.monotonic() + 3
+        while panel.get._text != "确认重启" and time.monotonic() < until:
+            g.root.update()
+            time.sleep(.01)
+        self.assertEqual(panel.get._text, "确认重启")
+        panel.close()
+        self.discard.assert_called_once_with(self.download.return_value)
+        self.apply.assert_not_called()
+        g._quit.assert_not_called()
+
+    def test_update_short_session_during_download_requires_explicit_restart(self):
+        g, panel = self.gui, self.windows_update()
+        panel.show()
+        self.wait_update()
+        finish = threading.Event()
+        self.addCleanup(finish.set)
+
+        def download(tag, progress, cancel):
+            progress(4096, 8192)
+            finish.wait(4)
+            return self.download.return_value
+
+        self.download.side_effect = download
+        panel.get.invoke()
+        self.assertTrue(g.update_gate.enter())
+        g.update_gate.leave()
+        finish.set()
+        self.wait_update()
+        self.assertEqual(panel.get._text, "确认重启")
+        panel.button.invoke()
+        self.discard.assert_called_once_with(self.download.return_value)
+        self.apply.assert_not_called()
+        g._quit.assert_not_called()
+
+    def test_update_cancel_download_and_handoff_failure_keep_app_running(self):
+        g, panel = self.gui, self.windows_update()
+        panel.show()
+        self.wait_update()
+
+        def download(tag, progress, cancel):
+            progress(4096, 8192)
+            cancel.wait(4)
+            return self.download.return_value
+
+        self.download.side_effect = download
+        panel.get.invoke()
+        panel.button.invoke()
+        self.wait_update()
+        self.assertIn("取消", panel.status["text"])
+        self.discard.assert_called_once_with(self.download.return_value)
+        self.apply.assert_not_called()
+        self.download.side_effect = OSError("sensitive")
+        panel.get.invoke()
+        self.wait_update()
+        self.assertIn("失败", panel.status["text"])
+        self.assertNotIn("sensitive", panel.status["text"])
+        self.download.side_effect = None
+        self.apply.side_effect = OSError()
+        panel.get.invoke()
+        self.wait_update()
+        self.assertEqual(self.discard.call_count, 2)
+        self.apply.assert_called_once()
+        g._quit.assert_not_called()
+        self.assertTrue(g.update_gate.enter())
+        g.update_gate.leave()
 
     def test_help_and_header_fit_under_constrained_width(self):
         g = self.gui

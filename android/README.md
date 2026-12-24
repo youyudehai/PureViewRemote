@@ -1,10 +1,20 @@
-# PureView Remote 安卓控制端 · v2.8.7
+# PureView Remote 安卓控制端 · v2.8.8
 
-[下载签名 APK · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.apk) · [下载 Windows x64 被控端 · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.exe) · [安卓 v2.8.7 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.7)
+[安卓 ARM64 APK · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.apk) · [Windows x64 便携版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.exe) · [Windows x64 安装版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote-Setup.exe) · [v2.8.8 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.8)
 
-**安卓** 「我的设备」列表下方显示新版下载提示，可选择「忽略本版」。打开「设置 → 应用更新」可再次检查并下载已忽略的版本。
+## 在手机上更新
 
-新版提示只针对可下载的安卓正式版。首次打开设备页后会在后台检查，成功后一天内不重复自动查询。点下载后打开 GitHub 的 APK 链接，按系统提示覆盖安装。手机端无需与 Windows 同时升级。
+**从 v2.8.7 或更早版本升级**，请先手动下载上方 APK，直接覆盖安装一次。使用相同包名和签名的新版可保留账号、设备记录和操作设置，无需先卸载。Windows 可保持原版本。
+
+1. 在「我的设备」列表下方点「下载更新」。也可打开「设置 → 检查更新」，点「下载并安装」。已选「忽略本版」的版本仍可在设置里手动检查。
+2. PureView 在应用内下载 APK，核验文件摘要、包名、版本和签名。下载过程中可以取消。
+3. 如果系统要求授权，点「去设置」，允许 PureView 安装来自此来源的应用，再返回 PureView。在安卓系统安装界面确认更新。
+
+应用只检查安卓正式版。自行签名的版本无法用官方 APK 直接覆盖，请用原签名密钥构建新版。
+
+[v2.8.7 更新记录](../README.md#v287--windows-和安卓独立更新) · v2.8.7 的「设置 → 应用更新」会打开浏览器，下载后仍需手动安装 APK。
+
+## 设备列表
 
 **在「我的设备」下拉刷新。** 已登录或已关联文件时，从列表顶部下拉，看到「松开刷新」后松手，也可点右上角刷新按钮。 设备、手动连接和账号信息共用常驻底栏和主题，默认跟随系统，自动读取已登录账号的设备或已关联的 OneDrive 文件。同一设备只显示一张卡片，保留本机配对的证书校验。插画由本机绘制，不读取电脑壁纸或桌面截图。
 
@@ -277,7 +287,7 @@ bash build-mesh.sh
 gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-输出位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，请用自己的 Android 发布证书通过 zipalign 与 apksigner 对齐、签名和验证。请保管好签名私钥，不要上传到仓库。Windows 工作流只自动发布 EXE，APK 需另行签名。仓库的[安卓发布流程](../.github/workflows/android-release.yml)会校验已签名 APK 的证书、摘要、包名和版本。使用 `android-vX.Y.Z` 可独立发布，使用同一提交已有的 `vX.Y.Z` 可追加到 Windows 发布页。[分端发布说明](../README.md#发布新版本)
+输出位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，请用自己的 Android 发布证书通过 zipalign 与 apksigner 对齐、签名和验证。请保管好签名私钥，不要上传到仓库。Windows 工作流发布便携版和安装版，安卓 APK 需使用原发布密钥另行签名并递增 `versionCode`。仓库的[安卓发布流程](../.github/workflows/android-release.yml)会校验已签名 APK 的证书、摘要、包名和版本。使用 `android-vX.Y.Z` 可独立发布，使用同一提交已有的 `vX.Y.Z` 可追加到 Windows 发布页。[分端发布说明](../README.md#发布新版本)
 
 自签版本如需微软登录，请在自己维护的 Entra 应用中登记 Android 包名 `io.pureview.remote` 和签名哈希。编译时用 `-PandroidLoginSignature=...` 指定自己的 Base64 签名哈希，用 `-PmicrosoftClientId=应用程序客户端ID` 覆盖发行版的公开 ID。传入空值 `-PmicrosoftClientId=` 可改为手动配置。两端要使用同一个应用专属目录时，请为该 ID 同时配置 Windows 平台。[维护者设置与回调验证](../pureview-remote/ONEDRIVE.md#client-id)
 

@@ -10,6 +10,7 @@ import mimetypes
 import secrets
 import socket
 import struct
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -176,6 +177,40 @@ class _QueuedRate:
     superseded: bool = False
 
 
+class SessionGate:
+    """Serialize the last idle check and new admissions across Tk and the host loop."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._updating = False
+        self.active = self.epoch = 0
+
+    def enter(self):
+        with self._lock:
+            if self._updating:
+                return False
+            self.epoch += 1  # Keep even a short session visible to the downloader.
+            self.active += 1
+            return True
+
+    def leave(self):
+        with self._lock:
+            self.active -= 1
+
+    def reserve(self, expected_epoch, server):
+        with self._lock:
+            if self._updating or self.active or expected_epoch != self.epoch:
+                return False
+            if server is not None and server._has_any_client():
+                return False
+            self._updating = True
+            return True
+
+    def release(self):
+        with self._lock:
+            self._updating = False
+
+
 class PureViewServer:
     """Hosts the Web UI (HTTPS) and low-latency binary stream (WSS) on a single port."""
 
@@ -188,7 +223,9 @@ class PureViewServer:
         manage_easytier: bool = True,
         approval_callback: Callable[..., Awaitable[bool]] | None = None,
         on_event: Callable[[str], None] | None = None,
+        update_gate: SessionGate | None = None,
     ) -> None:
+        self.update_gate = update_gate or SessionGate()
         self.config = config
         self.config_path = config_path
         self.manage_easytier = manage_easytier
@@ -1577,12 +1614,17 @@ class PureViewServer:
             await ws.close(4003, "Invalid credentials")
             return
 
-        if files_only:
-            await self._run_file_session(ws, ip, auth, grant)
+        if not self.update_gate.enter():
+            self._release_account(grant)
+            await ws.close(1012, "Host restarting")
             return
         try:
-            await self._run_ws_session(ws, ip, auth, grant)
+            if files_only:
+                await self._run_file_session(ws, ip, auth, grant)
+            else:
+                await self._run_ws_session(ws, ip, auth, grant)
         finally:
+            self.update_gate.leave()
             self._release_account(grant)
 
     async def _run_file_session(self, ws, ip, auth, grant):

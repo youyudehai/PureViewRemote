@@ -2,9 +2,17 @@
 
 Windows x64 远程桌面工具，支持 Windows 和安卓控制端。单文件 EXE 内置 EasyTier、FFmpeg 和 SDL2。安卓 APK 内置 EasyTier。
 
-**[下载 Windows x64 EXE · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.exe)** · **[下载安卓 ARM64 APK · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.apk)**
+**[Windows x64 便携版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.exe)** · **[Windows x64 安装版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote-Setup.exe)** · **[安卓 ARM64 APK · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.apk)**
 
-[最新 Windows 正式版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+[v2.8.8 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.8) · [最新 Windows 便携版](https://github.com/youyudehai/PureViewRemote/releases/latest/download/PureViewRemote.exe) · [全部版本与 SHA-256 校验值](https://github.com/youyudehai/PureViewRemote/releases) · [手机配对及 OneDrive 登录指南](android/README.md)
+
+## v2.8.8 · 在应用内下载更新
+
+**从 v2.8.7 或更早版本升级，需要手动安装一次。** Windows 请从系统托盘退出旧版，再替换原 EXE 或运行安装版。安卓请用同签名 APK 覆盖安装。两端都保留原有设置，以后可各自按需更新。
+
+- **Windows** 便携版放在可写目录直接运行。安装版为当前用户添加开始菜单快捷方式和卸载入口，可选桌面快捷方式。两种版本使用同一个 EXE 和同一份用户配置。
+- **更新电脑** 点主窗口顶部「检查更新 → 下载并重启」。空闲时校验完成后自动替换原 EXE 并重启 PureView。如果正在远控或传文件，请先结束会话，再点「更新待确认 → 确认重启」。[Windows 更新与校验指南](pureview-remote/README.md)
+- **更新手机** 在「我的设备」点「下载更新」，或打开「设置 → 检查更新」。首次安装可能需要在系统设置中允许来自 PureView 的安装请求，再回到应用，在系统安装界面确认更新。
 
 ## v2.8.7 · Windows 和安卓独立更新
 
@@ -298,7 +306,7 @@ v2.8.6 及更早的版本没有应用内提示。首次使用这项功能，请�
 
 ## 下载与分发
 
-当前发布流程生成的 EXE 没有 Windows 代码签名。请从上方 GitHub Releases 下载，并在 PowerShell 中运行 `Get-FileHash .\PureViewRemote.exe -Algorithm SHA256`，与该版本页面的 SHA-256 比对。文件属性中的产品名称和版本号不能证明发布者身份。
+Windows 便携版与安装版均未做 Authenticode 代码签名。请从 GitHub Releases 下载，分别按文件名核对发布页的 SHA-256 和 [GitHub 构建来源证明](pureview-remote/README.md#验证下载来源)。文件属性中的产品名称和版本号不能证明发布者身份。
 
 项目尚未完成商业再分发许可审查。如需对外分发，请先核对项目代码以及所用 EasyTier、FFmpeg、SDL2、[NVENC 接口头文件](pureview-remote/nvcodec/LICENSE.txt) 等具体版本和构建选项的许可、声明与源码提供义务。
 
@@ -312,16 +320,16 @@ Windows 的版本由 [version_info.py](pureview-remote/version_info.py) 中的 `
 
 | 变动范围 | 发布方式 | 示例标签 |
 | --- | --- | --- |
-| 仅 Windows | 发布新 EXE，保留安卓原版 | `v2.8.8` |
-| 仅安卓 | 发布新 APK，保留 Windows 原版 | `android-v2.8.8` |
-| 两端均改且版本号相同 | 先发布 EXE，再把同一提交的 APK 追加到该发布页 | `v2.8.8` |
-| 两端均改且版本号不同 | 各自使用独立发布流程 | `v2.8.9` 和 `android-v2.8.8` |
+| 仅 Windows | 同时发布便携版和安装版，保留安卓原版 | `v2.8.9` |
+| 仅安卓 | 发布新 APK，保留 Windows 原版 | `android-v2.8.9` |
+| 两端均改且版本号相同 | 先发布两个 Windows 包，再把同一提交的 APK 追加到该发布页 | `v2.8.9` |
+| 两端均改且版本号不同 | 各自使用独立发布流程 | `v2.8.10` 和 `android-v2.8.9` |
 
 ### Windows 发布
 
 在 [Windows build and release](https://github.com/youyudehai/PureViewRemote/actions/workflows/windows.yml) 中选择 **Run workflow**，选择 `main`，在 `version` 填写与 Windows 源码一致的未发布版本号。留空只做构建检查。也可以推送对应的 `vX.Y.Z` 标签到 GitHub，两个入口任选其一。
 
-普通提交按路径触发构建。正式发布需要通过 Windows 测试、EXE 自检和 GitHub 构建证明验证。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
+普通提交按路径触发构建。正式发布会先完成 Windows 测试和 EXE 自检，再用同一个 EXE 制作安装版，检查安装、卸载与文件摘要，并分别生成 GitHub 构建来源证明。请保持 `PureViewRemote.exe` 和 `PureViewRemote-Setup.exe` 两个附件名不变，Windows 应用内更新只下载前者。Actions 临时构建保留 7 天，Release 附件不受这项期限限制。
 
 ### 安卓发布
 
@@ -329,4 +337,4 @@ Windows 的版本由 [version_info.py](pureview-remote/version_info.py) 中的 `
 
 独立发布使用 `android-vX.Y.Z`，只包含 APK，保留 Windows 的 Latest 下载入口。联合发布使用已有的 `vX.Y.Z`，要求标签与本次构建对应同一提交，且发布页有 EXE、无 APK。只发安卓时即使 Windows 已有相同数字的版本，也用独立标签。
 
-已发布的同名版本或同名草稿不会被覆盖。若中途失败，请检查 Actions 日志和 Releases 草稿，核对版本标签所指提交。如果是标签构建通过、仅发布步骤失败，可在原标签下准备一份空草稿，在正文写入原任务中经过校验的 EXE SHA-256。使用[恢复 Windows 附件](.github/workflows/restore-windows.yml)，输入标签构建的运行 ID 和该 SHA-256。它只会向对应的空草稿补传原始程序。确认校验值和标签后再手动发布。若程序内容需要改动，请使用新版本号。
+已发布的同名版本或同名草稿不会被覆盖。若中途失败，请检查 Actions 日志和 Releases 草稿，核对版本标签所指提交。如果是标签构建通过、仅发布步骤失败，可在原标签下准备一份空草稿，在正文写入原任务中每个附件经过校验的 SHA-256。使用[恢复 Windows 附件](.github/workflows/restore-windows.yml)，输入标签构建的运行 ID 和便携版的 SHA-256。该流程会恢复同一构建中的便携版和安装版。请在发布前确认附件、校验值和标签都正确。若程序内容需要改动，请使用新版本号。

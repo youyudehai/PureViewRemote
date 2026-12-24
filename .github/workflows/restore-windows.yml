@@ -1,4 +1,4 @@
-name: Restore a tested EXE to an empty release draft
+name: Restore tested Windows packages to an empty release draft
 
 on:
   workflow_dispatch:
@@ -58,7 +58,7 @@ jobs:
           run-id: ${{ inputs.run }}
           name: PureViewRemote-Windows-x64
           path: tested
-      - name: Verify and attach the original EXE, leaving the draft unpublished
+      - name: Verify and attach the original packages, leaving the draft unpublished
         shell: bash
         run: |
           set -euo pipefail
@@ -66,11 +66,22 @@ jobs:
           [[ -f tested/PureViewRemote.exe && ! -L tested/PureViewRemote.exe ]]
           echo "$SHA256  tested/PureViewRemote.exe" | sha256sum -c -
           [[ "$(gh api "$repo/commits/refs/tags/$TAG" --jq .sha)" == "$COMMIT" ]]
-          id=$(gh api "$repo/releases?per_page=100" | jq -er --arg tag "$TAG" --arg sha "$SHA256" '
+          files=(tested/PureViewRemote.exe)
+          setup=""
+          if [[ -f tested/PureViewRemote-Setup.exe ]]; then
+            [[ ! -L tested/PureViewRemote-Setup.exe ]]
+            setup=$(sha256sum tested/PureViewRemote-Setup.exe | cut -d' ' -f1)
+            files+=(tested/PureViewRemote-Setup.exe)
+          fi
+          id=$(gh api "$repo/releases?per_page=100" | jq -er --arg tag "$TAG" --arg sha "$SHA256" --arg setup "$setup" '
             [.[] | select(.tag_name == $tag and .draft and (.assets | length) == 0 and
-              (.body | contains($sha)))] | select(length == 1) | .[0].id')
-          gh release upload "$TAG" tested/PureViewRemote.exe
-          gh api "$repo/releases/$id" | jq -e --arg tag "$TAG" --arg digest "sha256:$SHA256" '
-            .draft and .tag_name == $tag and (.assets | length) == 1 and
-            .assets[0].name == "PureViewRemote.exe" and .assets[0].state == "uploaded" and
-            .assets[0].digest == $digest'
+              (.body | contains($sha)) and
+              (if $setup == "" then (.body | contains("PureViewRemote-Setup.exe") | not)
+               else (.body | contains($setup)) end))] | select(length == 1) | .[0].id')
+          gh release upload "$TAG" "${files[@]}"
+          gh api "$repo/releases/$id" | jq -e --arg tag "$TAG" --arg digest "sha256:$SHA256" --arg setup "$setup" '
+            .draft and .tag_name == $tag and all(.assets[]; .state == "uploaded") and
+            any(.assets[]; .name == "PureViewRemote.exe" and .digest == $digest) and
+            (if $setup == "" then (.assets | length) == 1 else
+              (.assets | length) == 2 and
+              any(.assets[]; .name == "PureViewRemote-Setup.exe" and .digest == ("sha256:" + $setup)) end)'

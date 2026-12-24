@@ -758,6 +758,11 @@ class PureViewUdpServer:
             return
 
         client_name = "".join(c for c in str(msg.get("client_name") or "")[:48] if c.isprintable()).strip() or ip
+        # Once registered, client_count guards the session until disconnect.
+        if not self.parent.update_gate.enter():
+            self.parent._release_account(grant)
+            self._send_json(addr, S_AUTH_FAIL, {"reason": "被控端正在更新，请稍后重试"})
+            return
         self._pending_auth[addr] = grant
         client = None
         try:
@@ -807,6 +812,7 @@ class PureViewUdpServer:
             if addr[0] == "127.0.0.1" and msg.get("path_v") == 1 and grant.public_key:
                 client.path = session_path.SessionPath(self._access_state())
         finally:
+            self.parent.update_gate.leave()
             if self._pending_auth.get(addr) is grant:
                 self._pending_auth.pop(addr)
             if not client:

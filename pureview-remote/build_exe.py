@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from build_hdr import build_hdr
+from build_native import build_helper
 from build_nvenc import build_nvenc
 from version_info import FILE_VERSION, PRODUCT_NAME, VERSION
 
@@ -82,6 +83,7 @@ def _build_command(stage: Path, sdl2_dll: Path) -> list[str]:
     add(stage / "ffmpeg.exe", "bin/ffmpeg", binary=True)
     add(stage / "hdr_capture.exe", "bin/hdr", binary=True)
     add(stage / "nv_encode.exe", "bin/nvenc", binary=True)
+    add(stage / "pv_apply.exe", "bin/update", binary=True)
     add(ROOT / "nvcodec" / "LICENSE.txt", "bin/nvenc")
     add(sdl2_dll, "bin/sdl2", binary=True)
     cmd.append(str(ROOT / "gui_app.py"))
@@ -137,9 +139,13 @@ def build_single_exe() -> Path:
         stage = Path(tmp)
         build_hdr(stage)
         build_nvenc(stage)
+        build_helper(ROOT / "pv_apply.cpp", "bcrypt.lib", stage)
+        print("[SUCCESS] Updater verified digest rejection, replacement, restart and rollback")
         shutil.copyfile(ffmpeg_src, stage / "ffmpeg.exe")
         subprocess.run(_build_command(stage, sdl2_dll), cwd=ROOT, check=True)
         _check_requested_privileges(stage / exe_path.name)
+        from app_upgrade import _check_product
+        _check_product(stage / exe_path.name, "v" + VERSION)
         (stage / exe_path.name).replace(exe_path)
 
     size_mb = exe_path.stat().st_size / (1024 * 1024)

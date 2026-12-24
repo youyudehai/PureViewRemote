@@ -97,7 +97,7 @@ public final class MainActivity extends Activity {
         preferences = getPreferences(MODE_PRIVATE);
         profile = new AppProfile(this);
         directory = new AccountPanel(this);
-        updates = new AppUpdates(this);
+        updates = new AppUpdates(this, saved);
         recent = new RecentPairings(preferences.getString(RECENT, ""), preferences.getString(LAST, ""));
         if (preferences.contains(LAST)) saveRecent();
         home("");
@@ -690,6 +690,11 @@ public final class MainActivity extends Activity {
         present(check);
     }
 
+    boolean canInstallUpdate(AlertDialog owner) {
+        return resumed && control == null && !isDestroyed() && !isFinishing()
+                && (dialog == owner || owner == null && dialog != null && !dialog.isShowing());
+    }
+
     boolean deviceListVisible() { return atHome() && dialog == null; }
 
     boolean atHome() {
@@ -972,11 +977,17 @@ public final class MainActivity extends Activity {
         else super.onBackPressed();
     }
 
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        updates.save(state);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
         if (control == null) directory.preconnect.leave();
         directory.resumed();
+        updates.resume();
         updateDevices();
         resumeUpdates();
         if (manualOrigin != null && !directory.validOrigin(manualOrigin))

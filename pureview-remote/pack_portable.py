@@ -39,7 +39,9 @@ USAGE = f"""{PRODUCT_NAME} v{VERSION} · Windows 64 位
     临时切换串流尺寸。不会切换 Windows 显示模式，多人同时观看会共用画质。
 15. 安卓控制端请从 GitHub Releases 下载最新版 APK，在电脑端点「扫码」。
     手机流量选择「手机流量 · 内置组网」，扫码后输入连接密码或授权码。
-16. Windows 和安卓独立更新。点主窗口顶部版本号 → 检查更新，下载后手动替换 EXE。
+16. Windows 和安卓独立更新。点主窗口顶部「检查更新 → 下载并重启」。
+    空闲时校验通过后自动替换 EXE 并重启 PureView，保留设置。远控或传文件时会等待，
+    请在结束会话后点「更新待确认 → 确认重启」。
 
 从源码重新构建时，请准备带 Tcl/Tk 的 Windows Python 3.12 x64 和 MSVC x64、Windows SDK，
 运行 python -m pip install -r requirements-build.txt，再运行 python pack_portable.py。

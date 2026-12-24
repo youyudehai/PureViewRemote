@@ -22,6 +22,7 @@ public final class AndroidReleaseTest {
 
     private static JSONObject release(String tag, String name) throws Exception {
         JSONObject asset = new JSONObject().put("name", name).put("state", "uploaded").put("size", 500)
+                .put("digest", "sha256:" + "b".repeat(64))
                 .put("browser_download_url", PREFIX + tag + "/" + name);
         return new JSONObject().put("tag_name", tag).put("assets", new JSONArray().put(asset))
                 .put("prerelease", false).put("draft", false);

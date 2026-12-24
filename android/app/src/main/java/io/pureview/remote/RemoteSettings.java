@@ -133,7 +133,7 @@ final class RemoteSettings {
         line(display);
         toggle(display, "显示性能数据", saved.stats, false);
 
-        updateSection(section(body, "应用更新"));
+        updateSection(section(body, "检查更新"));
 
         TextView reset = ui.button("恢复默认设置", colors.background, colors.muted, this::reset);
         ui.add(body, reset, 14);
@@ -181,8 +181,11 @@ final class RemoteSettings {
         AndroidRelease next = ui.updates.available();
         button.setVisibility(next == null ? View.GONE : View.VISIBLE);
         if (next == null) return;
-        button.setText("从 GitHub 下载 v" + next.version + " APK");
-        button.setOnClickListener(v -> ui.updates.download(next));
+        button.setText("下载并安装 v" + next.version);
+        button.setOnClickListener(v -> {
+            dialog.dismiss();
+            ui.updates.download(next);
+        });
     }
 
     /** Shared by the home settings and the live remote panel. Only the latter owns a pointer. */

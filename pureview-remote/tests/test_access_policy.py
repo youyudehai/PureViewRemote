@@ -97,6 +97,21 @@ class AccessPolicyTests(unittest.IsolatedAsyncioTestCase):
         await self.udp._handle_auth(self.addr, json.dumps(credentials).encode())
         return self.udp._send_json.call_args.args[1]
 
+    async def test_update_reservation_serializes_host_admissions(self):
+        gate = self.host.update_gate
+        self.host.approval_callback = AsyncMock(return_value=True)
+        self.assertTrue(gate.reserve(0, self.host))
+        self.assertNotIn("auth_ok", await self.ws_auth(pin=self.cfg.pin))
+        self.assertEqual(await self.udp_auth(pin=self.cfg.pin), S_AUTH_FAIL)
+        self.host.approval_callback.assert_not_called()
+        gate.release()
+        self.assertIn("auth_ok", await self.ws_auth(pin=self.cfg.pin))
+        self.assertFalse(gate.reserve(0, self.host))  # a session began and ended
+        self.assertTrue(gate.reserve(gate.epoch, self.host))
+        gate.release()
+        self.assertEqual(await self.udp_auth(pin=self.cfg.pin), S_AUTH_OK)
+        self.assertFalse(gate.reserve(gate.epoch, self.host))
+
     async def test_no_callback_no_entry(self):
         self.assertIn("auth_fail", await self.ws_auth(pin=self.cfg.pin))
         self.assertEqual(await self.udp_auth(pin=self.cfg.pin), S_AUTH_FAIL)

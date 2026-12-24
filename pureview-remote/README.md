@@ -1,10 +1,24 @@
-# PureView Remote · Windows v2.8.7
+# PureView Remote · Windows v2.8.8
 
-[下载 Windows x64 EXE · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.exe) · [下载安卓 ARM64 APK · v2.8.7](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.7/PureViewRemote.apk) · [Windows v2.8.7 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.7)
+[Windows x64 便携版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.exe) · [Windows x64 安装版 · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote-Setup.exe) · [安卓 ARM64 APK · v2.8.8](https://github.com/youyudehai/PureViewRemote/releases/download/v2.8.8/PureViewRemote.apk) · [v2.8.8 发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.8)
 
-**Windows** 有新版时，主窗口右下角显示「下载新版」和「稍后」。点击顶部版本号或「关于与帮助」，选择「检查更新」即可手动查询。
+## 安装与更新
 
-点击下载将打开 GitHub 的 EXE 链接，安装由你手动完成。后台检查仅查询 Windows 正式发布，不上传账号或设备码。安卓单独发布时，Windows 不会提示。
+**从 v2.8.7 或更早版本升级**，请先结束远控和文件传输，从系统托盘完全退出旧版，手动替换 EXE 或运行安装包。升级到 v2.8.8 后可在应用内下载后续版本。手机和电脑可独立升级。
+
+- **便携版** 将 `PureViewRemote.exe` 放在当前用户可写的本地文件夹中，直接运行。
+- **安装版** 运行 `PureViewRemote-Setup.exe`，安装到 `%LOCALAPPDATA%\Programs\PureViewRemote`。仅为当前用户安装，无需管理员权限。默认添加开始菜单快捷方式，可选桌面快捷方式。可从 Windows 的「已安装的应用」中卸载，保留用户配置。
+- **设置保留** 两个版本运行同一个程序，共用 `%APPDATA%\PureViewRemote` 下的账号与设置。切换版本前请先退出原程序。
+
+点主窗口顶部的「检查更新」，或从「关于与帮助」进入。后台只检查 Windows 正式版，不上传账号或设备码。发现新版可选「稍后」，也可以点「下载并重启」。便携版和安装版都会校验下载文件，在原位置更新 `PureViewRemote.exe`，无需再次运行安装包。
+
+- 空闲时下载并校验成功后，PureView 会自动替换程序并重启，电脑保持运行。
+- 正在连接、远控或传文件时，更新会等待。结束所有会话后，点「更新待确认 → 确认重启」完成替换。下载中关闭更新窗口也需要稍后确认。
+- 如果下载或校验失败，原版本继续可用。请检查网络和安装目录的写入权限后重试。源码运行时仅支持检查更新。
+
+[v2.8.7 更新记录](../README.md#v287--windows-和安卓独立更新) · v2.8.7 的「下载新版」只会打开浏览器，下载后仍需手动替换 EXE。
+
+## 连接设备
 
 **同账号在左侧连接，密码和授权码在右侧输入。** 对于在应用内登录同一微软账号并同步的设备，点左侧「连接」或双击设备即可发起验证。单击名称只预填设备码。同账号验证失败后不会自动提交其他凭据。需要手动连接时，请在右侧选择连接密码或授权码。
 
@@ -47,7 +61,7 @@ v2.2 首次配置账号同步时，Windows 和安卓默认通过微软个人账�
 
 ![远控设置，使用模拟性能数据](screenshots/f8.png)
 
-**升级** 在需要更新的电脑上从系统托盘完全退出旧版，再替换 EXE。手机可以保持原版本。请在离开被控电脑前确认能够重新连接。
+**手动升级** 在需要更新的电脑上从系统托盘完全退出旧版，再替换 EXE。手机可以保持原版本。请在离开被控电脑前确认能够重新连接。
 
 1. **首次连接**。主界面默认选择「上次设置」。如果这台设备还没有画质记录，使用单个 Windows 原生控制端、4K 显示器、P2P 或局域网直连且[原生 NVENC 动态调码率](#确认动态调码率是否可用)可用时，默认启用「4K 办公高清」。该档使用被控端原始分辨率、HEVC、60 帧、4:2:0、单光标和 30 Mbps 基础码率。线路或硬件条件不满足时不会强制开启。只调整视频，不改 Windows 桌面分辨率。
 2. **记住画质**。在远程窗口按 **F8** 选择快捷档或调整后应用。下次连接同一设备时，自动恢复上次选择的编码、码率、帧率、色度、显示器、串流分辨率和鼠标显示选项。连接前点「被控端原画」或「适配控制端」可单独更换分辨率，连接成功后记住新选择。「适配控制端」会按当前屏幕重新计算。恢复设置时切换编码格式或预设可能短暂停帧。
@@ -76,16 +90,18 @@ F8 设置由独立进程运行。设置窗口意外退出时，远控画面可�
 
 从 v2.5.5 起，每次正式发布会生成 [GitHub 构建来源证明](https://github.com/youyudehai/PureViewRemote/attestations)。它将 EXE 的 SHA-256 与公开仓库、提交和构建工作流关联。Windows 需要受信任的 Authenticode 代码签名才能验证发布者，目前 EXE 仍未签名，打开新下载的版本时可能再次看到「未知发布者」。请保留系统安全检查。
 
-在下载文件夹打开 PowerShell，执行以下命令，核对输出和[对应版本发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.7)的 SHA-256 是否完全一致。
+在下载文件夹打开 PowerShell，按下载的文件名选择命令，核对输出和[对应版本发布页](https://github.com/youyudehai/PureViewRemote/releases/tag/v2.8.8)中相应文件的 SHA-256 是否完全一致。自 v2.8.8 起，便携版和安装版各有独立的摘要和构建来源证明。
 
 ```powershell
 Get-FileHash .\PureViewRemote.exe -Algorithm SHA256
+Get-FileHash .\PureViewRemote-Setup.exe -Algorithm SHA256
 ```
 
 安装并登录新版 [GitHub CLI](https://cli.github.com/) 后，还可用下方命令验证构建来源。命令只读取下载文件。若文件名有变，请替换命令中的文件名。来源验证失败或摘要不符时请勿运行。
 
 ```powershell
 gh attestation verify .\PureViewRemote.exe --repo youyudehai/PureViewRemote --signer-workflow youyudehai/PureViewRemote/.github/workflows/windows.yml
+gh attestation verify .\PureViewRemote-Setup.exe --repo youyudehai/PureViewRemote --signer-workflow youyudehai/PureViewRemote/.github/workflows/windows.yml
 ```
 
 ## v2.5.4 远控稳定性
@@ -327,6 +343,8 @@ py -3.12 -m venv .venv
 ```
 
 输出为 `dist\PureViewRemote.exe` 和 `dist\PureView-Remote-双端便携包.zip`。便携包仅包含新构建的 EXE 和中文说明。旧版依赖复制被控端配置的脚本已移除，控制端可在主界面选择登录方式。
+
+制作安装版还需要 Inno Setup 6.3 或更新的 6.x 版本。完成上述打包后运行 `.\.venv\Scripts\python.exe build_installer.py`，输出 `dist\PureViewRemote-Setup.exe`。构建脚本核对两个 EXE 的版本号。在 GitHub Actions 的临时 Windows 环境中还会静默安装到测试目录，核对卸载登记和主程序 SHA-256，再静默卸载并确认用户添加的文件仍保留。测试不会启动远控服务。
 
 开发时依次运行 `python build_hdr.py` 和 `python build_nvenc.py` 构建并自检显卡转换与编码组件，再用 `python gui_app.py` 打开主界面，或用 `python start.py` 单独运行命令行服务端。构建使用随仓库提供的 [NVENC 接口头文件](nvcodec/LICENSE.txt)，无需安装 NVIDIA SDK。自检使用 Windows WARP 验证转色等逻辑，实际采集、硬件编码和动态调码率仍需兼容显卡与驱动。
 

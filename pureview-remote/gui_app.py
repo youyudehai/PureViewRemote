@@ -51,7 +51,7 @@ from pairing import (
 )
 from paths import RESOURCE_DIR
 from preconnect import Preconnect
-from server import PureViewServer
+from server import PureViewServer, SessionGate
 from tray_icon import TrayIcon
 from version_info import PRODUCT_NAME, VERSION
 from windows_update import WindowsUpdates
@@ -83,7 +83,9 @@ class _HostEngine:
         approval_cb,
         on_event,
         on_state_change,
+        update_gate=None,
     ) -> None:
+        self.update_gate = update_gate
         self.config = config
         self.approval_cb = approval_cb
         self.on_event = on_event
@@ -141,6 +143,7 @@ class _HostEngine:
                 config_path=CONFIG_PATH,
                 manage_easytier=True,
                 approval_callback=self.approval_cb,
+                update_gate=self.update_gate,
                 on_event=self.on_event,
             )
             await self.server.start()
@@ -408,6 +411,7 @@ class PureViewGUI:
         self.host = _HostEngine(
             config=self.config,
             approval_cb=self._handle_approval_async,
+            update_gate=self.update_gate,
             on_event=self._log_from_thread,
             on_state_change=self._host_state_from_thread,
         )
@@ -585,7 +589,7 @@ class PureViewGUI:
         self._caption(header, "PureView", size=16, bold=True, fg=TEXT).pack(side="left")
         subtitle = self._caption(header, " Remote", size=16, fg=ACCENT)
         subtitle.pack(side="left")
-        version = self._action(header, f"v{VERSION}", lambda: self._devices().about(), fg=ACCENT,
+        version = self._action(header, f"v{VERSION}  ·  检查更新", lambda: self._updates.show(), fg=ACCENT,
                                pixels=24, size=8, padx=8, fill="#283b70", radius=12)
         version.pack(side="left", padx=p(10), pady=(p(5), 0))
         self._action(header, "节点设置", self._open_node_settings, symbol="tune", pixels=36, fill=CARD, radius=11).pack(side="right")
@@ -597,7 +601,7 @@ class PureViewGUI:
         self.lbl_hw.bind("<Configure>", lambda event: self._fit_hardware())
 
         def fit_header(event):
-            if event.width < p(520):
+            if event.width < p(655):
                 subtitle.pack_forget()
             elif not subtitle.winfo_manager():
                 subtitle.pack(side="left", before=version)
@@ -608,6 +612,7 @@ class PureViewGUI:
         footer.pack(side="bottom", fill="x", padx=p(28), pady=p(9))
         self._action(footer, "关于与帮助", lambda: self._devices().about(), fill=BG, fg=MUTED,
                      pixels=28, padx=6).pack(side="right")
+        self.update_gate = SessionGate()
         self._updates = WindowsUpdates(self, footer)
         self.lbl_log = self._caption(footer, "就绪", anchor="w", width=1)
         self.lbl_log.pack(side="left", fill="x", expand=True)
@@ -1004,6 +1009,7 @@ class PureViewGUI:
         self.btn_transfer.style(text="文件传输", fill="#283b70" if not active else CARD_ALT,
                                 hover="#2a3856", fg=ACCENT, symbol="link", enabled=not active or transferring)
         if active:
+            self._updates.require_confirmation()
             button = self.btn_transfer if transferring else self.btn_connect
             button.style(text="取消连接", fill=DANGER, hover="#e05868", fg="white", symbol="stop")
         self.lbl_client_status.pack_forget()
@@ -2311,6 +2317,8 @@ class PureViewGUI:
         if self._exiting:
             return
         self._exiting = True
+        if hasattr(self, "_updates"):
+            self._updates.close()
         if self._preconnect:
             self._preconnect.clear()
         if getattr(self, "_device_center", None):
@@ -2548,6 +2556,8 @@ def main() -> None:
     )
     logging.getLogger("websockets").setLevel(logging.WARNING)
     app = PureViewGUI()
+    from app_upgrade import confirm_startup
+    app.root.after_idle(confirm_startup)
     app.run()
 
 
